@@ -37,10 +37,12 @@ from __future__ import annotations
 import copy
 import fcntl
 import hashlib
+import json
 import logging
 import math
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -236,11 +238,31 @@ def _tap_layers_set() -> frozenset[int]:
     raw = (os.environ.get("Q4S_NVFP4_TAP_LAYERS", "") or "").strip().lower()
     if not raw:
         # Only allocate per-layer topk tap buffers when DFly2-KV is active (0 extra VRAM in No-Spec).
-        dfly2_on = bool((os.environ.get("Q4S_DFLY2_CKPT", "") or "").strip()) or (
-            (os.environ.get("Q4S_DFLY2_SYNTHETIC_TEST", "0") or "0").strip().lower()
-            in ("1", "true", "yes", "on")
+        ckpt = (os.environ.get("Q4S_DFLY2_CKPT", "") or "").strip()
+        synth = (os.environ.get("Q4S_DFLY2_SYNTHETIC_TEST", "0") or "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
-        return frozenset(Q4S_DEFAULT_TAP_LAYERS) if dfly2_on else frozenset()
+        if not ckpt and not synth:
+            return frozenset()
+        if ckpt:
+            try:
+                p = Path(ckpt)
+                cfg_p = (p / "config.json") if p.is_dir() else (p.parent / "config.json")
+                if cfg_p.is_file():
+                    cfg = json.loads(cfg_p.read_text())
+                    taps: set[int] = set()
+                    for lid in cfg.get("target_kv_layers") or ():
+                        taps.add(int(lid))
+                    if cfg.get("correction_kv_layer") is not None:
+                        taps.add(int(cfg["correction_kv_layer"]))
+                    if taps:
+                        return frozenset(taps)
+            except Exception:
+                pass
+        return frozenset(Q4S_DEFAULT_TAP_LAYERS)
     if raw == "all":
         return frozenset(Q4S_ALL_QSA_LAYERS)
     if raw in ("none", "0", "off"):

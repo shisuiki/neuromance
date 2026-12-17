@@ -116,9 +116,12 @@ __device__ __forceinline__ void dequant_nvfp4_block16_to_h2(
 
 // =================================================================================================
 // 1. q4s_dfly2_extract_inputs: gather anchor_tok, ctx_len, ctx_len_8, anchor_pos, prev_hidden,
-//    req_slots, and last_tok_idx on GPU (supports both [M, 2048] post-HC and [M, 8192] pre-HC!).
+//    req_slots, and last_tok_idx on GPU:
+//      HID_MODE == 0: [M, 2048] -> [B, 2048] (v1 post-HC)
+//      HID_MODE == 1: [M, 8192] -> [B, 2048] (v1 stream-mean contraction fallback)
+//      HID_MODE == 2: [M, 8192] -> [B, 8192] (v2/R2 full 4-stream pre-mixer copy)
 // =================================================================================================
-template <bool POS64, bool LS64, bool NP64, bool CONTRACT_HC>
+template <bool POS64, bool LS64, bool NP64, int HID_MODE>
 __global__ void __launch_bounds__(256)
 k_extract_inputs(
     const int* __restrict__ qsl,
@@ -190,30 +193,44 @@ k_extract_inputs(
   __syncthreads();
 
   const int lidx = s_last_idx;
-  uint4* dst = reinterpret_cast<uint4*>(out_prev_hidden + (int64_t)b * H_DIM);
-  // 256 threads x 8 halves (1 uint4) = 2048 halves in a single coalesced transaction!
-  if (lidx >= 0) {
-    if constexpr (!CONTRACT_HC) {
-      const uint4* src = reinterpret_cast<const uint4*>(last_hidden + (int64_t)lidx * H_DIM);
-      dst[tid] = src[tid];
-    } else {
-      // Fallback contraction of 4 widened HC streams [M, 8192] -> [M, 2048] stream mean
+  if constexpr (HID_MODE == 2) {
+    // Full 4-stream pre-mixer copy [M, 8192] -> [B, 8192] (4 coalesced uint4/thread = 8192 halves!)
+    uint4* dst = reinterpret_cast<uint4*>(out_prev_hidden + (int64_t)b * (4 * H_DIM));
+    if (lidx >= 0) {
       const uint4* src = reinterpret_cast<const uint4*>(last_hidden + (int64_t)lidx * (4 * H_DIM));
-      float acc[8];
-      q4sdp::dp_unpack8(src[tid], acc);
 #pragma unroll
-      for (int st = 1; st < 4; st++) {
-        float tmp[8];
-        q4sdp::dp_unpack8(src[st * (H_DIM / 8) + tid], tmp);
+      for (int st = 0; st < 4; st++) dst[st * (H_DIM / 8) + tid] = src[st * (H_DIM / 8) + tid];
+    } else {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-        for (int e = 0; e < 8; e++) acc[e] += tmp[e];
-      }
-#pragma unroll
-      for (int e = 0; e < 8; e++) acc[e] *= 0.25f;
-      dst[tid] = q4sdp::dp_pack8(acc);
+      for (int st = 0; st < 4; st++) dst[st * (H_DIM / 8) + tid] = z;
     }
   } else {
-    dst[tid] = make_uint4(0u, 0u, 0u, 0u);
+    uint4* dst = reinterpret_cast<uint4*>(out_prev_hidden + (int64_t)b * H_DIM);
+    // 256 threads x 8 halves (1 uint4) = 2048 halves in a single coalesced transaction!
+    if (lidx >= 0) {
+      if constexpr (HID_MODE == 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(last_hidden + (int64_t)lidx * H_DIM);
+        dst[tid] = src[tid];
+      } else {
+        // Fallback contraction of 4 widened HC streams [M, 8192] -> [M, 2048] stream mean
+        const uint4* src = reinterpret_cast<const uint4*>(last_hidden + (int64_t)lidx * (4 * H_DIM));
+        float acc[8];
+        q4sdp::dp_unpack8(src[tid], acc);
+#pragma unroll
+        for (int st = 1; st < 4; st++) {
+          float tmp[8];
+          q4sdp::dp_unpack8(src[st * (H_DIM / 8) + tid], tmp);
+#pragma unroll
+          for (int e = 0; e < 8; e++) acc[e] += tmp[e];
+        }
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc[e] *= 0.25f;
+        dst[tid] = q4sdp::dp_pack8(acc);
+      }
+    } else {
+      dst[tid] = make_uint4(0u, 0u, 0u, 0u);
+    }
   }
 }
 
@@ -1966,12 +1983,9 @@ k_stage_c_slot0_kv(
 }
 
 // Stage C mega layout (Q4S TP4):
-//   [0..511]     hc_gate (512)
-//   [512..1023]  hc_up   (512)
-//   [1024..2047] hc_q    (4 * 256 = 1024)
-//   [2048..2303] hc_k    (256)
-//   [2304..2559] hc_v    (256)
-//   [2560..2563] block_gate (4, padded to 2624 for W4 64-align)
+//   v1 (HC_I=512):  [0..511] gate, [512..1023] up, [1024..2047] q, [2048..2303] k, [2304..2559] v, [2560..2563] bg
+//   v2 (HC_I=1024): [0..1023] gate, [1024..2047] up, [2048..3071] q, [3072..3327] k, [3328..3583] v, [3584..3587] bg
+template <int HC_I>
 __global__ void __launch_bounds__(192)
 k_stage_c_qk_silu(
     const __half* __restrict__ mega,
@@ -1986,7 +2000,10 @@ k_stage_c_qk_silu(
     int out_stride,
     int slot,
     float eps) {
-  // 6 warps per request b: warps 0..3 = 4 Q heads, warp 4 = K+V block, warp 5 = silu(gate)*up (512 elems)
+  // 6 warps per request b: warps 0..3 = 4 Q heads, warp 4 = K+V block, warp 5 = silu(gate)*up (HC_I elems)
+  constexpr int Q_OFF = 2 * HC_I;
+  constexpr int K_OFF = Q_OFF + NQ * HD;
+  constexpr int V_OFF = K_OFF + HD;
   const int b = blockIdx.x;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -1994,7 +2011,7 @@ k_stage_c_qk_silu(
   const __half* mrow = mega + (int64_t)b * mega_stride;
 
   if (warp < NQ) {
-    const __half* src = mrow + 1024 + warp * HD;
+    const __half* src = mrow + Q_OFF + warp * HD;
     __half* dst = q_out + ((int64_t)b * NQ + warp) * HD;
     float v[8];
     float ss = 0.f;
@@ -2019,8 +2036,8 @@ k_stage_c_qk_silu(
 #pragma unroll
     for (int k = 0; k < 8; k++) dst[k * 32 + lane] = __float2half_rn(v[k]);
   } else if (warp == 4) {
-    const __half* ksrc = mrow + 2048;
-    const __half* vsrc = mrow + 2304;
+    const __half* ksrc = mrow + K_OFF;
+    const __half* vsrc = mrow + V_OFF;
     __half* kdst = blk_k + (int64_t)(b * BLK + slot) * HD;
     __half* vdst = blk_v + (int64_t)(b * BLK + slot) * HD;
     float v[8];
@@ -2051,9 +2068,9 @@ k_stage_c_qk_silu(
     }
   } else {
     const __half2* g2 = reinterpret_cast<const __half2*>(mrow);
-    const __half2* u2 = reinterpret_cast<const __half2*>(mrow + HC_MLP_I);
+    const __half2* u2 = reinterpret_cast<const __half2*>(mrow + HC_I);
     __half2* dst2 = reinterpret_cast<__half2*>(out_in + (int64_t)b * out_stride);
-    for (int i = lane; i < HC_MLP_I / 2; i += 32) {
+    for (int i = lane; i < HC_I / 2; i += 32) {
       const float2 gf = __half22float2(g2[i]);
       const float2 uf = __half22float2(u2[i]);
       const float y0 = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
@@ -2061,6 +2078,328 @@ k_stage_c_qk_silu(
       dst2[i] = __floats2half2_rn(y0, y1);
     }
   }
+}
+
+// =================================================================================================
+// 9b. DFly2-KV v2 (R2-Lean-445M, HC3) Zero-Spill Stage A, HC3 Routing, & Stage C Kernels
+// =================================================================================================
+
+// R2 Stage A Pre-Norm: Grid (B, 5), Block 256.
+//   by == 0:    e_norm[b] = rmsnorm(e0[b], enorm_w)
+//   by == 1..4: h4_norm[b*4 + s] = rmsnorm(prev_h4[b, s*2048..], hnorm_w[s*2048..])
+__global__ void __launch_bounds__(256)
+k_r2_stage_a_norm(
+    const __half* __restrict__ e0,
+    const __half* __restrict__ prev_h4,
+    const __half* __restrict__ enorm_w,
+    const __half* __restrict__ hnorm_w,
+    __half* __restrict__ e_norm_out,
+    __half* __restrict__ h4_norm_out,
+    float eps) {
+  __shared__ float sm[8];
+  const int b = blockIdx.x;
+  const int by = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  const __half* src = (by == 0) ? (e0 + (int64_t)b * H_DIM)
+                                : (prev_h4 + ((int64_t)b * 4 + (by - 1)) * H_DIM);
+  const __half* w = (by == 0) ? enorm_w : (hnorm_w + (int64_t)(by - 1) * H_DIM);
+  __half* dst = (by == 0) ? (e_norm_out + (int64_t)b * H_DIM)
+                          : (h4_norm_out + ((int64_t)b * 4 + (by - 1)) * H_DIM);
+
+  const uint4 xv = *reinterpret_cast<const uint4*>(src + col);
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + col));
+  float xf[8], wf[8], ov[8];
+  q4sdp::dp_unpack8(xv, xf);
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) ss = fmaf(xf[e], xf[e], ss);
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+  q4sdp::dp_unpack8(wv, wf);
+#pragma unroll
+  for (int e = 0; e < 8; e++) ov[e] = xf[e] * inv * (1.0f + wf[e]);
+  *reinterpret_cast<uint4*>(dst + col) = q4sdp::dp_pack8(ov);
+}
+
+// R2 Stage A Fuse + Initial Layer-0 HC3 Group RMSNorm: Grid (B * 8, 3), Block 256.
+//   row = blockIdx.x = b * 8 + slot, s = blockIdx.y in {0, 1, 2}.
+//   Writes hyper_h_f32[row, s*2048..] and hc_normed[row, s*2048..].
+__global__ void __launch_bounds__(256)
+k_r2_stage_a_fuse(
+    const __half* __restrict__ e0,         // [B, 2048]
+    const __half* __restrict__ e_proj,     // [B, 2048]
+    const __half* __restrict__ h4_proj,    // [B, 4, 2048]
+    const __half* __restrict__ b3_delta,   // [B, 3, 2048] (optional, nullptr if b3_rank==0)
+    const __half* __restrict__ slot0_gate, // [3, 2048]
+    const __half* __restrict__ mask_emb,   // [7, 3, 2048]
+    const __half* __restrict__ slot_gate,  // [7, 3, 2048]
+    const __half* __restrict__ ln0_w,      // [3, 2048]
+    float* __restrict__ hyper_h_f32,       // [B*8, 3*2048]
+    __half* __restrict__ hc_normed,        // [B*8, 3*2048]
+    float eps) {
+  __shared__ float sm[8];
+  const int row = blockIdx.x;
+  const int s = blockIdx.y;
+  const int b = row / BLK;
+  const int slot = row % BLK;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  const uint4 h4v = *reinterpret_cast<const uint4*>(h4_proj + ((int64_t)b * 4 + s) * H_DIM + col);
+  float h3[8];
+  q4sdp::dp_unpack8(h4v, h3);
+  if (b3_delta != nullptr) {
+    const uint4 b3v = *reinterpret_cast<const uint4*>(b3_delta + ((int64_t)b * 3 + s) * H_DIM + col);
+    float b3f[8];
+    q4sdp::dp_unpack8(b3v, b3f);
+#pragma unroll
+    for (int e = 0; e < 8; e++) h3[e] += b3f[e];
+  }
+
+  float val[8];
+  if (slot == 0) {
+    const uint4 e0v = *reinterpret_cast<const uint4*>(e0 + (int64_t)b * H_DIM + col);
+    const uint4 epv = *reinterpret_cast<const uint4*>(e_proj + (int64_t)b * H_DIM + col);
+    const uint4 gwv = __ldg(reinterpret_cast<const uint4*>(slot0_gate + (int64_t)s * H_DIM + col));
+    float e0f[8], epf[8], gwf[8];
+    q4sdp::dp_unpack8(e0v, e0f);
+    q4sdp::dp_unpack8(epv, epf);
+    q4sdp::dp_unpack8(gwv, gwf);
+#pragma unroll
+    for (int e = 0; e < 8; e++) val[e] = fmaf(gwf[e], epf[e] + h3[e], e0f[e]);
+  } else {
+    const size_t ms_off = ((size_t)(slot - 1) * 3 + (size_t)s) * H_DIM + col;
+    const uint4 mkv = __ldg(reinterpret_cast<const uint4*>(mask_emb + ms_off));
+    const uint4 sgv = __ldg(reinterpret_cast<const uint4*>(slot_gate + ms_off));
+    float mkf[8], sgf[8];
+    q4sdp::dp_unpack8(mkv, mkf);
+    q4sdp::dp_unpack8(sgv, sgf);
+#pragma unroll
+    for (int e = 0; e < 8; e++) val[e] = fmaf(sgf[e], h3[e], mkf[e]);
+  }
+
+  const size_t out_off = ((size_t)row * 3 + (size_t)s) * H_DIM + col;
+  float4* ho = reinterpret_cast<float4*>(hyper_h_f32 + out_off);
+  ho[0] = make_float4(val[0], val[1], val[2], val[3]);
+  ho[1] = make_float4(val[4], val[5], val[6], val[7]);
+
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) ss = fmaf(val[e], val[e], ss);
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(ln0_w + (int64_t)s * H_DIM + col));
+  float wf[8], ov[8];
+  q4sdp::dp_unpack8(wv, wf);
+#pragma unroll
+  for (int e = 0; e < 8; e++) ov[e] = val[e] * inv * (1.0f + wf[e]);
+  *reinterpret_cast<uint4*>(hc_normed + out_off) = q4sdp::dp_pack8(ov);
+}
+
+// R2 HC3 Down Activation + Injection Sigmoid: Grid (N8,), Block 256.
+//   in_raw [N8, in_stride]: cols 0..lowrank-1 -> d_act = silu(x / 3.0) fp16;
+//   if inj_out != nullptr: cols lowrank..lowrank+2 -> inj_out = 2.0 * sigmoid(x / 3.0) fp32.
+__global__ void __launch_bounds__(256)
+k_hc3_down_act(
+    const __half* __restrict__ in_raw,
+    __half* __restrict__ d_act,
+    float* __restrict__ inj_out,
+    int in_stride,
+    int lowrank) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const __half* src = in_raw + (int64_t)row * in_stride;
+  if (tid < lowrank) {
+    const float x = __half2float(src[tid]) * (1.0f / 3.0f);
+    d_act[(int64_t)row * lowrank + tid] = __float2half_rn(x * sigmoid_f(x));
+  }
+  if (inj_out != nullptr && tid < 3) {
+    const float g = __half2float(src[lowrank + tid]) * (1.0f / 3.0f);
+    inj_out[(int64_t)row * 3 + tid] = 2.0f * sigmoid_f(g);
+  }
+}
+
+// R2 HC3 Weighted Mix: Grid (N8,), Block 256.
+//   mixed[row, col] = (1/3) * sum_{s=0..2} sigmoid(up_out[row, s*2048 + col]) * normed[row, s*2048 + col]
+__global__ void __launch_bounds__(256)
+k_hc3_mix_weighted(
+    const __half* __restrict__ normed,
+    const __half* __restrict__ up_out,
+    __half* __restrict__ mixed_out) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+  float acc[8];
+#pragma unroll
+  for (int e = 0; e < 8; e++) acc[e] = 0.f;
+
+  for (int s = 0; s < 3; s++) {
+    const size_t off = ((size_t)row * 3 + (size_t)s) * H_DIM + col;
+    const uint4 nv = *reinterpret_cast<const uint4*>(normed + off);
+    const uint4 uv = *reinterpret_cast<const uint4*>(up_out + off);
+    float nf[8], uf[8];
+    q4sdp::dp_unpack8(nv, nf);
+    q4sdp::dp_unpack8(uv, uf);
+#pragma unroll
+    for (int e = 0; e < 8; e++) acc[e] = fmaf(sigmoid_f(uf[e]), nf[e], acc[e]);
+  }
+#pragma unroll
+  for (int e = 0; e < 8; e++) acc[e] *= (1.0f / 3.0f);
+  *reinterpret_cast<uint4*>(mixed_out + (int64_t)row * H_DIM + col) = q4sdp::dp_pack8(acc);
+}
+
+// R2 HC3 Combine + Next HC3 Group RMSNorm (non-DirectPush / AllReduce / TP1 fallback): Grid (N8,), Block 256.
+__global__ void __launch_bounds__(256)
+k_hc3_combine_norm(
+    const __half* __restrict__ block_out,
+    float* __restrict__ hyper_h_f32,
+    const float* __restrict__ inj,
+    const __half* __restrict__ next_hc_norm_w,
+    __half* __restrict__ out_normed,
+    float eps) {
+  __shared__ float sm[8];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  const uint4 bv = *reinterpret_cast<const uint4*>(block_out + (int64_t)row * H_DIM + col);
+  float blk[8];
+  q4sdp::dp_unpack8(bv, blk);
+  const float* inj_row = inj + (int64_t)row * 3;
+
+  for (int s = 0; s < 3; s++) {
+    const float g = __ldg(inj_row + s);
+    const size_t off = ((size_t)row * 3 + (size_t)s) * H_DIM + col;
+    float4* hp = reinterpret_cast<float4*>(hyper_h_f32 + off);
+    const float4 h0 = hp[0], h1 = hp[1];
+    float acc[8] = {
+        fmaf(blk[0], g, h0.x), fmaf(blk[1], g, h0.y), fmaf(blk[2], g, h0.z), fmaf(blk[3], g, h0.w),
+        fmaf(blk[4], g, h1.x), fmaf(blk[5], g, h1.y), fmaf(blk[6], g, h1.z), fmaf(blk[7], g, h1.w),
+    };
+    hp[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    hp[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+
+    float ss = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) ss = fmaf(acc[e], acc[e], ss);
+    const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_hc_norm_w + (int64_t)s * H_DIM + col));
+    float wf[8], ov[8];
+    q4sdp::dp_unpack8(wv, wf);
+#pragma unroll
+    for (int e = 0; e < 8; e++) ov[e] = acc[e] * inv * (1.0f + wf[e]);
+    *reinterpret_cast<uint4*>(out_normed + off) = q4sdp::dp_pack8(ov);
+  }
+}
+
+// R2 Stage C Init Prep: Grid (B, 4 * K_active + 2), Block 256.
+//   by == 0:                 hb_norm(h_B[b*8 + 0]) -> inp0_c[b, 0..2047]
+//   by == 1:                 e_norm(e0[b])         -> e_norm_c[b] & inp0_c[b, 2048..4095]
+//   by in [2 .. K+1]:        hb_norm(h_B[b*8 + slot]) -> hb_norm_all[(slot-1)*B + b]
+//   by in [K+2 .. 4*K+1]:    hh_norm_s(hyper_h_f32[b*8 + slot, s]) -> hh_norm_all[((slot-1)*B + b)*3 + s]
+__global__ void __launch_bounds__(256)
+k_stage_c_r2_prep_init(
+    const float* __restrict__ hyper_h_f32,  // [B*8, 3*2048] fp32
+    const __half* __restrict__ h_B,         // [B*8, 2048] fp16
+    const __half* __restrict__ e0,          // [B, 2048] fp16
+    const __half* __restrict__ hh_norm_w,   // [3*2048] fp16
+    const __half* __restrict__ hb_norm_w,   // [2048] fp16
+    const __half* __restrict__ e_norm_w,    // [2048] fp16
+    __half* __restrict__ hh_norm_all,       // [K*B, 3*2048] fp16 (slot-major)
+    __half* __restrict__ hb_norm_all,       // [K*B, 2048] fp16 (slot-major)
+    __half* __restrict__ e_norm_c,          // [B, 2048] fp16
+    __half* __restrict__ inp0_c,            // [B, 4096] fp16
+    int B,
+    int K_active,
+    float eps) {
+  __shared__ float sm[8];
+  const int b = blockIdx.x;
+  const int by = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  float xf[8];
+  const __half* w;
+  if (by >= K_active + 2) {
+    const int idx = by - (K_active + 2);
+    const int k = idx / 3;
+    const int s = idx % 3;
+    const int slot = k + 1;
+    const size_t src_off = ((size_t)(b * BLK + slot) * 3 + (size_t)s) * H_DIM + col;
+    const float4* hp = reinterpret_cast<const float4*>(hyper_h_f32 + src_off);
+    const float4 h0 = hp[0], h1 = hp[1];
+    xf[0] = h0.x; xf[1] = h0.y; xf[2] = h0.z; xf[3] = h0.w;
+    xf[4] = h1.x; xf[5] = h1.y; xf[6] = h1.z; xf[7] = h1.w;
+    w = hh_norm_w + (size_t)s * H_DIM;
+  } else if (by == 1) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(e0 + (int64_t)b * H_DIM + col);
+    q4sdp::dp_unpack8(xv, xf);
+    w = e_norm_w;
+  } else {
+    const int slot = (by == 0) ? 0 : (by - 1);
+    const uint4 xv = *reinterpret_cast<const uint4*>(h_B + (int64_t)(b * BLK + slot) * H_DIM + col);
+    q4sdp::dp_unpack8(xv, xf);
+    w = hb_norm_w;
+  }
+
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) ss = fmaf(xf[e], xf[e], ss);
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + col));
+  float wf[8], ov[8];
+  q4sdp::dp_unpack8(wv, wf);
+#pragma unroll
+  for (int e = 0; e < 8; e++) ov[e] = xf[e] * inv * (1.0f + wf[e]);
+  const uint4 packed = q4sdp::dp_pack8(ov);
+
+  if (by == 0) {
+    *reinterpret_cast<uint4*>(inp0_c + (int64_t)b * (2 * H_DIM) + col) = packed;
+  } else if (by == 1) {
+    *reinterpret_cast<uint4*>(e_norm_c + (int64_t)b * H_DIM + col) = packed;
+    *reinterpret_cast<uint4*>(inp0_c + (int64_t)b * (2 * H_DIM) + H_DIM + col) = packed;
+  } else if (by < K_active + 2) {
+    const int k = by - 2;
+    *reinterpret_cast<uint4*>(hb_norm_all + (int64_t)(k * B + b) * H_DIM + col) = packed;
+  } else {
+    const int idx = by - (K_active + 2);
+    const int k = idx / 3;
+    const int s = idx % 3;
+    *reinterpret_cast<uint4*>(hh_norm_all + ((int64_t)(k * B + b) * 3 + s) * H_DIM + col) = packed;
+  }
+}
+
+// R2 Stage C Fallback Add Slot Residual + final_out_norm: Grid (B,), Block 256.
+__global__ void __launch_bounds__(256)
+k_add_slot_residual_norm(
+    const __half* __restrict__ h_block,
+    const __half* __restrict__ delta,
+    const __half* __restrict__ norm_w,
+    __half* __restrict__ out,
+    int slot,
+    float eps) {
+  __shared__ float sm[8];
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+  const uint4 hv = *reinterpret_cast<const uint4*>(h_block + (int64_t)(b * BLK + slot) * H_DIM + col);
+  const uint4 dv = *reinterpret_cast<const uint4*>(delta + (int64_t)b * H_DIM + col);
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w + col));
+  float hf[8], df[8];
+  q4sdp::dp_unpack8(hv, hf);
+  q4sdp::dp_unpack8(dv, df);
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) {
+    hf[e] += df[e];
+    ss = fmaf(hf[e], hf[e], ss);
+  }
+  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
+  float wf[8], ov[8];
+  q4sdp::dp_unpack8(wv, wf);
+#pragma unroll
+  for (int e = 0; e < 8; e++) ov[e] = hf[e] * inv * (1.0f + wf[e]);
+  *reinterpret_cast<uint4*>(out + (int64_t)b * H_DIM + col) = q4sdp::dp_pack8(ov);
 }
 
 __global__ void __launch_bounds__(256)
@@ -2399,13 +2738,22 @@ void q4s_dfly2_extract_inputs(
   const bool pos64 = (positions.dtype() == torch::kLong);
   const bool ls64 = (last_sampled.dtype() == torch::kLong);
   const bool np64 = (next_prefill.dtype() == torch::kLong);
-  const bool contract_hc = (last_hidden.size(1) == 4 * H_DIM);
-  TORCH_CHECK(last_hidden.size(1) == H_DIM || contract_hc,
-              "q4s_dfly2_extract_inputs: expected hidden dim 2048 or 8192, got ", last_hidden.size(1));
+  const int64_t in_dim = last_hidden.size(1);
+  const int64_t out_dim = out_prev_hidden.size(1);
+  int hid_mode = 0;
+  if (out_dim == 4 * H_DIM) {
+    TORCH_CHECK(in_dim == 4 * H_DIM,
+                "q4s_dfly2_extract_inputs: out_prev_hidden width 8192 requires last_hidden width 8192, got ", in_dim);
+    hid_mode = 2;
+  } else {
+    TORCH_CHECK(out_dim == H_DIM && (in_dim == H_DIM || in_dim == 4 * H_DIM),
+                "q4s_dfly2_extract_inputs: expected hidden dim 2048 or 8192, got in=", in_dim, " out=", out_dim);
+    hid_mode = (in_dim == 4 * H_DIM) ? 1 : 0;
+  }
   const void* np_ptr = next_prefill.data_ptr();
 
-#define LAUNCH_Q4S_EX(P64, L64, N64, CHC) \
-  k_extract_inputs<P64, L64, N64, CHC><<<(unsigned)B_pad, 256, 0, st>>>( \
+#define LAUNCH_Q4S_EX(P64, L64, N64, HM) \
+  k_extract_inputs<P64, L64, N64, HM><<<(unsigned)B_pad, 256, 0, st>>>( \
       qsl.data_ptr<int>(), seq_lens.data_ptr<int>(), idx_map.data_ptr<int>(), pos_ptr, pos_stride, \
       reinterpret_cast<const __half*>(last_hidden.data_ptr<at::Half>()), num_sampled.data_ptr<int>(), \
       num_rejected.data_ptr<int>(), last_sampled.data_ptr(), np_ptr, out_anchor_tok.data_ptr<int>(), \
@@ -2413,24 +2761,32 @@ void q4s_dfly2_extract_inputs(
       reinterpret_cast<__half*>(out_prev_hidden.data_ptr<at::Half>()), out_req_slots.data_ptr<int>(), \
       out_last_tok_idx.data_ptr<int>(), (int)num_reqs, (int)B_pad, (int)max_model_len)
 
-  const int key = (contract_hc ? 8 : 0) | (pos64 ? 4 : 0) | (ls64 ? 2 : 0) | (np64 ? 1 : 0);
+  const int key = (hid_mode << 3) | (pos64 ? 4 : 0) | (ls64 ? 2 : 0) | (np64 ? 1 : 0);
   switch (key) {
-    case 0:  LAUNCH_Q4S_EX(false, false, false, false); break;
-    case 1:  LAUNCH_Q4S_EX(false, false, true,  false); break;
-    case 2:  LAUNCH_Q4S_EX(false, true,  false, false); break;
-    case 3:  LAUNCH_Q4S_EX(false, true,  true,  false); break;
-    case 4:  LAUNCH_Q4S_EX(true,  false, false, false); break;
-    case 5:  LAUNCH_Q4S_EX(true,  false, true,  false); break;
-    case 6:  LAUNCH_Q4S_EX(true,  true,  false, false); break;
-    case 7:  LAUNCH_Q4S_EX(true,  true,  true,  false); break;
-    case 8:  LAUNCH_Q4S_EX(false, false, false, true);  break;
-    case 9:  LAUNCH_Q4S_EX(false, false, true,  true);  break;
-    case 10: LAUNCH_Q4S_EX(false, true,  false, true);  break;
-    case 11: LAUNCH_Q4S_EX(false, true,  true,  true);  break;
-    case 12: LAUNCH_Q4S_EX(true,  false, false, true);  break;
-    case 13: LAUNCH_Q4S_EX(true,  false, true,  true);  break;
-    case 14: LAUNCH_Q4S_EX(true,  true,  false, true);  break;
-    case 15: LAUNCH_Q4S_EX(true,  true,  true,  true);  break;
+    case 0:  LAUNCH_Q4S_EX(false, false, false, 0); break;
+    case 1:  LAUNCH_Q4S_EX(false, false, true,  0); break;
+    case 2:  LAUNCH_Q4S_EX(false, true,  false, 0); break;
+    case 3:  LAUNCH_Q4S_EX(false, true,  true,  0); break;
+    case 4:  LAUNCH_Q4S_EX(true,  false, false, 0); break;
+    case 5:  LAUNCH_Q4S_EX(true,  false, true,  0); break;
+    case 6:  LAUNCH_Q4S_EX(true,  true,  false, 0); break;
+    case 7:  LAUNCH_Q4S_EX(true,  true,  true,  0); break;
+    case 8:  LAUNCH_Q4S_EX(false, false, false, 1); break;
+    case 9:  LAUNCH_Q4S_EX(false, false, true,  1); break;
+    case 10: LAUNCH_Q4S_EX(false, true,  false, 1); break;
+    case 11: LAUNCH_Q4S_EX(false, true,  true,  1); break;
+    case 12: LAUNCH_Q4S_EX(true,  false, false, 1); break;
+    case 13: LAUNCH_Q4S_EX(true,  false, true,  1); break;
+    case 14: LAUNCH_Q4S_EX(true,  true,  false, 1); break;
+    case 15: LAUNCH_Q4S_EX(true,  true,  true,  1); break;
+    case 16: LAUNCH_Q4S_EX(false, false, false, 2); break;
+    case 17: LAUNCH_Q4S_EX(false, false, true,  2); break;
+    case 18: LAUNCH_Q4S_EX(false, true,  false, 2); break;
+    case 19: LAUNCH_Q4S_EX(false, true,  true,  2); break;
+    case 20: LAUNCH_Q4S_EX(true,  false, false, 2); break;
+    case 21: LAUNCH_Q4S_EX(true,  false, true,  2); break;
+    case 22: LAUNCH_Q4S_EX(true,  true,  false, 2); break;
+    case 23: LAUNCH_Q4S_EX(true,  true,  true,  2); break;
   }
 #undef LAUNCH_Q4S_EX
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_extract_inputs failed");
@@ -3038,17 +3394,157 @@ void q4s_dfly2_stage_c_qk_silu(
     torch::Tensor blk_v, torch::Tensor out_in, int64_t slot, double eps) {
   const int B = (int)mega.size(0);
   if (B <= 0) return;
+  const int hc_i = (int)out_in.size(1);
+  TORCH_CHECK(hc_i == 512 || hc_i == 1024, "q4s_dfly2_stage_c_qk_silu: expected hc_i in {512, 1024}, got ", hc_i);
   const at::cuda::CUDAGuard guard(mega.device());
-  k_stage_c_qk_silu<<<(unsigned)B, 192, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __half*>(mega.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
-      reinterpret_cast<const __half*>(q_norm_w.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(k_blk_norm_w.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(blk_k.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(blk_v.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
-      (int)mega.stride(0), (int)out_in.stride(0), (int)slot, (float)eps);
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (hc_i == 1024) {
+    k_stage_c_qk_silu<1024><<<(unsigned)B, 192, 0, st>>>(
+        reinterpret_cast<const __half*>(mega.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
+        reinterpret_cast<const __half*>(q_norm_w.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(k_blk_norm_w.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(blk_k.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(blk_v.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
+        (int)mega.stride(0), (int)out_in.stride(0), (int)slot, (float)eps);
+  } else {
+    k_stage_c_qk_silu<512><<<(unsigned)B, 192, 0, st>>>(
+        reinterpret_cast<const __half*>(mega.data_ptr<at::Half>()), anchor_pos.data_ptr<int>(),
+        reinterpret_cast<const __half*>(q_norm_w.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(k_blk_norm_w.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(blk_k.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(blk_v.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(out_in.data_ptr<at::Half>()),
+        (int)mega.stride(0), (int)out_in.stride(0), (int)slot, (float)eps);
+  }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_stage_c_qk_silu failed");
+}
+
+void q4s_dfly2_r2_stage_a_norm(
+    torch::Tensor e0, torch::Tensor prev_h4, torch::Tensor enorm_w, torch::Tensor hnorm_w,
+    torch::Tensor e_norm_out, torch::Tensor h4_norm_out, double eps) {
+  const int B = (int)e0.size(0);
+  if (B <= 0) return;
+  const at::cuda::CUDAGuard guard(e0.device());
+  k_r2_stage_a_norm<<<dim3((unsigned)B, 5u), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(e0.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(prev_h4.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(enorm_w.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(hnorm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(e_norm_out.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(h4_norm_out.data_ptr<at::Half>()),
+      (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_r2_stage_a_norm failed");
+}
+
+void q4s_dfly2_r2_stage_a_fuse(
+    torch::Tensor e0, torch::Tensor e_proj, torch::Tensor h4_proj,
+    c10::optional<torch::Tensor> b3_delta, torch::Tensor slot0_gate,
+    torch::Tensor mask_emb, torch::Tensor slot_gate, torch::Tensor ln0_w,
+    torch::Tensor hyper_h_f32, torch::Tensor hc_normed, double eps) {
+  const int N = (int)hyper_h_f32.size(0);
+  if (N <= 0) return;
+  const at::cuda::CUDAGuard guard(e0.device());
+  const __half* b3_ptr = (b3_delta.has_value() && b3_delta->numel() > 0)
+      ? reinterpret_cast<const __half*>(b3_delta->data_ptr<at::Half>())
+      : nullptr;
+  k_r2_stage_a_fuse<<<dim3((unsigned)N, 3u), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(e0.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e_proj.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(h4_proj.data_ptr<at::Half>()),
+      b3_ptr,
+      reinterpret_cast<const __half*>(slot0_gate.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(mask_emb.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(slot_gate.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(ln0_w.data_ptr<at::Half>()),
+      hyper_h_f32.data_ptr<float>(),
+      reinterpret_cast<__half*>(hc_normed.data_ptr<at::Half>()),
+      (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_r2_stage_a_fuse failed");
+}
+
+void q4s_dfly2_hc3_down_act(
+    torch::Tensor in_raw, torch::Tensor d_act, c10::optional<torch::Tensor> inj_out) {
+  const int N = (int)in_raw.size(0);
+  if (N <= 0) return;
+  const int lowrank = (int)d_act.size(1);
+  TORCH_CHECK(lowrank <= 256 && in_raw.stride(1) == 1 && d_act.is_contiguous());
+  const at::cuda::CUDAGuard guard(in_raw.device());
+  float* inj_ptr = (inj_out.has_value() && inj_out->numel() > 0) ? inj_out->data_ptr<float>() : nullptr;
+  k_hc3_down_act<<<(unsigned)N, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(in_raw.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(d_act.data_ptr<at::Half>()),
+      inj_ptr, (int)in_raw.stride(0), lowrank);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_hc3_down_act failed");
+}
+
+void q4s_dfly2_hc3_mix_weighted(
+    torch::Tensor normed, torch::Tensor up_out, torch::Tensor mixed_out) {
+  const int N = (int)normed.size(0);
+  if (N <= 0) return;
+  const at::cuda::CUDAGuard guard(normed.device());
+  k_hc3_mix_weighted<<<(unsigned)N, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(normed.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(up_out.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(mixed_out.data_ptr<at::Half>()));
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_hc3_mix_weighted failed");
+}
+
+void q4s_dfly2_hc3_combine_norm(
+    torch::Tensor block_out, torch::Tensor hyper_h_f32, torch::Tensor inj,
+    torch::Tensor next_hc_norm_w, torch::Tensor out_normed, double eps) {
+  const int N = (int)block_out.size(0);
+  if (N <= 0) return;
+  const at::cuda::CUDAGuard guard(block_out.device());
+  k_hc3_combine_norm<<<(unsigned)N, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(block_out.data_ptr<at::Half>()),
+      hyper_h_f32.data_ptr<float>(),
+      inj.data_ptr<float>(),
+      reinterpret_cast<const __half*>(next_hc_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(out_normed.data_ptr<at::Half>()),
+      (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_hc3_combine_norm failed");
+}
+
+void q4s_dfly2_stage_c_r2_prep_init(
+    torch::Tensor hyper_h_f32, torch::Tensor h_B, torch::Tensor e0,
+    torch::Tensor hh_norm_w, torch::Tensor hb_norm_w, torch::Tensor e_norm_w,
+    torch::Tensor hh_norm_all, torch::Tensor hb_norm_all,
+    torch::Tensor e_norm_c, torch::Tensor inp0_c, int64_t K_active, double eps) {
+  const int B = (int)e0.size(0);
+  if (B <= 0 || K_active <= 0) return;
+  const at::cuda::CUDAGuard guard(h_B.device());
+  dim3 grid((unsigned)B, (unsigned)(4 * K_active + 2));
+  k_stage_c_r2_prep_init<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      hyper_h_f32.data_ptr<float>(),
+      reinterpret_cast<const __half*>(h_B.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e0.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(hh_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(hb_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(e_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(hh_norm_all.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(hb_norm_all.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(e_norm_c.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(inp0_c.data_ptr<at::Half>()),
+      B, (int)K_active, (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_stage_c_r2_prep_init failed");
+}
+
+void q4s_dfly2_add_slot_residual_norm(
+    torch::Tensor h_block, torch::Tensor delta, torch::Tensor norm_w,
+    torch::Tensor out, int64_t slot, double eps) {
+  const int B = (int)delta.size(0);
+  if (B <= 0) return;
+  const at::cuda::CUDAGuard guard(delta.device());
+  k_add_slot_residual_norm<<<(unsigned)B, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(h_block.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(delta.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+      (int)slot, (float)eps);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_add_slot_residual_norm failed");
 }
 
 void q4s_dfly2_add_slot_residual(
@@ -3198,6 +3694,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_c_slot0_kv", &q4s_dfly2_stage_c_slot0_kv);
   m.def("stage_c_qk_silu", &q4s_dfly2_stage_c_qk_silu);
   m.def("add_slot_residual", &q4s_dfly2_add_slot_residual);
+  m.def("add_slot_residual_norm", &q4s_dfly2_add_slot_residual_norm);
+  m.def("r2_stage_a_norm", &q4s_dfly2_r2_stage_a_norm);
+  m.def("r2_stage_a_fuse", &q4s_dfly2_r2_stage_a_fuse);
+  m.def("hc3_down_act", &q4s_dfly2_hc3_down_act);
+  m.def("hc3_mix_weighted", &q4s_dfly2_hc3_mix_weighted);
+  m.def("hc3_combine_norm", &q4s_dfly2_hc3_combine_norm);
+  m.def("stage_c_r2_prep_init", &q4s_dfly2_stage_c_r2_prep_init);
   m.def("gemma_rmsnorm_res", &q4s_dfly2_gemma_rmsnorm_res);
   m.def("pick_pack_direct_push", &q4s_dfly2_pick_pack_direct_push);
   m.def("pick_pack_with_embed", &q4s_dfly2_pick_pack_with_embed);

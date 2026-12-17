@@ -520,7 +520,12 @@ class QPN8Linear(nn.Module):
             return out
         from vllm.model_executor.kernels.linear.qpn.fp8 import dispatch_channel_rows
 
-        dispatch_channel_rows(out, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+        if out.is_contiguous():
+            dispatch_channel_rows(out, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+        else:
+            tmp = torch.empty((m, self.n_pad), dtype=out.dtype, device=out.device)
+            dispatch_channel_rows(tmp, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+            out.copy_(tmp[:, : out.shape[1]])
         return out
 
     def forward_add_into(self, x: torch.Tensor, bias_mat: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
@@ -587,6 +592,62 @@ class DenseMLP(nn.Module):
         return self.down.forward_into(mid, out)
 
 
+class R2HC3Module(nn.Module):
+    """Exact Qwen4 GatedResidual HC3 module (`hc_count=3, hc_lowrank=192`) in FP16 TensorCore layout.
+
+    Fuses `input_mix_weight_down [192, 6144]` and optional `block_inject_weight [3, 6144]` into a
+    single `[6144, 200]` (8-aligned for sm_70 HMMA Tensor Cores!) HGEMM so `hc_normed` is read once.
+    """
+
+    def __init__(
+        self,
+        sd: dict[str, torch.Tensor],
+        prefix: str,
+        device: torch.device,
+        *,
+        hc_count: int = 3,
+        hc_lowrank: int = 192,
+        use_combine: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hc_count = int(hc_count)
+        self.hc_dim = self.hc_count * H_DIM
+        self.lowrank = int(hc_lowrank)
+        self.use_combine = bool(use_combine)
+        self.down_out_pad = ((self.lowrank + (self.hc_count if use_combine else 0) + 7) // 8) * 8
+
+        self.register_buffer(
+            "hc_norm_w",
+            sd[f"{prefix}.hc_norm.weight"].reshape(self.hc_dim).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        w_down = _shard_to_f32(_extract_linear_f32_shard(sd, f"{prefix}.input_mix_weight_down", 0, 0, self.lowrank))
+        w_up = _shard_to_f32(_extract_linear_f32_shard(sd, f"{prefix}.input_mix_weight_up", 0, 0, self.hc_dim))
+
+        down_pad = torch.zeros((self.down_out_pad, self.hc_dim), dtype=torch.float16)
+        down_pad[: self.lowrank].copy_(w_down.to(torch.float16))
+        if self.use_combine:
+            w_inj = _shard_to_f32(_extract_linear_f32_shard(sd, f"{prefix}.block_inject_weight", 0, 0, self.hc_count))
+            down_pad[self.lowrank : self.lowrank + self.hc_count].copy_(w_inj.to(torch.float16))
+        self.register_buffer("down_inj_wt", down_pad.t().contiguous().to(device=device), persistent=False)
+        self.register_buffer("up_wt", w_up.to(torch.float16).t().contiguous().to(device=device), persistent=False)
+
+    def mix_into(
+        self,
+        hc_normed: torch.Tensor,
+        down_buf: torch.Tensor,
+        d_act_buf: torch.Tensor,
+        up_buf: torch.Tensor,
+        mixed_out: torch.Tensor,
+        inj_out: torch.Tensor | None,
+    ) -> None:
+        ext = dfly2_ops_ext()
+        torch.mm(hc_normed, self.down_inj_wt, out=down_buf)
+        ext.hc3_down_act(down_buf, d_act_buf, inj_out)
+        torch.mm(d_act_buf, self.up_wt, out=up_buf)
+        ext.hc3_mix_weighted(hc_normed, up_buf, mixed_out)
+
+
 class Q4SDFly2BackboneLayer(nn.Module):
     def __init__(
         self,
@@ -596,10 +657,12 @@ class Q4SDFly2BackboneLayer(nn.Module):
         qkv_proj: nn.Module,
         o_proj: nn.Module,
         mlp: nn.Module,
-        input_ln: torch.Tensor,
-        post_ln: torch.Tensor,
+        input_ln: torch.Tensor | None,
+        post_ln: torch.Tensor | None,
         q_norm: torch.Tensor,
         k_norm: torch.Tensor,
+        attn_hc: R2HC3Module | None = None,
+        mlp_hc: R2HC3Module | None = None,
     ) -> None:
         super().__init__()
         self.idx = int(idx)
@@ -608,8 +671,16 @@ class Q4SDFly2BackboneLayer(nn.Module):
         self.qkv_proj = qkv_proj
         self.o_proj = o_proj
         self.mlp = mlp
-        self.register_buffer("input_ln", input_ln, persistent=False)
-        self.register_buffer("post_ln", post_ln, persistent=False)
+        self.attn_hc = attn_hc
+        self.mlp_hc = mlp_hc
+        if input_ln is not None:
+            self.register_buffer("input_ln", input_ln, persistent=False)
+        else:
+            self.input_ln = None
+        if post_ln is not None:
+            self.register_buffer("post_ln", post_ln, persistent=False)
+        else:
+            self.post_ln = None
         self.register_buffer("q_norm", q_norm, persistent=False)
         self.register_buffer("k_norm", k_norm, persistent=False)
 
@@ -864,12 +935,48 @@ class Q4SDFly2DraftModel(nn.Module):
             ckpt_label = st_path.name
 
         self.ckpt_format = _detect_checkpoint_format(sd, cfg)
-        self.target_kv_layers = tuple(int(x) for x in cfg.get("target_kv_layers", TARGET_KV_LAYERS))
+        self.is_r2 = (
+            str(cfg.get("model_type", "") or "").strip().lower() == "q4_dfly2_kv_r2"
+            or "stage_a.mask_emb" in sd
+            or "final_hc_mixer.hc_norm.weight" in sd
+        )
+        default_kv_layers = (23, 27, 31, 35) if self.is_r2 else TARGET_KV_LAYERS
+        self.target_kv_layers = tuple(int(x) for x in cfg.get("target_kv_layers", default_kv_layers))
+        self.correction_kv_layer = int(
+            cfg.get("correction_kv_layer", 39 if self.is_r2 else self.target_kv_layers[-1])
+        )
+        all_taps = list(self.target_kv_layers)
+        if self.correction_kv_layer not in all_taps:
+            all_taps.append(self.correction_kv_layer)
+        self.all_tap_layers = tuple(all_taps)
+        self.correction_tap_idx = self.all_tap_layers.index(self.correction_kv_layer)
+
         self.gamma = int(cfg.get("gamma", MAX_GAMMA))
         self.block_size = int(cfg.get("block_size", BLK))
-        self.causal_intra_block = bool(cfg.get("causal_intra_block", False))
+        self.causal_intra_block = bool(
+            cfg.get("causal_draft_attn", cfg.get("causal_intra_block", False))
+        )
         assert self.block_size == BLK and self.gamma == MAX_GAMMA
         assert len(self.target_kv_layers) == NUM_LAYERS
+
+        self.hc_count = int(cfg.get("hc_count", 3 if self.is_r2 else 1))
+        self.hc_lowrank = int(cfg.get("hc_lowrank", 192))
+        self.b3_adapter_rank = int(
+            cfg.get("b3_adapter_rank", 256 if "stage_a.b3_down.weight" in sd else 0)
+        )
+        i_full = int(cfg.get("intermediate_size", 8192 if self.is_r2 else I_FULL))
+        hc_i_full = int(
+            cfg.get(
+                "hidden_correction_intermediate_size",
+                cfg.get("hc_intermediate_size", 4096 if self.is_r2 else HC_I_FULL),
+            )
+        )
+        assert i_full % 4 == 0 and hc_i_full % 4 == 0
+        self.i_local = i_full // 4
+        self.hc_i_local = hc_i_full // 4
+        self.hc_mega_out_local = self.hc_i_local * 2 + NQ_LOCAL * HD + HD * 2 + 64
+        self.hc_gate_raw_off = self.hc_i_local * 2 + NQ_LOCAL * HD + HD * 2
+        self.hc_out_in_local = self.hc_i_local + NQ_LOCAL * HD
 
         if self.linear_mode == "w4":
             dfly2_w4_ext()
@@ -877,7 +984,11 @@ class Q4SDFly2DraftModel(nn.Module):
         r = self.tp_rank
         mode = self.linear_mode
 
-        # ------------------------------------------------------------------ Stage A: mtp_fusion + mask_embedding
+        if self.is_r2:
+            self._init_r2_weights(sd, device, r, mode, ckpt_label)
+            return
+
+        # ------------------------------------------------------------------ Stage A (v1): mtp_fusion + mask_embedding
         self.register_buffer("mask_embedding", _norm_to_fp16(sd["mask_embedding"], device, H_DIM), persistent=False)
 
         # Support BOTH split (fc_embedding/fc_hidden/pre_fc_norm_*) AND fused (eh_proj/enorm/hnorm) layouts!
@@ -1066,12 +1177,233 @@ class Q4SDFly2DraftModel(nn.Module):
         if r == 0:
             nbytes = sum(b.numel() * b.element_size() for b in self.buffers() if b is not None)
             log.info(
-                "q4sfuse.dfly2: loaded %s (fmt=%s, mode=%s, gated_q=%s, kv_layers=%s, %.1f MB/GPU TP4, 0 B draft KV)",
+                "q4sfuse.dfly2: loaded %s (v1, fmt=%s, mode=%s, gated_q=%s, kv_layers=%s, %.1f MB/GPU TP4, 0 B draft KV)",
                 ckpt_label,
                 self.ckpt_format,
                 self.linear_mode,
                 self.gated_q,
                 self.target_kv_layers,
+                nbytes / 1e6,
+            )
+
+    def _init_r2_weights(
+        self,
+        sd: dict[str, torch.Tensor],
+        device: torch.device,
+        r: int,
+        mode: str,
+        ckpt_label: str,
+    ) -> None:
+        """Load DFly2-KV v2 (`R2-Lean-445M`, `HC3`, `I=8192`, `I_hc=4096`, taps `[23,27,31,35,39]`)."""
+        assert self.hc_count == 3, f"DFly2-KV v2 runtime expects hc_count=3, got {self.hc_count}"
+        hc_dim = self.hc_count * H_DIM  # 6144
+
+        # ---- Stage A (replicated exact FP16: ~21 MB/GPU, 0 TP comms, 0 W4 ingress noise) ----
+        self.register_buffer(
+            "r2_enorm", _norm_to_fp16(sd["stage_a.pre_fc_norm_embedding.weight"], device, H_DIM), persistent=False
+        )
+        self.register_buffer(
+            "r2_hnorm",
+            sd["stage_a.pre_fc_norm_hidden.weight"].reshape(4 * H_DIM).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "r2_slot0_gate",
+            sd["stage_a.slot0_gate"].reshape(3, H_DIM).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "r2_mask_emb",
+            sd["stage_a.mask_emb"].reshape(BLK - 1, 3, H_DIM).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "r2_slot_gate",
+            sd["stage_a.slot_gate"].reshape(BLK - 1, 3, H_DIM).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        w_fce = _shard_to_f32(_extract_linear_f32_shard(sd, "stage_a.fc_embedding", 0, 0, H_DIM))
+        w_fch = _shard_to_f32(_extract_linear_f32_shard(sd, "stage_a.fc_hidden", 0, 0, H_DIM))
+        self.register_buffer("r2_fc_emb_wt", w_fce.to(torch.float16).t().contiguous().to(device=device), persistent=False)
+        self.register_buffer("r2_fc_hid_wt", w_fch.to(torch.float16).t().contiguous().to(device=device), persistent=False)
+
+        if self.b3_adapter_rank > 0 and "stage_a.b3_down.weight" in sd:
+            w_b3d = _shard_to_f32(_extract_linear_f32_shard(sd, "stage_a.b3_down", 0, 0, self.b3_adapter_rank))
+            w_b3u = _shard_to_f32(_extract_linear_f32_shard(sd, "stage_a.b3_up", 0, 0, hc_dim))
+            self.register_buffer("r2_b3_down_wt", w_b3d.to(torch.float16).t().contiguous().to(device=device), persistent=False)
+            self.register_buffer("r2_b3_up_wt", w_b3u.to(torch.float16).t().contiguous().to(device=device), persistent=False)
+        else:
+            self.r2_b3_down_wt = None
+            self.r2_b3_up_wt = None
+
+        # ---- Stage B: 4x HC3 backbone layers (I=8192 -> i_local=2048, target KV [23, 27, 31, 35]) ----
+        layers: list[Q4SDFly2BackboneLayer] = []
+        self.gated_q = None
+        for li in range(NUM_LAYERS):
+            pfx = f"layers.{li}"
+            q_base = f"{pfx}.self_attn.q_proj"
+            q_key = next(
+                f"{q_base}.{s}" for s in ("weight", "weight_packed", "qweight") if f"{q_base}.{s}" in sd
+            )
+            q_total_out = int(sd[q_key].shape[0])
+            if q_total_out == 2 * NQ_FULL * HD:
+                gated_q = True
+                q_local = 2 * NQ_LOCAL * HD
+            elif q_total_out == NQ_FULL * HD:
+                gated_q = False
+                q_local = NQ_LOCAL * HD
+            else:
+                raise ValueError(f"{q_key}: expected out_features 8192 or 4096, got {q_total_out}")
+            if self.gated_q is None:
+                self.gated_q = gated_q
+
+            k_base = f"{pfx}.self_attn.k_proj"
+            k_key = next(
+                f"{k_base}.{s}" for s in ("weight", "weight_packed", "qweight") if f"{k_base}.{s}" in sd
+            )
+            kv_rank = (r // 2) if int(sd[k_key].shape[0]) == 2 * HD else r
+
+            q_part = _extract_linear_f32_shard(sd, f"{pfx}.self_attn.q_proj", 0, r * q_local, (r + 1) * q_local)
+            k_part = _extract_linear_f32_shard(sd, f"{pfx}.self_attn.k_proj", 0, kv_rank * HD, (kv_rank + 1) * HD)
+            v_part = _extract_linear_f32_shard(sd, f"{pfx}.self_attn.v_proj", 0, kv_rank * HD, (kv_rank + 1) * HD)
+            qkv_proj = _concat_linears([q_part, k_part, v_part], 0, device, mode)
+
+            o_part = _extract_linear_f32_shard(sd, f"{pfx}.self_attn.o_proj", 1, r * (NQ_LOCAL * HD), (r + 1) * (NQ_LOCAL * HD))
+            o_proj = _build_linear(o_part, device, mode)
+
+            g_part = _extract_linear_f32_shard(sd, f"{pfx}.mlp.gate_proj", 0, r * self.i_local, (r + 1) * self.i_local)
+            u_part = _extract_linear_f32_shard(sd, f"{pfx}.mlp.up_proj", 0, r * self.i_local, (r + 1) * self.i_local)
+            d_part = _extract_linear_f32_shard(sd, f"{pfx}.mlp.down_proj", 1, r * self.i_local, (r + 1) * self.i_local)
+            if mode == "w4":
+                gu_lin = _concat_linears([g_part, u_part], 0, device, "w4", gated=True)
+                d_lin = _build_linear(d_part, device, "w4")
+                assert isinstance(gu_lin, W4Linear) and isinstance(d_lin, W4Linear)
+                mlp_mod: nn.Module = W4GatedMLP(gu_lin, d_lin)
+            else:
+                gu_lin = _concat_linears([g_part, u_part], 0, device, mode, gated=False)
+                d_lin = _build_linear(d_part, device, mode)
+                mlp_mod = DenseMLP(gu_lin, d_lin)
+
+            attn_hc = R2HC3Module(sd, f"{pfx}.attn_hc", device, hc_count=3, hc_lowrank=self.hc_lowrank, use_combine=True)
+            mlp_hc = R2HC3Module(sd, f"{pfx}.mlp_hc", device, hc_count=3, hc_lowrank=self.hc_lowrank, use_combine=True)
+
+            layers.append(
+                Q4SDFly2BackboneLayer(
+                    idx=li,
+                    target_kv_layer=self.target_kv_layers[li],
+                    gated_q=gated_q,
+                    qkv_proj=qkv_proj,
+                    o_proj=o_proj,
+                    mlp=mlp_mod,
+                    input_ln=None,
+                    post_ln=None,
+                    q_norm=_norm_to_fp16(sd[f"{pfx}.self_attn.q_norm.weight"], device, HD),
+                    k_norm=_norm_to_fp16(sd[f"{pfx}.self_attn.k_norm.weight"], device, HD),
+                    attn_hc=attn_hc,
+                    mlp_hc=mlp_hc,
+                )
+            )
+        self.layers = nn.ModuleList(layers)
+        self.final_hc_mixer = R2HC3Module(
+            sd, "final_hc_mixer", device, hc_count=3, hc_lowrank=self.hc_lowrank, use_combine=False
+        )
+
+        # ---- Stage C: Q4R2HiddenStatesCorrection (I_hc=4096 -> hc_i_local=1024, L39 QSA) + final_out_norm ----
+        hc = "hidden_correction"
+        self.register_buffer(
+            "hc_hh_norm",
+            sd[f"{hc}.hidden_hc_norm.weight"].reshape(hc_dim).to(device=device, dtype=torch.float16).contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "hc_hb_norm", _norm_to_fp16(sd[f"{hc}.hidden_base_norm.weight"], device, H_DIM), persistent=False
+        )
+        self.register_buffer(
+            "hc_embed_norm", _norm_to_fp16(sd[f"{hc}.embed_norm.weight"], device, H_DIM), persistent=False
+        )
+        self.register_buffer(
+            "hc_q_norm", _norm_to_fp16(sd[f"{hc}.attention.q_norm.weight"], device, HD), persistent=False
+        )
+        self.register_buffer(
+            "hc_k_blk_norm", _norm_to_fp16(sd[f"{hc}.attention.k_blk_norm.weight"], device, HD), persistent=False
+        )
+        self.register_buffer(
+            "final_out_norm", _norm_to_fp16(sd["final_out_norm.weight"], device, H_DIM), persistent=False
+        )
+        self.register_buffer(
+            "hc_block_gate_bias",
+            sd[f"{hc}.attention.block_gate_bias"][r * NQ_LOCAL : (r + 1) * NQ_LOCAL, :BLK]
+            .to(device=device, dtype=torch.float16)
+            .contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "hc_block_rel_bias",
+            sd[f"{hc}.attention.block_rel_bias"][r * NQ_LOCAL : (r + 1) * NQ_LOCAL, :BLK]
+            .to(device=device, dtype=torch.float16)
+            .contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "hc_block_sink",
+            sd[f"{hc}.attention.block_sink"][r * NQ_LOCAL : (r + 1) * NQ_LOCAL]
+            .to(device=device, dtype=torch.float16)
+            .contiguous(),
+            persistent=False,
+        )
+
+        hc_k_key = next(
+            f"{hc}.attention.k_blk_proj.{s}"
+            for s in ("weight", "weight_packed", "qweight")
+            if f"{hc}.attention.k_blk_proj.{s}" in sd
+        )
+        hc_kv_rank = (r // 2) if int(sd[hc_k_key].shape[0]) == 2 * HD else r
+
+        # Hoisted FFN-h: [gate_proj_h (1024) | up_proj_h (1024)] x 6144
+        hc_gh = _extract_linear_f32_shard(sd, f"{hc}.gate_proj_h", 0, r * self.hc_i_local, (r + 1) * self.hc_i_local)
+        hc_uh = _extract_linear_f32_shard(sd, f"{hc}.up_proj_h", 0, r * self.hc_i_local, (r + 1) * self.hc_i_local)
+        self.hc_ffn_h = _concat_linears([hc_gh, hc_uh], 0, device, mode)
+
+        # Split FFN-e + Attn (h and e halves) into hoisted hc_attn_h [1600, 2048] + per-slot hc_mega_e [3648, 2048]
+        hc_ge = _extract_linear_f32_shard(sd, f"{hc}.gate_proj_e", 0, r * self.hc_i_local, (r + 1) * self.hc_i_local)
+        hc_ue = _extract_linear_f32_shard(sd, f"{hc}.up_proj_e", 0, r * self.hc_i_local, (r + 1) * self.hc_i_local)
+        hc_q = _extract_linear_f32_shard(sd, f"{hc}.attention.q_in", 0, r * (NQ_LOCAL * HD), (r + 1) * (NQ_LOCAL * HD))
+        hc_k = _extract_linear_f32_shard(sd, f"{hc}.attention.k_blk_proj", 0, hc_kv_rank * HD, (hc_kv_rank + 1) * HD)
+        hc_v = _extract_linear_f32_shard(sd, f"{hc}.attention.v_blk_proj", 0, hc_kv_rank * HD, (hc_kv_rank + 1) * HD)
+
+        bg_w = _shard_to_f32(_extract_linear_f32_shard(sd, f"{hc}.attention.block_gate", 0, r * NQ_LOCAL, (r + 1) * NQ_LOCAL))
+        bg_pad = torch.zeros((64, 2 * H_DIM), dtype=torch.float32)
+        bg_pad[:NQ_LOCAL].copy_(bg_w)
+
+        attn_full = torch.cat([_shard_to_f32(p) for p in (hc_q, hc_k, hc_v)] + [bg_pad], dim=0)  # [1600, 4096]
+        self.hc_attn_h = _build_linear((attn_full[:, :H_DIM].contiguous(), None, None), device, mode)
+        mega_e = torch.cat(
+            [_shard_to_f32(hc_ge), _shard_to_f32(hc_ue), attn_full[:, H_DIM:].contiguous()], dim=0
+        )  # [3648, 2048]
+        assert tuple(mega_e.shape) == (self.hc_mega_out_local, H_DIM)
+        self.hc_mega_e = _build_linear((mega_e.contiguous(), None, None), device, mode)
+        del attn_full, mega_e
+
+        self.hc_kv0_proj = _concat_linears([hc_k, hc_v], 0, device, mode)
+
+        # Merged output projection: [hc_down(1024) | hc_o(1024)] -> [2048, 2048]
+        hc_dn = _extract_linear_f32_shard(sd, f"{hc}.down_proj", 1, r * self.hc_i_local, (r + 1) * self.hc_i_local)
+        hc_o = _extract_linear_f32_shard(sd, f"{hc}.attention.o_proj", 1, r * (NQ_LOCAL * HD), (r + 1) * (NQ_LOCAL * HD))
+        self.hc_out_proj = _concat_linears([hc_dn, hc_o], 1, device, mode)
+
+        if r == 0:
+            nbytes = sum(b.numel() * b.element_size() for b in self.buffers() if b is not None)
+            log.info(
+                "q4sfuse.dfly2: loaded %s (v2/R2-HC3, fmt=%s, mode=%s, gated_q=%s, kv_layers=%s+corr=%d, "
+                "I_local=%d, HC_I_local=%d, %.1f MB/GPU TP4, 0 B draft KV)",
+                ckpt_label,
+                self.ckpt_format,
+                self.linear_mode,
+                self.gated_q,
+                self.target_kv_layers,
+                self.correction_kv_layer,
+                self.i_local,
+                self.hc_i_local,
                 nbytes / 1e6,
             )
 
@@ -1246,12 +1578,6 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self.target_model = target_model
         self.target_lm = _resolve_target_lm(target_model)
 
-        # Release unused pre-HC [max_tokens, 8192] native MTP buffer so model_runner passes
-        # post-hyper_connection_mixer [M, 2048] sample_hidden_states directly!
-        inner = getattr(self.target_lm, "model", self.target_lm)
-        if getattr(inner, "_mtp_hidden_buffer", None) is not None:
-            inner._mtp_hidden_buffer = None
-
         # Pre-compile CUDA extensions outside CUDA-graph capture
         dfly2_ops_ext()
         dfly2_w4_ext()
@@ -1266,8 +1592,22 @@ class Q4SDFly2Speculator(BaseSpeculator):
             )
             del sd
 
+        inner = getattr(self.target_lm, "model", self.target_lm)
+        if self.model.is_r2:
+            # DFly2-KV v2 (R2) consumes target's exact pre-final-mixer 4-stream [M, 8192] hidden state!
+            if getattr(inner, "_mtp_hidden_buffer", None) is None:
+                max_bt = int(self.vllm_config.scheduler_config.max_num_batched_tokens)
+                inner._mtp_hidden_buffer = torch.empty(
+                    (max_bt, 4 * H_DIM), dtype=self.dtype, device=self.device
+                )
+        else:
+            # v1 consumes post-hyper_connection_mixer [M, 2048]; release unused [max_tokens, 8192] buffer!
+            if getattr(inner, "_mtp_hidden_buffer", None) is not None:
+                inner._mtp_hidden_buffer = None
+
         decoder_layers = self.target_lm.model.layers
-        self.target_attn_mods = [decoder_layers[li].self_attn for li in self.model.target_kv_layers]
+        self.target_attn_mods = [decoder_layers[li].self_attn for li in self.model.all_tap_layers]
+        self._dev_topk_eager = [None] * len(self.model.all_tap_layers)
 
         if not use_nvfp4_kv():
             if self.target_attn_mods and getattr(self.target_attn_mods[0], "host_kv_enabled", False):
@@ -1291,7 +1631,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self._dev_hooks_installed = True
         tap_cap = max(64, self.max_num_reqs * BLK)
         self._dev_topk_bufs = []
-        self._dev_topk_eager = [None] * NUM_LAYERS
+        self._dev_topk_eager = [None] * len(self.target_attn_mods)
 
         for li, attn_mod in enumerate(self.target_attn_mods):
             idx_mod = attn_mod.indexer
@@ -1325,7 +1665,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
             mb = sum(t.numel() * t.element_size() for t in self._dev_topk_bufs) / 1e6
             log.info(
                 "q4sfuse.dfly2: installed v1.6.0 GPU-FP16 device QSA topk tap on layers %s (%.2f MB/GPU)",
-                list(self.model.target_kv_layers) if self.model is not None else list(TARGET_KV_LAYERS),
+                list(self.model.all_tap_layers) if self.model is not None else list(TARGET_KV_LAYERS),
                 mb,
             )
 
@@ -1539,8 +1879,10 @@ class Q4SDFly2Speculator(BaseSpeculator):
         B = self.max_num_reqs
         N8 = B * BLK
         assert self.model is not None
-        qkv_out = (2 * NQ_LOCAL * HD + 2 * HD) if self.model.gated_q else (NQ_LOCAL * HD + 2 * HD)
+        m = self.model
+        qkv_out = (2 * NQ_LOCAL * HD + 2 * HD) if m.gated_q else (NQ_LOCAL * HD + 2 * HD)
         max_bs = max(64, B)
+        prev_hid_dim = (4 * H_DIM) if m.is_r2 else H_DIM
 
         bufs: dict[str, torch.Tensor] = {
             # Extracted per-request inputs
@@ -1548,11 +1890,11 @@ class Q4SDFly2Speculator(BaseSpeculator):
             "ctx_len": torch.zeros(B, dtype=torch.int32, device=dev),
             "ctx_len_8": torch.zeros(N8, dtype=torch.int32, device=dev),
             "anchor_pos": torch.zeros(B, dtype=torch.int32, device=dev),
-            "prev_hidden": torch.zeros(B, H_DIM, dtype=torch.float16, device=dev),
+            "prev_hidden": torch.zeros(B, prev_hid_dim, dtype=torch.float16, device=dev),
             "req_slots": torch.zeros(B, dtype=torch.int32, device=dev),
             "last_tok_idx": torch.zeros(B, dtype=torch.int32, device=dev),
             "zero_row_idx": torch.zeros(B, dtype=torch.int32, device=dev),
-            # Stage A
+            # Stage A (v1)
             "eh_in_local": torch.empty(B, H_DIM // 2, dtype=torch.float16, device=dev),
             # Stage B
             "h_block": torch.empty(N8, H_DIM, dtype=torch.float16, device=dev),
@@ -1563,7 +1905,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
             "k_blk_b": torch.empty(B, BLK, HD, dtype=torch.float16, device=dev),
             "v_blk_b": torch.empty(B, BLK, HD, dtype=torch.float16, device=dev),
             "attn_out_b": torch.empty(N8, NQ_LOCAL * HD, dtype=torch.float16, device=dev),
-            "mlp_mid_b": torch.empty(N8, I_LOCAL, dtype=torch.float16, device=dev),
+            "mlp_mid_b": torch.empty(N8, m.i_local, dtype=torch.float16, device=dev),
             # NVFP4 QSA split-K attention workspace (shared between Stage B and Stage C!)
             "nvfp4_po": torch.empty(max_bs * BLK * NQ_LOCAL * HD, dtype=torch.float32, device=dev),
             "nvfp4_plse": torch.empty(max_bs * BLK * NQ_LOCAL, dtype=torch.float32, device=dev),
@@ -1571,14 +1913,14 @@ class Q4SDFly2Speculator(BaseSpeculator):
             "o_ctx_b": torch.empty(N8, NQ_LOCAL, HD, dtype=torch.float16, device=dev),
             "lse_ctx_b": torch.empty(N8, NQ_LOCAL, dtype=torch.float32, device=dev),
             "o_ctx_c": torch.empty(B, NQ_LOCAL, HD, dtype=torch.float16, device=dev),
-            # Stage C (hoisted W_mega_h + fused hc_out_in_c = [mid_c(512) | attn_out_c(1024)])
+            # Stage C (hoisted mega_h_all + fused hc_out_in_c = [mid_c(hc_i_local) | attn_out_c(1024)])
             "inp_c": torch.empty(B, 2 * H_DIM, dtype=torch.float16, device=dev),
             "h_norm_all": torch.empty(self.num_speculative_steps * B, H_DIM, dtype=torch.float16, device=dev),
-            "mega_h_all": torch.empty(self.num_speculative_steps * B, HC_MEGA_OUT_LOCAL, dtype=torch.float16, device=dev),
+            "mega_h_all": torch.empty(self.num_speculative_steps * B, m.hc_mega_out_local, dtype=torch.float16, device=dev),
             "e_norm_c": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
             "kv0_c": torch.empty(B, 2 * HD, dtype=torch.float16, device=dev),
-            "mega_c": torch.empty(B, HC_MEGA_OUT_LOCAL, dtype=torch.float16, device=dev),
-            "hc_out_in_c": torch.empty(B, HC_OUT_IN_LOCAL, dtype=torch.float16, device=dev),
+            "mega_c": torch.empty(B, m.hc_mega_out_local, dtype=torch.float16, device=dev),
+            "hc_out_in_c": torch.empty(B, m.hc_out_in_local, dtype=torch.float16, device=dev),
             "q_c": torch.empty(B, NQ_LOCAL, HD, dtype=torch.float16, device=dev),
             "blk_k_c": torch.empty(B, BLK, HD, dtype=torch.float16, device=dev),
             "blk_v_c": torch.empty(B, BLK, HD, dtype=torch.float16, device=dev),
@@ -1590,6 +1932,25 @@ class Q4SDFly2Speculator(BaseSpeculator):
             "w4_top1_i": torch.empty(B * self._screen_n_ctas, dtype=torch.int32, device=dev),
             "slot_pos_tmp": torch.empty(B, dtype=torch.int32, device=dev),
         }
+        if m.is_r2:
+            hc_dim = m.hc_count * H_DIM  # 6144
+            bufs.update({
+                "r2_e_norm": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
+                "r2_h4_norm": torch.empty(B * 4, H_DIM, dtype=torch.float16, device=dev),
+                "r2_e_proj": torch.empty(B, H_DIM, dtype=torch.float16, device=dev),
+                "r2_h4_proj": torch.empty(B * 4, H_DIM, dtype=torch.float16, device=dev),
+                "r2_b3_hid": torch.empty(B, max(1, m.b3_adapter_rank), dtype=torch.float16, device=dev),
+                "r2_b3_delta": torch.empty(B, hc_dim, dtype=torch.float16, device=dev),
+                "r2_hyper_h_f32": torch.empty(N8, hc_dim, dtype=torch.float32, device=dev),
+                "r2_hc_normed": torch.empty(N8, hc_dim, dtype=torch.float16, device=dev),
+                "r2_hc_down_inj": torch.empty(N8, ((m.hc_lowrank + 3 + 7) // 8) * 8, dtype=torch.float16, device=dev),
+                "r2_hc_down_mix": torch.empty(N8, ((m.hc_lowrank + 7) // 8) * 8, dtype=torch.float16, device=dev),
+                "r2_hc_d_act": torch.empty(N8, m.hc_lowrank, dtype=torch.float16, device=dev),
+                "r2_hc_inj": torch.empty(N8, 3, dtype=torch.float32, device=dev),
+                "r2_hc_up": torch.empty(N8, hc_dim, dtype=torch.float16, device=dev),
+                "r2_h_B": torch.empty(N8, H_DIM, dtype=torch.float16, device=dev),
+                "r2_hh_norm_all": torch.empty(self.num_speculative_steps * B, hc_dim, dtype=torch.float16, device=dev),
+            })
         self._bufs = bufs
         self._slot_idx_tensors = [torch.tensor(i, dtype=torch.int64, device=dev) for i in range(self.num_speculative_steps)]
         if self.tp_rank == 0:
@@ -1633,7 +1994,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
             getter = getattr(qsa_nvfp4, "get_q4s_qsa_nvfp4_state", None)
             if getter is None:
                 return None
-            target_l = self.model.target_kv_layers[layer_idx_in_list]
+            target_l = self.model.all_tap_layers[layer_idx_in_list]
             try:
                 st = getter(target_l, raw_pool_state=True)
             except TypeError:
@@ -1822,7 +2183,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
     ) -> None:
         ext = dfly2_ops_ext()
         assert self.model is not None
-        li = NUM_LAYERS - 1  # Target L39
+        li = self.model.correction_tap_idx  # Target L39 (idx 3 for v1, idx 4 for v2)
         if skip_attn or self.block_tables is None:
             o_ctx = self._bufs["o_ctx_c"][:B]
             o_ctx.zero_()
@@ -2029,6 +2390,10 @@ class Q4SDFly2Speculator(BaseSpeculator):
 
     def _run_dfly2_core(self, B: int, K_active: int, skip_attn: bool = False) -> None:
         """Execute full Q4S DFly2-KV draft step (Stage A + B + C + lm_head) on static buffers."""
+        assert self.model is not None
+        if self.model.is_r2:
+            self._run_dfly2_core_r2(B, K_active, skip_attn=skip_attn)
+            return
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         ext = dfly2_ops_ext()
@@ -2140,6 +2505,167 @@ class Q4SDFly2Speculator(BaseSpeculator):
                 m.hc_out_proj.forward_into(hc_out_in_c, delta_c)
                 delta_red = tensor_model_parallel_all_reduce(delta_c)
                 ext.add_slot_residual(h_bb, delta_red, h_corr, slot)
+
+            pairs = self._local_top1_pair(h_corr, B) if (slot < K_active and use_dp_emb) else None
+            if pairs is not None:
+                assert self._emb_w is not None
+                ext.pick_pack_direct_push(
+                    pairs, self._emb_w, self._emb_uva_ptr_gpu, self._emb_vsize,
+                    m.hc_embed_norm, self._emb_vstart, EPS, *dp_handles(),
+                )
+                tp4_dp_ext().recv_unpack_tok_and_e(self.draft_tokens, e_norm_c, slot - 1)
+            else:
+                tok = self._top1_draft_token(h_corr, B, slot - 1)
+                self.draft_tokens[:B, slot - 1].copy_(tok)
+                if slot < K_active:
+                    e_prev = self.target_lm.model.embed_tokens(tok.to(torch.int32))
+                    ext.stage_c_norm_e(e_prev, m.hc_embed_norm, e_norm_c, EPS)
+
+    def _run_dfly2_core_r2(self, B: int, K_active: int, skip_attn: bool = False) -> None:
+        """Execute full DFly2-KV v2 (`R2-Lean-445M`, `HC3`, `I=8192`, `I_hc=4096`) step on static buffers."""
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        ext = dfly2_ops_ext()
+        m = self.model
+        assert m is not None and self.target_lm is not None
+        bufs = self._bufs
+        N8 = B * BLK
+        use_dp = bool(dp_ready() and N8 <= tp4_dp_ext().max_rows())
+
+        anchor_tok = bufs["anchor_tok"][:B]
+        anchor_pos = bufs["anchor_pos"][:B]
+        prev_h4 = bufs["prev_hidden"][:B]  # [B, 8192]
+
+        # ---- Stage A: 4-stream pre-mixer ingress + b3->HC3 adapter + orthogonal slots + L0 HC3 norm ----
+        e0 = self.target_lm.model.embed_tokens(anchor_tok)  # [B, 2048] fp16
+        e_norm = bufs["r2_e_norm"][:B]
+        h4_norm = bufs["r2_h4_norm"][: B * 4]
+        e_proj = bufs["r2_e_proj"][:B]
+        h4_proj = bufs["r2_h4_proj"][: B * 4]
+        ext.r2_stage_a_norm(e0, prev_h4, m.r2_enorm, m.r2_hnorm, e_norm, h4_norm, EPS)
+        torch.mm(e_norm, m.r2_fc_emb_wt, out=e_proj)
+        torch.mm(h4_norm, m.r2_fc_hid_wt, out=h4_proj)
+
+        b3_delta: torch.Tensor | None = None
+        if m.r2_b3_down_wt is not None and m.r2_b3_up_wt is not None:
+            b3_hid = bufs["r2_b3_hid"][:B]
+            b3_delta = bufs["r2_b3_delta"][:B]
+            torch.mm(h4_proj.view(B, 4, H_DIM)[:, 3, :], m.r2_b3_down_wt, out=b3_hid)
+            F.silu(b3_hid, inplace=True)
+            torch.mm(b3_hid, m.r2_b3_up_wt, out=b3_delta)
+
+        hyper_h_f32 = bufs["r2_hyper_h_f32"][:N8]
+        hc_normed = bufs["r2_hc_normed"][:N8]
+        assert m.layers[0].attn_hc is not None
+        ext.r2_stage_a_fuse(
+            e0, e_proj, h4_proj, b3_delta,
+            m.r2_slot0_gate, m.r2_mask_emb, m.r2_slot_gate,
+            m.layers[0].attn_hc.hc_norm_w, hyper_h_f32, hc_normed, EPS,
+        )
+
+        # ---- Stage B: 4x HC3 backbone layers reading target QSA layers [23, 27, 31, 35] ----
+        down_inj = bufs["r2_hc_down_inj"][:N8]
+        down_mix = bufs["r2_hc_down_mix"][:N8]
+        d_act = bufs["r2_hc_d_act"][:N8]
+        inj = bufs["r2_hc_inj"][:N8]
+        hc_up = bufs["r2_hc_up"][:N8]
+        mixed = bufs["x_norm"][:N8]
+        qkv_b = bufs["qkv_b"][:N8]
+        q_b = bufs["q_b"][:N8]
+        k_blk_b = bufs["k_blk_b"][:B]
+        v_blk_b = bufs["v_blk_b"][:B]
+        attn_out_b = bufs["attn_out_b"][:N8]
+        mlp_mid_b = bufs["mlp_mid_b"][:N8]
+
+        for li in range(NUM_LAYERS):
+            layer = m.layers[li]
+            assert layer.attn_hc is not None and layer.mlp_hc is not None
+            # Attn HC3 mix + QSA-shared attention
+            layer.attn_hc.mix_into(hc_normed, down_inj, d_act, hc_up, mixed, inj)
+            layer.qkv_proj.forward_into(mixed, qkv_b)
+            ext.stage_b_qk_prep(qkv_b, anchor_pos, layer.q_norm, layer.k_norm, q_b, k_blk_b, v_blk_b, layer.gated_q, EPS)
+            self._run_stage_b_attn(li, q_b, k_blk_b, v_blk_b, qkv_b, attn_out_b, B, skip_attn=skip_attn)
+
+            if use_dp and hasattr(layer.o_proj, "forward_dp"):
+                layer.o_proj.forward_dp(attn_out_b)
+                tp4_dp_ext().recv_hc3_combine_norm(hyper_h_f32, inj, layer.mlp_hc.hc_norm_w, hc_normed, EPS)
+            else:
+                o_part = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
+                layer.o_proj.forward_into(attn_out_b, o_part)
+                o_red = tensor_model_parallel_all_reduce(o_part)
+                ext.hc3_combine_norm(o_red, hyper_h_f32, inj, layer.mlp_hc.hc_norm_w, hc_normed, EPS)
+
+            # MLP HC3 mix + SwiGLU (I=8192)
+            layer.mlp_hc.mix_into(hc_normed, down_inj, d_act, hc_up, mixed, inj)
+            next_hc_w = (
+                m.layers[li + 1].attn_hc.hc_norm_w
+                if li < NUM_LAYERS - 1
+                else m.final_hc_mixer.hc_norm_w
+            )
+            assert next_hc_w is not None
+            if use_dp and isinstance(layer.mlp, W4GatedMLP):
+                layer.mlp.forward_dp(mixed, mlp_mid_b)
+                tp4_dp_ext().recv_hc3_combine_norm(hyper_h_f32, inj, next_hc_w, hc_normed, EPS)
+            else:
+                mlp_part = torch.empty((N8, H_DIM), dtype=torch.float16, device=self.device)
+                layer.mlp.forward_into(mixed, mlp_mid_b, mlp_part)
+                mlp_red = tensor_model_parallel_all_reduce(mlp_part)
+                ext.hc3_combine_norm(mlp_red, hyper_h_f32, inj, next_hc_w, hc_normed, EPS)
+
+        # ---- Final HC3 Mixer -> h_B [B*8, 2048] ----
+        h_B = bufs["r2_h_B"][:N8]
+        m.final_hc_mixer.mix_into(hc_normed, down_mix, d_act, hc_up, h_B, None)
+
+        # ---- Stage C Init: batched norm hyper_h_f32 & h_B + slot-0 KV + hoisted FFN-h & Attn-h ----
+        inp0_c = bufs["inp_c"][:B]
+        hb_norm_all = bufs["h_norm_all"][: K_active * B]
+        hh_norm_all = bufs["r2_hh_norm_all"][: K_active * B]
+        mega_h_all_2d = bufs["mega_h_all"][: K_active * B]
+        mega_h_all = mega_h_all_2d.view(K_active, B, m.hc_mega_out_local)
+        e_norm_c = bufs["e_norm_c"][:B]
+        kv0_c = bufs["kv0_c"][:B]
+        blk_k_c = bufs["blk_k_c"][:B]
+        blk_v_c = bufs["blk_v_c"][:B]
+
+        ext.stage_c_r2_prep_init(
+            hyper_h_f32, h_B, e0,
+            m.hc_hh_norm, m.hc_hb_norm, m.hc_embed_norm,
+            hh_norm_all, hb_norm_all, e_norm_c, inp0_c, K_active, EPS,
+        )
+        m.hc_kv0_proj.forward_into(inp0_c, kv0_c)
+        ext.stage_c_slot0_kv(kv0_c, anchor_pos, m.hc_k_blk_norm, blk_k_c, blk_v_c, EPS)
+        # Zero-copy strided write directly into mega_h_all_2d[:, :2*hc_i_local] and [:, 2*hc_i_local:]!
+        ffn_out_w = 2 * m.hc_i_local  # 2048
+        m.hc_ffn_h.forward_into(hh_norm_all, mega_h_all_2d[:, :ffn_out_w])
+        m.hc_attn_h.forward_into(hb_norm_all, mega_h_all_2d[:, ffn_out_w:])
+
+        # ---- Stage C: Autoregressive AttentiveCorrection slots 1..K_active (Target QSA L39) ----
+        mega_c = bufs["mega_c"][:B]
+        gate_raw = mega_c[:, m.hc_gate_raw_off : m.hc_gate_raw_off + NQ_LOCAL]
+        hc_out_in_c = bufs["hc_out_in_c"][:B]
+        mid_c = hc_out_in_c[:, : m.hc_i_local]
+        attn_out_c = hc_out_in_c[:, m.hc_i_local :]
+        q_c = bufs["q_c"][:B]
+        h_corr = bufs["h_corr"][:B]
+
+        use_dp_emb = bool(self._can_fuse_emb_ar and use_dp and self.tp_size == 4 and B <= 64)
+
+        for slot in range(1, K_active + 1):
+            m.hc_mega_e.forward_add_into(e_norm_c, mega_h_all[slot - 1], mega_c)
+            ext.stage_c_qk_silu(
+                mega_c, anchor_pos, m.hc_q_norm, m.hc_k_blk_norm,
+                q_c, blk_k_c, blk_v_c, mid_c, slot, EPS,
+            )
+            self._run_stage_c_attn(q_c, blk_k_c, blk_v_c, gate_raw, attn_out_c, slot, B, skip_attn=skip_attn)
+
+            if use_dp and hasattr(m.hc_out_proj, "forward_dp"):
+                m.hc_out_proj.forward_dp(hc_out_in_c)
+                tp4_dp_ext().recv_add_slot_residual_norm(h_B, m.final_out_norm, h_corr, slot, EPS)
+            else:
+                delta_c = torch.empty((B, H_DIM), dtype=torch.float16, device=self.device)
+                m.hc_out_proj.forward_into(hc_out_in_c, delta_c)
+                delta_red = tensor_model_parallel_all_reduce(delta_c)
+                ext.add_slot_residual_norm(h_B, delta_red, m.final_out_norm, h_corr, slot, EPS)
 
             pairs = self._local_top1_pair(h_corr, B) if (slot < K_active and use_dp_emb) else None
             if pairs is not None:
@@ -2294,10 +2820,13 @@ class Q4SDFly2Speculator(BaseSpeculator):
             self.temperature.copy_(temperature)
             self.seeds.copy_(seeds)
 
-        # Prefer exact post-hyper_connection_mixer [M, 2048] hidden state when available
+        # For v1: prefer exact post-hyper_connection_mixer [M, 2048] hidden state when available.
+        # For v2 (R2): consume exact pre-final-mixer 4-stream [M, 8192] hidden state directly!
         hid = last_hidden_states
         if (
-            hid.shape[-1] != H_DIM
+            self.model is not None
+            and not self.model.is_r2
+            and hid.shape[-1] != H_DIM
             and self._last_post_hc_hidden is not None
             and self._last_post_hc_hidden.shape[0] >= hid.shape[0]
             and self._last_post_hc_hidden.shape[-1] == H_DIM
@@ -2306,8 +2835,9 @@ class Q4SDFly2Speculator(BaseSpeculator):
 
         has_eager_topk = any(t is not None for t in self._dev_topk_eager)
         nv_eager_states: list[Any] = []
+        n_taps = len(self.model.all_tap_layers) if self.model is not None else NUM_LAYERS
         if use_nvfp4_kv():
-            for li in range(NUM_LAYERS):
+            for li in range(n_taps):
                 nv_st = self._get_nvfp4_state(li)
                 if nv_st is not None:
                     cap = int(nv_st.last_topk_indices.shape[0])

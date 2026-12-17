@@ -257,6 +257,115 @@ k_dp_recv_add_slot_residual(
 }
 
 // =================================================================================================
+// 4b. Consumer (DFly2-KV v2 / R2): DirectPush Receive + HC3 Stream Combine + Next HC3 Group RMSNorm
+//     Grid: (M,), Block: 256 (8 warps). Updates hyper_h_f32 [M, 3*2048] in-place and writes
+//     zero-centered per-stream RMSNormed out_normed [M, 3*2048] fp16. Zero spills on sm_70!
+// =================================================================================================
+__global__ void __launch_bounds__(NV, 4)
+k_dp_recv_hc3_combine_norm(
+    Tp4DpArgs dp,
+    float* __restrict__ hyper_h_f32,
+    const float* __restrict__ inj,
+    const __half* __restrict__ next_hc_norm_w,
+    __half* __restrict__ out_normed,
+    float eps,
+    int M) {
+  __shared__ uint64_t s_ep;
+  __shared__ float sm[NWARPS];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  if (tid == 0) s_ep = dp_ld_epoch(dp.state);
+  __syncthreads();
+  const uint64_t ep = s_ep;
+  const int slot = (int)(ep & 1ull);
+
+  uint4 pvs[DP_NRANK];
+  dp_poll_and_reset_u4(dp, slot, (size_t)row * DP_H + col, pvs);
+  float blk[8];
+  dp_sum4_f32(pvs, blk);
+
+  const float* inj_row = inj + (size_t)row * 3;
+  for (int s = 0; s < 3; s++) {
+    const float g = __ldg(inj_row + s);
+    const size_t off = ((size_t)row * 3 + (size_t)s) * DP_H + col;
+    float4* hp = reinterpret_cast<float4*>(hyper_h_f32 + off);
+    const float4 h0 = hp[0], h1 = hp[1];
+    float acc[8] = {
+        fmaf(blk[0], g, h0.x), fmaf(blk[1], g, h0.y), fmaf(blk[2], g, h0.z), fmaf(blk[3], g, h0.w),
+        fmaf(blk[4], g, h1.x), fmaf(blk[5], g, h1.y), fmaf(blk[6], g, h1.z), fmaf(blk[7], g, h1.w),
+    };
+    hp[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    hp[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+
+    float ss = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) ss = fmaf(acc[e], acc[e], ss);
+    const float inv = rsqrtf(dp_bsum256(ss, sm) * (1.0f / (float)DP_H) + eps);
+
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_hc_norm_w + (size_t)s * DP_H + col));
+    float wf[8], ov[8];
+    dp_unpack8(wv, wf);
+#pragma unroll
+    for (int e = 0; e < 8; e++) ov[e] = acc[e] * inv * (1.0f + wf[e]);
+    *reinterpret_cast<uint4*>(out_normed + off) = dp_pack8(ov);
+  }
+
+  __syncthreads();
+  if (tid == 0) dp_advance_epoch_last_cta(dp.state, ep, (uint32_t)M);
+}
+
+// =================================================================================================
+// 4c. Consumer (DFly2-KV v2 / R2): Stage C Receive hc_out_proj + Add h_B[b*8 + slot] + final_out_norm
+//     Grid: (B,), Block: 256.
+// =================================================================================================
+__global__ void __launch_bounds__(NV, 4)
+k_dp_recv_add_slot_residual_norm(
+    Tp4DpArgs dp,
+    const __half* __restrict__ h_bb,
+    const __half* __restrict__ norm_w,
+    __half* __restrict__ h_corr,
+    int slot_idx,
+    float eps,
+    int B) {
+  __shared__ uint64_t s_ep;
+  __shared__ float sm[NWARPS];
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int col = tid * 8;
+
+  if (tid == 0) s_ep = dp_ld_epoch(dp.state);
+  __syncthreads();
+  const uint64_t ep = s_ep;
+  const int sl = (int)(ep & 1ull);
+
+  const uint4 hv = *reinterpret_cast<const uint4*>(h_bb + (size_t)(b * BLK + slot_idx) * DP_H + col);
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w) + tid);
+  uint4 pvs[DP_NRANK];
+  dp_poll_and_reset_u4(dp, sl, (size_t)b * DP_H + col, pvs);
+
+  float acc[8], hf[8];
+  dp_sum4_f32(pvs, acc);
+  dp_unpack8(hv, hf);
+  float ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; e++) {
+    acc[e] += hf[e];
+    ss = fmaf(acc[e], acc[e], ss);
+  }
+  const float inv = rsqrtf(dp_bsum256(ss, sm) * (1.0f / (float)DP_H) + eps);
+  float wf[8], ov[8];
+  dp_unpack8(wv, wf);
+#pragma unroll
+  for (int e = 0; e < 8; e++) ov[e] = acc[e] * inv * (1.0f + wf[e]);
+  *reinterpret_cast<uint4*>(h_corr + (size_t)b * DP_H + col) = dp_pack8(ov);
+
+  __syncthreads();
+  if (tid == 0) dp_advance_epoch_last_cta(dp.state, ep, (uint32_t)B);
+}
+
+// =================================================================================================
 // 5. Consumer: DFly2 Stage C 1x-Payload Receive Token + Winner's Normalized Embedding
 //    Grid: (B,), Block: 256. Polls [B, 2056] (header at +0, e_norm at +8..2055), writes
 //    draft_tokens[b, step] and e_norm_out[b, :], resets all 4 ranks' slots to sentinel.
@@ -464,6 +573,44 @@ void recv_add_slot_residual(
   DP_CK(cudaGetLastError());
 }
 
+void recv_hc3_combine_norm(
+    torch::Tensor hyper_h_f32, torch::Tensor inj, torch::Tensor next_hc_norm_w,
+    torch::Tensor out_normed, double eps) {
+  TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
+  const int M = (int)hyper_h_f32.size(0);
+  TORCH_CHECK(M >= 1 && M <= DP_MAX_M && hyper_h_f32.size(1) == 3 * DP_H && hyper_h_f32.is_contiguous()
+              && hyper_h_f32.dtype() == torch::kFloat);
+  TORCH_CHECK(inj.size(0) == M && inj.size(1) == 3 && inj.is_contiguous() && inj.dtype() == torch::kFloat);
+  TORCH_CHECK(next_hc_norm_w.numel() == 3 * DP_H && next_hc_norm_w.dtype() == torch::kHalf && next_hc_norm_w.is_contiguous());
+  TORCH_CHECK(out_normed.size(0) == M && out_normed.size(1) == 3 * DP_H && out_normed.dtype() == torch::kHalf
+              && out_normed.is_contiguous());
+  const at::cuda::CUDAGuard guard(hyper_h_f32.device());
+  k_dp_recv_hc3_combine_norm<<<M, NV, 0, at::cuda::getCurrentCUDAStream()>>>(
+      g_dp,
+      hyper_h_f32.data_ptr<float>(),
+      inj.data_ptr<float>(),
+      reinterpret_cast<const __half*>(next_hc_norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(out_normed.data_ptr<at::Half>()),
+      (float)eps, M);
+  DP_CK(cudaGetLastError());
+}
+
+void recv_add_slot_residual_norm(
+    torch::Tensor h_bb, torch::Tensor norm_w, torch::Tensor h_corr, int64_t slot_idx, double eps) {
+  TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
+  const int B = (int)h_corr.size(0);
+  TORCH_CHECK(B >= 1 && B <= DP_MAX_M);
+  TORCH_CHECK(norm_w.numel() == DP_H && norm_w.dtype() == torch::kHalf && norm_w.is_contiguous());
+  const at::cuda::CUDAGuard guard(h_corr.device());
+  k_dp_recv_add_slot_residual_norm<<<B, NV, 0, at::cuda::getCurrentCUDAStream()>>>(
+      g_dp,
+      reinterpret_cast<const __half*>(h_bb.data_ptr<at::Half>()),
+      reinterpret_cast<const __half*>(norm_w.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(h_corr.data_ptr<at::Half>()),
+      (int)slot_idx, (float)eps, B);
+  DP_CK(cudaGetLastError());
+}
+
 void recv_unpack_tok_and_e(
     torch::Tensor draft_tokens, torch::Tensor e_norm_out, int64_t step) {
   TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
@@ -503,6 +650,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("recv_ar", &recv_ar);
   m.def("recv_stage_a_fuse_norm", &recv_stage_a_fuse_norm);
   m.def("recv_add_slot_residual", &recv_add_slot_residual);
+  m.def("recv_hc3_combine_norm", &recv_hc3_combine_norm);
+  m.def("recv_add_slot_residual_norm", &recv_add_slot_residual_norm);
   m.def("recv_unpack_tok_and_e", &recv_unpack_tok_and_e);
   m.def("test_push", &test_push);
 }

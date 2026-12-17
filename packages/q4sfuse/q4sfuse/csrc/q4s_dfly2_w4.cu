@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // q4s_dfly2_w4.cu - Unified zero-spill Volta (sm_70) W4 (INT4-g32) GEMM/GEMV + Gated SiLU + DirectPush
-// for Q4S DFly2-KV (H=2048, I_local=1536, I_hc_local=512, BLK=8, M=1..256 single-pass!).
+// for Q4S DFly2-KV v1/v2 (H=2048, I_local=1536/2048, I_hc_local=512/1024, BLK=8, M=1..256 single-pass!).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -28,7 +28,7 @@ k_w4_gemm(
     const __half* __restrict__ Bias,
     __half* __restrict__ Y,
     Tp4DpArgs dp,
-    int M, int N, int K, int zero) {
+    int M, int N, int K, int out_stride, int zero) {
   using P = KP<RB, CB, WK, NCOL, NROW>;
   constexpr int NCW = P::NCW, TC = 32 * CB;
   extern __shared__ __align__(16) uint8_t sm[];
@@ -67,7 +67,7 @@ k_w4_gemm(
         const float y0 = (g0 / (1.f + __expf(-g0))) * u0;
         const float y1 = (g1 / (1.f + __expf(-g1))) * u1;
         const int out_col = (blockIdx.x * NCOL + c) * TCO + ocol;
-        *reinterpret_cast<__half2*>(Y + (size_t)(row0 + row) * NO + out_col) = __floats2half2_rn(y0, y1);
+        *reinterpret_cast<__half2*>(Y + (size_t)(row0 + row) * out_stride + out_col) = __floats2half2_rn(y0, y1);
       }
     } else {
       for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 2); idx += NCW * 32) {
@@ -81,7 +81,7 @@ k_w4_gemm(
           v0 += bf.x;
           v1 += bf.y;
         }
-        *reinterpret_cast<__half2*>(Y + (size_t)(row0 + row) * N + gcol) = __floats2half2_rn(v0, v1);
+        *reinterpret_cast<__half2*>(Y + (size_t)(row0 + row) * out_stride + gcol) = __floats2half2_rn(v0, v1);
       }
     }
   });
@@ -90,7 +90,7 @@ k_w4_gemm(
 template <int RB, int CB, int WK, int NCOL, int NROW, int MB, int EPI>
 void launch_w4(
     const uint8_t* W, const __half* X, const __half* Bias, __half* Y,
-    const Tp4DpArgs& dp, int M, int N, int K, cudaStream_t st) {
+    const Tp4DpArgs& dp, int M, int N, int K, int out_stride, cudaStream_t st) {
   using P = KP<RB, CB, WK, NCOL, NROW>;
   auto fn = k_w4_gemm<RB, CB, WK, NCOL, NROW, MB, EPI>;
   static bool init = false;
@@ -105,32 +105,32 @@ void launch_w4(
   }
   const int gx = N / (32 * CB * NCOL);
   const int gy = (M + P::R8 - 1) / P::R8;
-  fn<<<dim3(gx, gy), P::NTH, P::SMEM, st>>>(W, X, Bias, Y, dp, M, N, K, 0);
+  fn<<<dim3(gx, gy), P::NTH, P::SMEM, st>>>(W, X, Bias, Y, dp, M, N, K, out_stride, 0);
 }
 
 template <int EPI>
 void dispatch_w4(
     const uint8_t* W, const __half* X, const __half* Bias, __half* Y,
-    const Tp4DpArgs& dp, int M, int N, int K, cudaStream_t st) {
+    const Tp4DpArgs& dp, int M, int N, int K, int out_stride, cudaStream_t st) {
   if (M <= 8) {
     if (K <= 1536) {
-      launch_w4<1, 1, 4, 1, 1, 4, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+      launch_w4<1, 1, 4, 1, 1, 4, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
     } else {
-      launch_w4<1, 1, 8, 1, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+      launch_w4<1, 1, 8, 1, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
     }
   } else if (M <= 16) {
     if (K <= 1536) {
-      launch_w4<2, 1, 4, 2, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+      launch_w4<2, 1, 4, 2, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
     } else {
-      launch_w4<2, 1, 8, 2, 1, 1, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+      launch_w4<2, 1, 8, 2, 1, 1, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
     }
   } else if (M <= 32) {
-    launch_w4<4, 1, 4, 2, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+    launch_w4<4, 1, 4, 2, 1, 2, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
   } else if (M <= 48) {
-    launch_w4<6, 1, 4, 2, 1, 1, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+    launch_w4<6, 1, 4, 2, 1, 1, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
   } else {
     // M >= 49 (covers M=64 for B=8*BLK=8 in 1 y-tile, up to M=256 in 4 y-tiles in ONE launch!)
-    launch_w4<4, 1, 3, 2, 2, 1, EPI>(W, X, Bias, Y, dp, M, N, K, st);
+    launch_w4<4, 1, 3, 2, 2, 1, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, st);
   }
 }
 
@@ -155,10 +155,12 @@ torch::Tensor prepack_w4(torch::Tensor w_fp16, bool gated) {
 
 void w4_linear(torch::Tensor x, torch::Tensor w_packed, torch::Tensor out, int64_t N_pad) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.dim() == 2 && x.is_contiguous());
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kHalf && out.dim() == 2 && out.is_contiguous());
+  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kHalf && out.dim() == 2 && out.stride(1) == 1);
   const int M = (int)x.size(0), K = (int)x.size(1), N = (int)N_pad;
   if (M <= 0) return;
-  TORCH_CHECK(out.size(0) == M && out.size(1) == N && N % 64 == 0 && K % 32 == 0);
+  const int out_stride = (int)out.stride(0);
+  TORCH_CHECK(out.size(0) == M && out.size(1) == N && out_stride >= N && (out_stride % 2) == 0
+              && N % 64 == 0 && K % 32 == 0);
   TORCH_CHECK(w_packed.numel() == (long long)(N / 32) * (K / 32) * CHUNK);
   const at::cuda::CUDAGuard guard(x.device());
   Tp4DpArgs dp = {{0, 0, 0, 0}, 0, 0};
@@ -166,7 +168,7 @@ void w4_linear(torch::Tensor x, torch::Tensor w_packed, torch::Tensor out, int64
                  reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
                  nullptr,
                  reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-                 dp, M, N, K, at::cuda::getCurrentCUDAStream());
+                 dp, M, N, K, out_stride, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -185,7 +187,7 @@ void w4_linear_add(torch::Tensor x, torch::Tensor w_packed, torch::Tensor bias_m
                  reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
                  reinterpret_cast<const __half*>(bias_mat.data_ptr<at::Half>()),
                  reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-                 dp, M, N, K, at::cuda::getCurrentCUDAStream());
+                 dp, M, N, K, N, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -202,7 +204,7 @@ void w4_linear_gated(torch::Tensor x, torch::Tensor w_packed, torch::Tensor out,
                  reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
                  nullptr,
                  reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-                 dp, M, N, K, at::cuda::getCurrentCUDAStream());
+                 dp, M, N, K, N / 2, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -219,7 +221,7 @@ void w4_linear_dp(
   dispatch_w4<3>(w_packed.data_ptr<uint8_t>(),
                  reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
                  nullptr, nullptr,
-                 dp, M, N, K, at::cuda::getCurrentCUDAStream());
+                 dp, M, N, K, N, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 

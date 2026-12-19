@@ -1,4 +1,4 @@
-"""CPU-only unit tests for Honeycomb package metadata, configs, and adaptive spec_k controllers."""
+"""CPU-only unit tests for NEUROMANCE package metadata, configs, and adaptive spec_k controllers."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = {
-    "honeycomb-kv": ("honeycomb_kv", "honeycomb_kv:register", False),
+    "neuromance-kv": ("neuromance_kv", "neuromance_kv:register", False),
     "inkling-v100": ("inkling_v100", "inkling_v100:register", True),
     "q27fuse": ("q27fuse", "q27fuse:register", True),
     "q4sfuse": ("q4sfuse", "q4sfuse:register", True),
@@ -51,6 +51,14 @@ def test_package_imports_on_cpu() -> None:
     for pkg_dir, (mod_name, _, _) in PACKAGES.items():
         mod = __import__(mod_name)
         assert hasattr(mod, "register"), f"{pkg_dir} missing register()"
+    # Verify backward-compatible honeycomb_kv shim & neuromance_kv entry points
+    compat = __import__("honeycomb_kv")
+    assert hasattr(compat, "register")
+    assert compat.register is __import__("neuromance_kv").register
+    pyproject = REPO_ROOT / "packages" / "neuromance-kv" / "pyproject.toml"
+    ep = tomllib.loads(pyproject.read_text())["project"]["entry-points"]["vllm.general_plugins"]
+    assert ep["neuromance_kv"] == "neuromance_kv:register"
+    assert ep["honeycomb_kv"] == "honeycomb_kv:register"
 
 
 def test_q4s_config_detection() -> None:

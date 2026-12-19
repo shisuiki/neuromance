@@ -80,7 +80,7 @@ from vllm.v1.kv_offload.tiering.manager import (
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
-from honeycomb_kv.refine_hooks import (
+from neuromance_kv.refine_hooks import (
     RefinePlan,
     ResolvedRefineGroup,
     discover_refine_plan,
@@ -96,7 +96,14 @@ except Exception:
     logger = logging.getLogger(__name__)
 
 
-_HONEYCOMB_RING_TYPES = frozenset({"honeycomb_flash_ring", "honeycomb_shm_ring"})
+_HONEYCOMB_RING_TYPES = frozenset(
+    {
+        "neuromance_flash_ring",
+        "neuromance_shm_ring",
+        "honeycomb_flash_ring",
+        "honeycomb_shm_ring",
+    }
+)
 
 
 def _align_up(n: int, align: int) -> int:
@@ -734,3 +741,7 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             num_gpu_blocks=num_gpu_blocks,
         )
         return handlers
+
+
+# Canonical NEUROMANCE alias (HoneycombTieredOffloadingSpec preserved for compatibility)
+NeuromanceTieredOffloadingSpec = HoneycombTieredOffloadingSpec

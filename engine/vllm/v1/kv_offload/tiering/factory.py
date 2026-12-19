@@ -173,14 +173,24 @@ SecondaryTierFactory.register_tier(
     "KVCRSecondaryTierManager",
 )
 
-# First-class NEUROMANCE / Honeycomb bounded O_DIRECT Flash & /dev/shm mmap ring tiers
+# First-class NEUROMANCE bounded O_DIRECT Flash & /dev/shm mmap ring tiers (+ compat aliases)
+SecondaryTierFactory.register_tier(
+    "neuromance_flash_ring",
+    "neuromance_kv.flash_ring",
+    "NeuromanceFlashRingTier",
+)
+SecondaryTierFactory.register_tier(
+    "neuromance_shm_ring",
+    "neuromance_kv.flash_ring",
+    "NeuromanceShmRingTier",
+)
 SecondaryTierFactory.register_tier(
     "honeycomb_flash_ring",
-    "honeycomb_kv.flash_ring",
+    "neuromance_kv.flash_ring",
     "HoneycombFlashRingTier",
 )
 SecondaryTierFactory.register_tier(
     "honeycomb_shm_ring",
-    "honeycomb_kv.flash_ring",
+    "neuromance_kv.flash_ring",
     "HoneycombShmRingTier",
 )

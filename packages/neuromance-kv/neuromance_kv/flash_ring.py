@@ -1469,3 +1469,8 @@ class HoneycombShmRingTier(HoneycombFlashRingTier):
             backpressure_detector=backpressure_detector,
             **extra,
         )
+
+
+# Canonical NEUROMANCE names (Honeycomb* preserved as backward-compatible aliases)
+NeuromanceFlashRingTier = HoneycombFlashRingTier
+NeuromanceShmRingTier = HoneycombShmRingTier

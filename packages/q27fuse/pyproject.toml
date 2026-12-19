@@ -8,7 +8,7 @@ version = "0.3.1"
 requires-python = ">=3.10"
 
 [project.urls]
-Repository = "https://github.com/shisuiki/honeycomb"
+Repository = "https://github.com/shisuiki/neuromance"
 
 [project.entry-points."vllm.general_plugins"]
 q27fuse = "q27fuse:register"

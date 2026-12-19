@@ -1,4 +1,4 @@
-"""Shared pytest configuration and environment markers for Honeycomb."""
+"""Shared pytest configuration and environment markers for NEUROMANCE."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # Ensure all in-repo packages and tools are importable without requiring editable installs
 # (while still respecting installed packages if already on sys.path).
 for rel in (
-    "packages/honeycomb-kv",
+    "packages/neuromance-kv",
     "packages/inkling-v100",
     "packages/q27fuse",
     "packages/q4sfuse",

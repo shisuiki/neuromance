@@ -71,9 +71,14 @@ OffloadingSpecFactory.register_spec(
 OffloadingSpecFactory.register_spec(
     "FSOffloadingSpec", "vllm.v1.kv_offload.fs.spec", "FSOffloadingSpec"
 )
-# First-class NEUROMANCE / Honeycomb tiered offloading spec (lazy-imported on use)
+# First-class NEUROMANCE tiered offloading spec (with Honeycomb compat alias)
+OffloadingSpecFactory.register_spec(
+    "NeuromanceTieredOffloadingSpec",
+    "neuromance_kv.offload_spec",
+    "NeuromanceTieredOffloadingSpec",
+)
 OffloadingSpecFactory.register_spec(
     "HoneycombTieredOffloadingSpec",
-    "honeycomb_kv.offload_spec",
+    "neuromance_kv.offload_spec",
     "HoneycombTieredOffloadingSpec",
 )

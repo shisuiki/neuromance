@@ -32,7 +32,10 @@ def test_vendor_manifest_and_core_paths() -> None:
 def test_vendored_kv_offload_registers_neuromance_tiers() -> None:
     factory_src = (ENGINE_DIR / "vllm/v1/kv_offload/factory.py").read_text()
     tier_src = (ENGINE_DIR / "vllm/v1/kv_offload/tiering/factory.py").read_text()
+    assert "NeuromanceTieredOffloadingSpec" in factory_src
     assert "HoneycombTieredOffloadingSpec" in factory_src
+    assert "neuromance_flash_ring" in tier_src
+    assert "neuromance_shm_ring" in tier_src
     assert "honeycomb_flash_ring" in tier_src
     assert "honeycomb_shm_ring" in tier_src
 

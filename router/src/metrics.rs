@@ -1,7 +1,7 @@
 //! Prometheus exposition parser, backend telemetry extractor, and multi-replica aggregator.
 //!
 //! 100% backward-compatible with `dp2_prefix_router.py`'s `/metrics` output while adding
-//! prefill-queue and `honeycomb_shm_ring` router gauges.
+//! prefill-queue and `neuromance_shm_ring` router gauges.
 
 use crate::scheduler::{BackendTelemetry, ElasticScheduler};
 use regex::Regex;

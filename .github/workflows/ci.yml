@@ -36,7 +36,7 @@ jobs:
       - name: Ruff strict lint on CPU packages, ops tools & CI tests
         run: |
           ruff check --select E9,F \
-            packages/honeycomb-kv \
+            packages/neuromance-kv \
             tools/vllm_aot_warmup.py \
             tools/dp2_prefix_router.py
           ruff check --select E9,F,B \
@@ -84,11 +84,11 @@ jobs:
       - name: Install build tooling
         run: python -m pip install --upgrade pip build wheel
 
-      - name: Build wheels and sdists for all Honeycomb packages
+      - name: Build wheels and sdists for all NEUROMANCE packages
         run: |
           set -euo pipefail
           mkdir -p dist
-          for pkg in honeycomb-kv inkling-v100 q27fuse q4sfuse; do
+          for pkg in neuromance-kv inkling-v100 q27fuse q4sfuse; do
             echo "=== Building packages/${pkg} ==="
             python -m build --outdir dist "packages/${pkg}"
           done
@@ -105,6 +105,7 @@ jobs:
 
           eps = {ep.name: ep.value for ep in md.entry_points(group="vllm.general_plugins")}
           expected = {
+              "neuromance_kv": "neuromance_kv:register",
               "honeycomb_kv": "honeycomb_kv:register",
               "inkling_v100": "inkling_v100:register",
               "q27fuse": "q27fuse:register",
@@ -154,3 +155,12 @@ jobs:
           name: pytest-cpu-py${{ matrix.python-version }}
           path: pytest-cpu-py${{ matrix.python-version }}.xml
           retention-days: 14
+
+  rust-router:
+    name: Rust Elastic Router (neuromance-router)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo test on router/
+        run: cargo test --manifest-path router/Cargo.toml

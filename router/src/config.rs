@@ -25,7 +25,7 @@ pub struct BackendSpec {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "honeycomb-router", about = "Prefix- and prefill-load-aware elastic DP/PD router")]
+#[command(name = "neuromance-router", about = "NEUROMANCE prefix- and prefill-load-aware elastic DP/PD router")]
 pub struct CliArgs {
     #[arg(long, default_value = "0.0.0.0")]
     pub host: String,
@@ -36,7 +36,7 @@ pub struct CliArgs {
     #[arg(long, num_args = 1.., default_values_t = vec!["http://127.0.0.1:8011".to_string(), "http://127.0.0.1:8012".to_string()])]
     pub backends: Vec<String>,
 
-    /// Optional shared honeycomb_shm_ring directory (e.g. /dev/shm/honeycomb_kv_q4s).
+    /// Optional shared neuromance_shm_ring / honeycomb_shm_ring directory (e.g. /dev/shm/honeycomb_kv_q4s).
     #[arg(long)]
     pub shm_ring_dir: Option<String>,
 

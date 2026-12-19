@@ -1,9 +1,9 @@
-//! Honeycomb Rust Elastic DP/PD Router (`honeycomb-router`).
+//! NEUROMANCE Rust Elastic DP/PD Router (`neuromance-router`).
 //!
 //! Drop-in high-throughput replacement for `tools/dp2_prefix_router.py` with:
 //! - Prefill-load-aware routing (tracks in-flight prefill tokens released at TTFT)
 //! - Multi-turn + chunked prompt prefix affinity (zero GIL, sub-millisecond overhead)
-//! - Read-only `honeycomb_shm_ring` (`ring_g0.idx`) awareness for low-penalty cross-DP spill
+//! - Read-only `neuromance_shm_ring` / `honeycomb_shm_ring` (`ring_g0.idx`) awareness for low-penalty cross-DP spill
 //! - Live `/metrics` KV-cache pressure scraping and future elastic PD `BackendRole` support
 
 mod config;
@@ -78,7 +78,7 @@ async fn probe_all(state: &Arc<AppState>, shm_watcher: Option<&ShmRingWatcher>) 
     for (id, url, ok, tel) in results {
         if s.set_backend_health(id, ok) {
             eprintln!(
-                "[honeycomb-router] Backend {} ({}) health -> {}",
+                "[neuromance-router] Backend {} ({}) health -> {}",
                 id,
                 url,
                 if ok { "UP" } else { "DOWN" }
@@ -155,7 +155,7 @@ async fn main() {
         .with_state(state);
 
     eprintln!(
-        "[honeycomb-router] Listening on {} -> {:?} (shm_ring={}, poll_ms={})",
+        "[neuromance-router] Listening on {} -> {:?} (shm_ring={}, poll_ms={})",
         bind_addr, backend_urls, shm_desc, poll_ms
     );
 

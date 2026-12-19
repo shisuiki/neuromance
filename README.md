@@ -2,8 +2,8 @@
 
 *(Formerly **Honeycomb** — named in tribute to William Gibson and RIM / Rimu of Kamitsubaki Studio.)*
 
-[![CI](https://github.com/shisuiki/honeycomb/actions/workflows/ci.yml/badge.svg)](https://github.com/shisuiki/honeycomb/actions/workflows/ci.yml)
-[![Volta sm_70 CUDA Compile](https://github.com/shisuiki/honeycomb/actions/workflows/sm70-cuda-build.yml/badge.svg)](https://github.com/shisuiki/honeycomb/actions/workflows/sm70-cuda-build.yml)
+[![CI](https://github.com/shisuiki/neuromance/actions/workflows/ci.yml/badge.svg)](https://github.com/shisuiki/neuromance/actions/workflows/ci.yml)
+[![Volta sm_70 CUDA Compile](https://github.com/shisuiki/neuromance/actions/workflows/sm70-cuda-build.yml/badge.svg)](https://github.com/shisuiki/neuromance/actions/workflows/sm70-cuda-build.yml)
 
 ![NEUROMANCE — Rack-scale disaggregated compute on accessible silicon](docs/assets/honeycomb_splash.png)
 
@@ -23,7 +23,7 @@ Our overarching goal is to bring cutting-edge datacenter systems integration and
 1. **Prosumer Rack-Scale Disaggregation (Beyond Single-Node Plugins)**
    - **High-EP & Switched Fabric**: Scaling Tesla V100 clusters beyond single-board EP4/TP4 toward switched EP8 and rack-scale multi-node **EP16–EP64** fabrics, reducing per-GPU weight footprint to unlock massive KV capacity.
    - **Elastic Heterogeneous PD**: Pairing FLOPS-dense prefill accelerators (`4090-48GB`) with bandwidth-dense decode pools (`V100`s) behind a shared KV tier and a cost-model router ([`router/`](router/)) that dynamically spills prefill or decode in either direction to eliminate idle stalls.
-   - **Tiered & CXL-Style Memory Hierarchy**: Moving beyond host-DRAM bottlenecks via shared `/dev/shm` cross-replica KV rings (`honeycomb_shm_ring`, live at `3.53×` cross-board TTFT speedup), PCIe switch peer-to-peer VRAM sharing (`vramshare` `dma-buf`), GPU-direct FPGA/DDR4 memory extension (`AU10P-Memory-Card`), and `O_DIRECT` Flash Rings.
+   - **Tiered & CXL-Style Memory Hierarchy**: Moving beyond host-DRAM bottlenecks via shared `/dev/shm` cross-replica KV rings (`neuromance_shm_ring` / `honeycomb_shm_ring`, live at `3.53×` cross-board TTFT speedup), PCIe switch peer-to-peer VRAM sharing (`vramshare` `dma-buf`), GPU-direct FPGA/DDR4 memory extension (`AU10P-Memory-Card`), and `O_DIRECT` Flash Rings.
 
 2. **CUDA 13 Migration via [`volta-forever`](https://github.com/nbald/volta-forever)**
    - Moving off frozen CUDA 12.8 onto **CUDA 13 + R580 driver**, using [`volta-forever`](https://github.com/nbald/volta-forever) (`vf >= 0.1.7`) wherever Volta needs compatibility with modern CUDA 13 PyTorch / upstream libraries, while keeping our hand-tuned AOT `sm_70` `HMMA.884` multi-kernels loaded verbatim at zero translation cost — and running newer GPUs (`sm_89+`) natively beside V100s on the same CUDA 13 stack. See [`UPSTREAM_WATCH.md`](UPSTREAM_WATCH.md#cuda-13--volta-forever-coexistence-blueprint).
@@ -45,13 +45,14 @@ LLM and disaggregated-compute workloads benefit strongly from boosted V100 HBM2 
 
 ## Core Components & Packages
 
-*(Internal Python package names `q4sfuse`, `q27fuse`, `inkling-v100`, and `honeycomb-kv` are preserved for backward compatibility during the split-off transition.)*
+*(Model kernel package names `q4sfuse`, `q27fuse`, and `inkling-v100` are kept concise; `packages/neuromance-kv` provides both `neuromance_kv` and backward-compatible `honeycomb_kv` imports/aliases.)*
 
 | Component | Scope | Hardware / Runtime | Verified Highlights (`4× / 8× Tesla V100-SXM2`, `1053 MHz` HBM2) | Docs |
 |---|---|---|---|---|
-| [`router/`](router/) | Rust Elastic DP/PD Router (`honeycomb-router`) | Axum + Tokio, zero-GIL SSE streaming | Prefill-token-aware RAII load accounting (released at TTFT), multi-turn + chunked LPM prefix affinity, read-only `ring_g0.idx` SHM-pool awareness, live `/metrics` KV pressure scraping, and `BackendRole` cost model ready for `4090 + V100` elastic PD: **`-31.7%`** mixed-HOL wall time, **`-49.0%`** Swarm `S=16` Turn-2 p95 TTFT | [`router/`](router/) |
-| [`packages/honeycomb-kv`](packages/honeycomb-kv/) | Multi-Tier & Shared-Pool KV Offload (`HoneycombTieredOffloadingSpec`) | VRAM → Pinned DRAM → Shared `/dev/shm` Ring (`honeycomb_shm_ring`) / `O_DIRECT` Flash Ring | Cross-DP0↔DP1 `MAP_SHARED` tmpfs KV ring (`libc.memcpy`, deterministic `sha256` prefix hashing, atomic Host-UVA refine slab preservation): **`3.53×`** faster cross-board `20.4K`-token TTFT (`1,935 → 548 ms`, `80.15%` external hit rate, `~4.9 GB/s` per group), `>4×` returning-session Flash Ring TTFT speedup | [Tests & Traces](tests/traces/README.md) |
-| [`packages/q4sfuse`](packages/q4sfuse/) | `Qwen4-35B-A3B` — **NVFP4 & GGUF (`Q6_K_XL` / `Q8_0` / `Q8_K_XL`)** | `sm_70` zero-spill kernels + non-HOL `LPM+Aging-SRPT` scheduler (`sched_queue.py`) | Full-width **EP4 NVFP4 & GGUF MoE**, native GPU **`NVFP4` QSA KV** (`1.11M` NVFP4 = **`2.89×`** `MTP4`; `935K` `Q6_K_XL`), **`4×` masked FP8/Q8_0 PLE** + `52 KiB` SM-split Host-UVA, zero-KV **`DFly2-KV` v2**, non-HOL scheduler (`+32.0%` `S=16` `agg_out`, `-76.9%` TTFT p50 on `AD-Q6_K`): **`465.8 tok/s`** NVFP4 / **`443.1 tok/s`** `UD-Q6_K_XL` `S=16`, **`16.73K`** `1×16K` prefill | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) |
+| [`engine/`](engine/) | Vendored Serving Engine (`vLLM 0.35.0` + `vllm-frontend-rs`) | CUDA 13 + `volta-forever` (`PyTorch 2.14+cu130`) & `sm_70` AOT | Vendored MRV2 Python core, Breakable CUDA Graphs, `vllm-frontend-rs` Rust frontend (`2,994` offline unit tests), first-class `NeuromanceTieredOffloadingSpec` & pin-aware async copy events | [`engine/README.md`](engine/README.md) |
+| [`router/`](router/) | Rust Elastic DP/PD Router (`neuromance-router`) | Axum + Tokio, zero-GIL SSE streaming | Prefill-token-aware RAII load accounting (released at TTFT), multi-turn + chunked LPM prefix affinity, read-only `ring_g0.idx` SHM-pool awareness, live `/metrics` KV pressure scraping, and `BackendRole` cost model ready for `4090 + V100` elastic PD: **`-31.7%`** mixed-HOL wall time, **`-49.0%`** Swarm `S=16` Turn-2 p95 TTFT | [`router/`](router/) |
+| [`packages/neuromance-kv`](packages/neuromance-kv/) | Multi-Tier & Shared-Pool KV Offload (`NeuromanceTieredOffloadingSpec`) | VRAM → Pinned DRAM → Shared `/dev/shm` Ring (`neuromance_shm_ring`) / `O_DIRECT` Flash Ring | Cross-DP0↔DP1 `MAP_SHARED` tmpfs KV ring (`libc.memcpy`, deterministic `sha256` prefix hashing, atomic Host-UVA refine slab preservation): **`3.53×`** faster cross-board `20.4K`-token TTFT (`1,935 → 548 ms`, `80.15%` external hit rate, `~4.9 GB/s` per group), `>4×` returning-session Flash Ring TTFT speedup | [Tests & Traces](tests/traces/README.md) |
+| [`packages/q4sfuse`](packages/q4sfuse/) | `Qwen4-35B-A3B` — **NVFP4 & GGUF (`Q6_K_XL` / `Q8_0` / `Q8_K_XL`)** | `sm_70` zero-spill kernels (`sm70_build` CUDA 12/13) + Breakable CG (`breakable_cg.py`) + non-HOL `LPM+Aging-SRPT` (`sched_queue.py`) | Full-width **EP4 NVFP4 & GGUF MoE**, Breakable CG prefill (`-51.3%` cold TTFT, `+30.2%` `C=8`, `-39.2%` Swarm `S=8` wall), native GPU **`NVFP4` QSA KV** (`1.11M` NVFP4 = **`2.89×`** `MTP4`; `935K` `Q6_K_XL`), **`4×` masked FP8/Q8_0 PLE**, zero-KV **`DFly2-KV` v2**, `0.0%` overhead on CUDA 13 + `vf 0.1.7` | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) |
 | [`packages/inkling-v100`](packages/inkling-v100/) | `thinkingmachines/Inkling-2-Mini` (looped 128-expert MoE + `DFly2-KV`) | 18 zero-spill `sm_70` CUDA extensions | `DFly2-KV` V2 `W4-g32` + TP4 DirectPush + rotated 1-bit screen, online `auto` FP8 QPN8 fused `qkv3`, NaN-sentinel `all_reduce_conv_mix`, `RingAPC`, `TurboQuant K6V4` & Host-Slab `TS-QJL2`: **`431.4 tok/s`** `S=16` (`2.44×` stock), **`10,054 tok/s`** `1×8K` prefill, **`2,341.1 tok/s`** `C=32` decode | [Inkling-2-Mini](docs/inkling2-mini.md) |
 | [`packages/q27fuse`](packages/q27fuse/) | `Qwen3.8-27B-NVFP4` (hybrid GDN + Full Attn) | `sm_70` zero-spill kernels | Zero-KV `DFly2-KV` V2 (`W4-g32` + TP4 DirectPush + `draftscreen`), `TurboQuant K6V4` (`1.08M` @ `131K`, `36/36` RULER @ `80K`), Host-Slab `TS-QJL2` (`2.28M` @ `131K`): **`258.2 tok/s`** `S=16` (`2.60×` stock), **`1,197.5 tok/s`** `C=16` decode | [Qwen3.8-27B](docs/qwen3-27b.md) |
 
@@ -66,10 +67,11 @@ neuromance/
 ├── upstream_watch.json      # Pinned upstream audit SHAs (vllm-core, vllm-frontend-rs, 1catrt, volta-forever)
 ├── CHANGELOG.md             # Release history
 ├── pyproject.toml           # Root pytest & ruff configuration
-├── router/                  # Rust Axum/Tokio elastic DP/PD router (prefill-aware, SHM-ring-aware, zero-GIL SSE)
+├── engine/                  # Vendored vLLM 0.35.0 runtime + vllm-frontend-rs Rust frontend (CUDA 13 + vf)
+├── router/                  # Rust Axum/Tokio elastic DP/PD router (neuromance-router)
 ├── packages/                # Installable model/kernel/KV-tier runtime packages
-│   ├── honeycomb-kv/        # Multi-tier KV offload (VRAM -> DRAM -> Shared /dev/shm Ring & O_DIRECT Flash Ring)
-│   ├── q4sfuse/             # Qwen4-35B-A3B sm_70 kernels, DFly2-KV v2, LPM+Aging-SRPT scheduler, build.sh
+│   ├── neuromance-kv/       # Multi-tier KV offload (VRAM -> DRAM -> Shared /dev/shm Ring & O_DIRECT Flash Ring; + honeycomb_kv alias)
+│   ├── q4sfuse/             # Qwen4-35B-A3B sm_70 kernels, Breakable CG, sm70_build (CUDA 12/13), DFly2-KV v2, LPM+Aging-SRPT
 │   ├── inkling-v100/        # Inkling-2-Mini sm_70 kernels, RingAPC, DFly2-KV, build.sh
 │   └── q27fuse/             # Qwen3.8-27B sm_70 kernels, TurboQuant/TS-QJL2, DFly2-KV, build.sh
 ├── docs/                    # Architecture notes, benchmarks, and V100 ops guides
@@ -98,7 +100,7 @@ neuromance/
 
 3. Install packages (editable, no build isolation) and build the Rust elastic router:
    ```bash
-   pip install --no-build-isolation --no-deps -e packages/honeycomb-kv
+   pip install --no-build-isolation --no-deps -e packages/neuromance-kv
    pip install --no-build-isolation --no-deps -e packages/q4sfuse
    pip install --no-build-isolation --no-deps -e packages/inkling-v100
    pip install --no-build-isolation --no-deps -e packages/q27fuse
@@ -117,7 +119,7 @@ neuromance/
    ```bash
    # Example: route DP0 (:8011) and DP1 (:8012) sharing /dev/shm/honeycomb_kv_q4s
    DP_LAN_MAX_MODEL_LEN=98304 DP_VISION_BACKENDS=0,1 \
-     ./router/target/release/honeycomb-router \
+     ./router/target/release/neuromance-router \
        --host 0.0.0.0 --port 8001 \
        --backends http://127.0.0.1:8011 http://127.0.0.1:8012 \
        --shm-ring-dir /dev/shm/honeycomb_kv_q4s

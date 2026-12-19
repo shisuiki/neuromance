@@ -1,11 +1,11 @@
 [package]
-name = "honeycomb-router"
+name = "neuromance-router"
 version = "0.1.0"
 edition = "2021"
-description = "Prefix-cache-aware and prefill-load-aware elastic DP/PD router for Honeycomb vLLM clusters"
+description = "Prefix-cache-aware and prefill-load-aware elastic DP/PD router for NEUROMANCE clusters"
 
 [[bin]]
-name = "honeycomb-router"
+name = "neuromance-router"
 path = "src/main.rs"
 
 [dependencies]

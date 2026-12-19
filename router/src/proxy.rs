@@ -119,7 +119,7 @@ pub async fn handle_dp_status(State(state): State<Arc<AppState>>) -> Response {
         })
         .collect();
     let payload = json!({
-        "router": "honeycomb-router-rs",
+        "router": "neuromance-router-rs",
         "backends": backends,
         "prefix_affinity_hits": sched.stats.prefix_hits,
         "prefix_affinity_misses": sched.stats.prefix_misses,
@@ -529,7 +529,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                 return (st, hdrs, raw).into_response();
             }
             Err(e) => {
-                eprintln!("[honeycomb-router] Models proxy error to backend {}: {}", backend_id, e);
+                eprintln!("[neuromance-router] Models proxy error to backend {}: {}", backend_id, e);
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({"error": format!("Upstream backend {} error: {}", backend_id, e)})),
@@ -615,7 +615,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
             // `guard` drops here automatically, releasing in_flight_reqs + prefill tokens!
             drop(guard);
             eprintln!(
-                "[honeycomb-router] Proxy error to backend {} ({}): {}",
+                "[neuromance-router] Proxy error to backend {} ({}): {}",
                 backend_id, url, e
             );
             (

@@ -7,8 +7,9 @@ including:
 - `vllm/`: Python v1 ModelRunnerV2 (MRV2) core, Breakable CUDA Graphs, `qwen4_exp/nvidia/`
   model family, multi-tier + P2P KV cache offloading (`vllm/v1/kv_offload/`), and
   first-class NEUROMANCE customizations:
-  - First-class KV offload registrations (`HoneycombTieredOffloadingSpec`,
-    `honeycomb_flash_ring`, `honeycomb_shm_ring`).
+  - First-class KV offload registrations (`NeuromanceTieredOffloadingSpec`,
+    `neuromance_flash_ring`, `neuromance_shm_ring`, plus backward-compatible
+    `HoneycombTieredOffloadingSpec` / `honeycomb_*` aliases).
   - Pin-aware `AsyncOutput` copy events (`NEUROMANCE_BLOCKING_COPY_EVENT` in
     `vllm/v1/worker/gpu/async_utils.py`, avoiding `-19%` decode futex regressions
     on CPU-pinned Volta workers).

@@ -606,14 +606,10 @@ def prepare_q8_0_layer(
         return False
     shards, dev, total_n, k = extracted
 
-    try:
-        from vllm.platforms import current_platform
+    from .sm70_build import is_volta_device
 
-        if not current_platform.is_device_capability((7, 0), device_id=dev.index):
-            return False
-    except Exception:
-        if torch.cuda.get_device_capability(dev) != (7, 0):
-            return False
+    if not is_volta_device(dev):
+        return False
 
     _ensure_custom_ops()
     ext = load_q4s_q8_0_ext()

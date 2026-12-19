@@ -127,6 +127,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+        self.sm70_ring_comm = None
+        self.hc_ll_comm = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
@@ -183,6 +185,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 register_graph_buffers=register,
                 symm_mem_group=symm_mem_group,
             )
+
+        if (
+            unique_name.split(":")[0] == "tp"
+            and self.world_size == 4
+            and current_platform.is_cuda()
+        ):
+            from vllm.platforms.volta import is_volta_gpu
+
+            if is_volta_gpu():
+                from .sm70_hc_ll import Sm70HcLLCommunicator
+                from .sm70_ring import Sm70RingCommunicator
+
+                self.sm70_ring_comm = Sm70RingCommunicator(
+                    group=self.cpu_group,
+                    device=self.device,
+                    name=unique_name,
+                    requested=use_custom_allreduce,
+                )
+                self.hc_ll_comm = Sm70HcLLCommunicator(
+                    group=self.cpu_group,
+                    device=self.device,
+                    name=unique_name,
+                )
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -459,6 +484,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = aiter_ar_comm.custom_all_reduce(input_)
             assert out is not None
             return out
+        sm70_ring_comm = self.sm70_ring_comm
+        if sm70_ring_comm is not None and sm70_ring_comm.status.get("enabled", False):
+            out = sm70_ring_comm.all_reduce(input_)
+            if out is not None:
+                return out
         ca_comm = self.ca_comm
         if (
             ca_comm is not None

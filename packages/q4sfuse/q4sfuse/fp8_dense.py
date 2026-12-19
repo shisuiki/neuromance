@@ -1232,10 +1232,12 @@ def install() -> None:
             orig_prepare(self)
             try:
                 hf_cfg = getattr(self.model_config, "hf_config", None)
+                from .sm70_build import is_volta_device
+
                 if (
                     is_q4s_config(hf_cfg)
                     and self.model_config.dtype == torch.float16
-                    and current_platform.is_device_capability((7, 0))
+                    and is_volta_device()
                     and not is_offload_process()
                 ):
                     prepare_q4s_fp8_weights(self)

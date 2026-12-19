@@ -30,6 +30,52 @@ from typing import Any
 
 import torch
 
+_VOLTA_NAME_TOKENS = ("V100", "GV100", "TITAN V", "QUADRO GV100")
+
+
+def is_volta_device(device: torch.device | int | None = None) -> bool:
+    """Return True if the physical GPU is Volta (`sm_70`), including under `volta-forever`."""
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    else:
+        if device.type != "cuda":
+            return False
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        from vllm.platforms.volta import is_volta_gpu
+
+        return bool(is_volta_gpu(idx))
+    except Exception:
+        pass
+    try:
+        props = torch.cuda.get_device_properties(idx)
+        if props.major == 7 and props.minor == 0:
+            return True
+        name = (props.name or "").upper()
+        return any(tok in name for tok in _VOLTA_NAME_TOKENS)
+    except Exception:
+        return False
+
+
+def is_volta_sm_at_least(min_sms: int, device: torch.device | int | None = None) -> bool:
+    """Return True if the physical GPU is Volta (`sm_70`) with at least `min_sms` SMs."""
+    if not is_volta_device(device):
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    else:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        return int(torch.cuda.get_device_properties(idx).multi_processor_count) >= int(min_sms)
+    except Exception:
+        return False
+
 
 def detect_torch_cuda_major(cuda_ver: str | None = None) -> int:
     ver = torch.version.cuda if cuda_ver is None else cuda_ver

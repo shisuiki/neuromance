@@ -753,6 +753,7 @@ class CustomAllreduce:
         size_in_bytes: int,
         group: ProcessGroup | None = None,
         uncached: bool | None = False,
+        peer_ranks: set[int] | None = None,
     ) -> list[int]:
         pointer, handle = ops.allocate_shared_buffer_and_handle(size_in_bytes)
 
@@ -765,6 +766,8 @@ class CustomAllreduce:
         for i, h in enumerate(handles):
             if i == rank:
                 pointers.append(pointer)
+            elif peer_ranks is not None and i not in peer_ranks:
+                pointers.append(0)
             else:
                 pointers.append(ops.open_mem_handle(h))
         return pointers

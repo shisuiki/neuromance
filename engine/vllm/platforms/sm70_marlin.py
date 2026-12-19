@@ -21,7 +21,7 @@ from pathlib import Path
 
 import torch
 
-from vllm.platforms.volta import is_volta_gpu, load_sm70_ext
+from vllm.platforms.volta import find_csrc_root, is_volta_gpu, load_sm70_ext
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +68,7 @@ def _find_cutlass_include() -> list[str]:
 
 
 def _csrc_root() -> Path:
-    # engine/vllm/platforms/sm70_marlin.py -> engine/csrc
-    return Path(__file__).resolve().parents[2] / "csrc"
+    return find_csrc_root()
 
 
 def ensure_sm70_marlin_loaded() -> bool:

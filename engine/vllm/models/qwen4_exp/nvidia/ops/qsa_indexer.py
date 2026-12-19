@@ -573,6 +573,31 @@ def _gvr2_topk(
     )
 
 
+def _volta_topk(
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    block_topk: int,
+    block_indices: torch.Tensor,
+) -> None:
+    """CUDA-graph-safe Volta top-k selection avoiding SM80+ persistent_topk."""
+    num_rows, width = logits.shape
+    if num_rows == 0:
+        return
+    vis = visible_blocks[:num_rows].to(torch.int32).unsqueeze(1)
+    if width <= block_topk:
+        cols = torch.arange(block_topk, device=logits.device, dtype=torch.int32).unsqueeze(0)
+        block_indices[:num_rows].copy_(torch.where(cols < vis, cols, -1))
+        return
+    cols = torch.arange(width, device=logits.device, dtype=torch.int32).unsqueeze(0)
+    masked = logits.masked_fill(cols >= vis, float("-inf"))
+    # sorted=True guarantees all finite visible blocks precede masked -inf slots.
+    _, top_idx = torch.topk(masked, k=block_topk, dim=-1, sorted=True)
+    out_cols = torch.arange(block_topk, device=logits.device, dtype=torch.int32).unsqueeze(0)
+    block_indices[:num_rows].copy_(
+        torch.where(out_cols < vis, top_idx.to(torch.int32), -1)
+    )
+
+
 def _topk(
     logits: torch.Tensor,
     visible_blocks: torch.Tensor,
@@ -587,6 +612,11 @@ def _topk(
     block_topk = token_topk // compress_ratio
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+        return
+    from vllm.platforms.volta import is_volta_gpu
+
+    if is_volta_gpu():
+        _volta_topk(logits, visible_blocks, block_topk, block_indices)
         return
     cooperative_supported = (
         logits.shape[0] <= 64

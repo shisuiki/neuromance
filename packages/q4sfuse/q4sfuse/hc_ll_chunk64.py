@@ -606,7 +606,9 @@ def _install_volta_cuda128_cond_graph_bypass() -> bool:
     orig_capture = getattr(_st, "maybe_capture_sparse_target_graphs", None)
 
     def _is_sm70(dev: torch.device) -> bool:
-        return dev.type == "cuda" and torch.cuda.get_device_capability(dev) == (7, 0)
+        from .sm70_build import is_volta_device
+
+        return is_volta_device(dev)
 
     if orig_try_graph is not None:
         def _guarded_try_graph(model: Any, rejection: Any, hidden: torch.Tensor, *args: Any, **kwargs: Any):

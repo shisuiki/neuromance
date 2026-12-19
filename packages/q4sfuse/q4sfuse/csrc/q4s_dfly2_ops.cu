@@ -126,7 +126,8 @@ __global__ void __launch_bounds__(256)
 k_extract_inputs(
     const int* __restrict__ qsl,
     const int* __restrict__ seq_lens,
-    const int* __restrict__ idx_map,
+    const void* __restrict__ idx_map,
+    bool idx64,
     const void* __restrict__ positions,
     int pos_stride,
     const __half* __restrict__ last_hidden,
@@ -151,7 +152,9 @@ k_extract_inputs(
   __shared__ int s_last_idx;
   if (tid == 0) {
     if (b < num_reqs) {
-      const int rslot = idx_map[b];
+      const int rslot = idx64
+          ? (int)reinterpret_cast<const int64_t*>(idx_map)[b]
+          : reinterpret_cast<const int*>(idx_map)[b];
       const int q0 = qsl[b];
       const int q1 = qsl[b + 1];
       const int rej = num_rejected[b];
@@ -1247,7 +1250,10 @@ k_stage_b_ctx_fp16_splitk(
     int block_size,
     int num_blocks,
     int num_splits,
-    float scale) {
+    float scale,
+    int64_t blk_kv_stride,
+    int64_t tok_stride,
+    int64_t kind_stride) {
   __shared__ __align__(16) __half s_k[16][HD];
   __shared__ __align__(16) __half s_v[16][HD];
   __shared__ int s_pblk[16];
@@ -1302,8 +1308,6 @@ k_stage_b_ctx_fp16_splitk(
 
   const int* bt_b = block_table + (int64_t)b * bt_stride;
   const int* tk_b = dense_short ? nullptr : (topk_indices + (int64_t)trow * topk_stride);
-  const int64_t blk_kv_stride = (int64_t)2 * block_size * HD;
-  const int64_t kind_stride = (int64_t)block_size * HD;
 
   for (int k0 = k_start; k0 < k_end; k0 += 16) {
     const int n_tile = min(16, k_end - k0);
@@ -1333,7 +1337,7 @@ k_stage_b_ctx_fp16_splitk(
     const int pblk = s_pblk[tk_id];
     if (pblk >= 0) {
       const int poff = s_poff[tk_id];
-      const __half* k_ptr = kv_fp16 + (int64_t)pblk * blk_kv_stride + (int64_t)poff * HD + chunk * 16;
+      const __half* k_ptr = kv_fp16 + (int64_t)pblk * blk_kv_stride + (int64_t)poff * tok_stride + chunk * 16;
       const __half* v_ptr = k_ptr + kind_stride;
       const uint4* k4 = reinterpret_cast<const uint4*>(k_ptr);
       const uint4* v4 = reinterpret_cast<const uint4*>(v_ptr);
@@ -1458,7 +1462,10 @@ k_stage_c_ctx_fp16_splitk(
     int block_size,
     int num_blocks,
     int num_splits,
-    float scale) {
+    float scale,
+    int64_t blk_kv_stride,
+    int64_t tok_stride,
+    int64_t kind_stride) {
   __shared__ __align__(16) __half s_k[16][HD];
   __shared__ __align__(16) __half s_v[16][HD];
   __shared__ int s_pblk[16];
@@ -1504,8 +1511,6 @@ k_stage_c_ctx_fp16_splitk(
 
   const int* bt_b = block_table + (int64_t)b * bt_stride;
   const int* tk_b = dense_short ? nullptr : (topk_indices + (int64_t)trow * topk_stride);
-  const int64_t blk_kv_stride = (int64_t)2 * block_size * HD;
-  const int64_t kind_stride = (int64_t)block_size * HD;
   const int t_base = half_id * 8;
 
   for (int k0 = k_start; k0 < k_end; k0 += 16) {
@@ -1535,7 +1540,7 @@ k_stage_c_ctx_fp16_splitk(
     const int pblk = s_pblk[tk_id];
     if (pblk >= 0) {
       const int poff = s_poff[tk_id];
-      const __half* k_ptr = kv_fp16 + (int64_t)pblk * blk_kv_stride + (int64_t)poff * HD + chunk * 16;
+      const __half* k_ptr = kv_fp16 + (int64_t)pblk * blk_kv_stride + (int64_t)poff * tok_stride + chunk * 16;
       const __half* v_ptr = k_ptr + kind_stride;
       const uint4* k4 = reinterpret_cast<const uint4*>(k_ptr);
       const uint4* v4 = reinterpret_cast<const uint4*>(v_ptr);
@@ -2735,6 +2740,7 @@ void q4s_dfly2_extract_inputs(
   auto st = at::cuda::getCurrentCUDAStream();
   const int pos_stride = (positions.dim() == 2) ? (int)positions.stride(1) : (int)positions.stride(0);
   const void* pos_ptr = positions.data_ptr();
+  const bool idx64 = (idx_map.dtype() == torch::kLong);
   const bool pos64 = (positions.dtype() == torch::kLong);
   const bool ls64 = (last_sampled.dtype() == torch::kLong);
   const bool np64 = (next_prefill.dtype() == torch::kLong);
@@ -2754,7 +2760,7 @@ void q4s_dfly2_extract_inputs(
 
 #define LAUNCH_Q4S_EX(P64, L64, N64, HM) \
   k_extract_inputs<P64, L64, N64, HM><<<(unsigned)B_pad, 256, 0, st>>>( \
-      qsl.data_ptr<int>(), seq_lens.data_ptr<int>(), idx_map.data_ptr<int>(), pos_ptr, pos_stride, \
+      qsl.data_ptr<int>(), seq_lens.data_ptr<int>(), idx_map.data_ptr(), idx64, pos_ptr, pos_stride, \
       reinterpret_cast<const __half*>(last_hidden.data_ptr<at::Half>()), num_sampled.data_ptr<int>(), \
       num_rejected.data_ptr<int>(), last_sampled.data_ptr(), np_ptr, out_anchor_tok.data_ptr<int>(), \
       out_ctx_len.data_ptr<int>(), out_ctx_len_8.data_ptr<int>(), out_anchor_pos.data_ptr<int>(), \
@@ -3167,11 +3173,32 @@ void q4s_dfly2_stage_b_attn_fp16(
 
   int num_splits = 0;
   if (!skip_ctx && kv_fp16.numel() > 0) {
-    TORCH_CHECK(kv_fp16.is_contiguous() && kv_fp16.scalar_type() == torch::kHalf && kv_fp16.dim() >= 4
-                && kv_fp16.size(1) == 2 && kv_fp16.size(-1) == HD,
-                "kv_fp16 must be [num_blocks, 2, block_size, (1,) 256] fp16 contiguous");
+    TORCH_CHECK(kv_fp16.scalar_type() == torch::kHalf && kv_fp16.dim() >= 4 && kv_fp16.stride(-1) == 1,
+                "kv_fp16 must be >=4D fp16 with unit last stride");
+    int block_size = 0;
+    int64_t blk_kv_stride = kv_fp16.stride(0);
+    int64_t tok_stride = 0;
+    int64_t kind_stride = 0;
+    if (kv_fp16.size(1) == 2 && kv_fp16.size(-1) == HD) {
+      // 1Cat planar: [num_blocks, 2, block_size, (1,) 256]
+      block_size = (int)kv_fp16.size(2);
+      kind_stride = kv_fp16.stride(1);
+      tok_stride = kv_fp16.stride(2);
+    } else if (kv_fp16.dim() == 4 && kv_fp16.size(1) == 1 && kv_fp16.size(3) == 2 * HD) {
+      // vLLM 0.35.0 BNLHC / BLNHC-per-layer: [num_blocks, 1, block_size, 512]
+      block_size = (int)kv_fp16.size(2);
+      tok_stride = kv_fp16.stride(2);
+      kind_stride = HD;
+    } else if (kv_fp16.dim() == 4 && kv_fp16.size(2) == 1 && kv_fp16.size(3) == 2 * HD) {
+      // vLLM 0.35.0 BLHNC-per-layer: [num_blocks, block_size, 1, 512]
+      block_size = (int)kv_fp16.size(1);
+      tok_stride = kv_fp16.stride(1);
+      kind_stride = HD;
+    } else {
+      TORCH_CHECK(false,
+                  "kv_fp16 unsupported shape ", kv_fp16.sizes(), " strides ", kv_fp16.strides());
+    }
     const int num_blocks = (int)kv_fp16.size(0);
-    const int block_size = (int)kv_fp16.size(2);
     const bool has_tk = topk_indices.has_value() && topk_indices->numel() > 0;
     const int topk_width = has_tk ? (int)topk_indices->size(1) : 2048;
     const int max_bs = (int)(partial_o.numel() / (BLK * NQ * HD));
@@ -3197,7 +3224,10 @@ void q4s_dfly2_stage_b_attn_fp16(
         block_size,
         num_blocks,
         num_splits,
-        (float)scale);
+        (float)scale,
+        blk_kv_stride,
+        tok_stride,
+        kind_stride);
   }
 
   const int qkv_stride = (int)qkv.stride(0);
@@ -3264,11 +3294,29 @@ void q4s_dfly2_stage_c_attn_fp16(
 
   int num_splits = 0;
   if (!skip_ctx && kv_fp16.numel() > 0) {
-    TORCH_CHECK(kv_fp16.is_contiguous() && kv_fp16.scalar_type() == torch::kHalf && kv_fp16.dim() >= 4
-                && kv_fp16.size(1) == 2 && kv_fp16.size(-1) == HD,
-                "kv_fp16 must be [num_blocks, 2, block_size, (1,) 256] fp16 contiguous");
+    TORCH_CHECK(kv_fp16.scalar_type() == torch::kHalf && kv_fp16.dim() >= 4 && kv_fp16.stride(-1) == 1,
+                "kv_fp16 must be >=4D fp16 with unit last stride");
+    int block_size = 0;
+    int64_t blk_kv_stride = kv_fp16.stride(0);
+    int64_t tok_stride = 0;
+    int64_t kind_stride = 0;
+    if (kv_fp16.size(1) == 2 && kv_fp16.size(-1) == HD) {
+      block_size = (int)kv_fp16.size(2);
+      kind_stride = kv_fp16.stride(1);
+      tok_stride = kv_fp16.stride(2);
+    } else if (kv_fp16.dim() == 4 && kv_fp16.size(1) == 1 && kv_fp16.size(3) == 2 * HD) {
+      block_size = (int)kv_fp16.size(2);
+      tok_stride = kv_fp16.stride(2);
+      kind_stride = HD;
+    } else if (kv_fp16.dim() == 4 && kv_fp16.size(2) == 1 && kv_fp16.size(3) == 2 * HD) {
+      block_size = (int)kv_fp16.size(1);
+      tok_stride = kv_fp16.stride(1);
+      kind_stride = HD;
+    } else {
+      TORCH_CHECK(false,
+                  "kv_fp16 unsupported shape ", kv_fp16.sizes(), " strides ", kv_fp16.strides());
+    }
     const int num_blocks = (int)kv_fp16.size(0);
-    const int block_size = (int)kv_fp16.size(2);
     const bool has_tk = topk_indices.has_value() && topk_indices->numel() > 0;
     const int topk_width = has_tk ? (int)topk_indices->size(1) : 2048;
     const int max_bs = (int)(partial_o.numel() / (NQ * HD));
@@ -3294,7 +3342,10 @@ void q4s_dfly2_stage_c_attn_fp16(
         block_size,
         num_blocks,
         num_splits,
-        (float)scale);
+        (float)scale,
+        blk_kv_stride,
+        tok_stride,
+        kind_stride);
   }
 
   k_stage_c_merge_combine<<<(unsigned)B, 128, 0, st>>>(

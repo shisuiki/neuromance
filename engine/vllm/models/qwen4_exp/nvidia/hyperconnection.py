@@ -172,6 +172,8 @@ class GatedResidual(nn.Module):
         self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
             (self.hidden_size, self.hc_lowrank), 9
         )
+        self._hcx_runtime = None
+        self._hcx_1hop = None
         if self._use_hc_up_gate_mix_small_m and (
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability(90)
@@ -331,6 +333,151 @@ class GatedResidual(nn.Module):
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
+
+    def enable_sm70_partial_inputs(self, runtime) -> bool:
+        """Prepack FP16 down/up weights for TP4 Volta H=2048 1-hop HCX."""
+        from .sm70_hcx import (
+            pack_down_1hop_fp16,
+            pack_up_1hop_fp16,
+            register_h2048_1hop_device,
+        )
+
+        if (
+            runtime is None
+            or not runtime.enabled
+            or not runtime.full
+            or self.hidden_size != 2048
+            or self.hc_count != 4
+            or self.hc_lowrank != 256
+            or not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+        ):
+            return False
+        down_mod = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        if not isinstance(down_mod, (MergedColumnParallelLinear, ReplicatedLinear)):
+            return False
+        down = down_mod.weight
+        up = self.input_mix_weight_up.weight
+        expected_down = (272, 8192) if self.use_combine else (256, 8192)
+        if (
+            down.dtype != torch.float16
+            or up.dtype != torch.float16
+            or tuple(down.shape) != expected_down
+            or tuple(up.shape) != (8192, 256)
+        ):
+            return False
+        device = self.hc_norm.weight.device
+        if not device.type == "cuda":
+            return False
+        register_h2048_1hop_device(device)
+        down_dev = down.data.to(device)
+        if not self.use_combine:
+            down_dev = torch.nn.functional.pad(down_dev, (0, 0, 0, 16))
+        wd_fp16, inj_w = pack_down_1hop_fp16(down_dev, runtime.logical_rank)
+        wu_fp16, wu_empty = pack_up_1hop_fp16(up.data.to(device), runtime.logical_rank)
+        self._hcx_runtime = runtime
+        self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+        return True
+
+    def combine_and_mix_partial(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: BlockOutput | tuple[torch.Tensor, torch.Tensor | None],
+        prev_injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Consume a TP-partial pending block output, fusing AllReduce + HC."""
+        if isinstance(prev_block_output, tuple):
+            p0, p1 = prev_block_output
+        else:
+            p0, p1 = prev_block_output, None
+        rows = p0.shape[0]
+        if (
+            self._hcx_runtime is not None
+            and self._hcx_1hop is not None
+            and prev_injection is not None
+            and 1 <= rows <= 64
+            and p0.dtype == torch.float16
+            and hidden_states.dtype == torch.float16
+        ):
+            hidden_out, block_input, injection = self._hcx_runtime.run_1hop(
+                p0,
+                hidden_states,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                self._hcx_1hop,
+                secondary=p1,
+            )
+            return hidden_out, block_input, (injection if self.use_combine else None)
+        from . import sm70_hcx
+
+        if (
+            prev_injection is not None
+            and rows > 0
+            and p0.dtype == torch.float16
+            and hidden_states.dtype == torch.float16
+            and sm70_hcx.can_defer_ll_allreduce(rows)
+        ):
+            comm = sm70_hcx.get_ll_allreduce_comm()
+            if comm is not None:
+                combined = comm.allreduce_combine_norm(
+                    p0.contiguous(),
+                    None if p1 is None else p1.contiguous(),
+                    hidden_states,
+                    prev_injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                )
+                if combined is not None:
+                    hidden_out, xn = combined
+                    lowrank, injection = self._down_and_inject(xn)
+                    block_input = self._up_gate_mix(lowrank, xn)
+                    return hidden_out, block_input, injection
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        summed = p0 if p1 is None else (p0 + p1)
+        reduced = tensor_model_parallel_all_reduce(summed)
+        return self.combine_and_mix(hidden_states, reduced, prev_injection)
+
+    def combine_partial(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: BlockOutput | tuple[torch.Tensor, torch.Tensor | None],
+        injection: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Consume a TP-partial pending block output without the next mix."""
+        if isinstance(block_output, tuple):
+            p0, p1 = block_output
+        else:
+            p0, p1 = block_output, None
+        rows = p0.shape[0]
+        from . import sm70_hcx
+
+        if (
+            injection is not None
+            and rows > 0
+            and p0.dtype == torch.float16
+            and hidden_states.dtype == torch.float16
+            and sm70_hcx.can_defer_ll_allreduce(rows)
+        ):
+            comm = sm70_hcx.get_ll_allreduce_comm()
+            if comm is not None:
+                combined = comm.allreduce_combine(
+                    p0.contiguous(),
+                    None if p1 is None else p1.contiguous(),
+                    hidden_states,
+                    injection,
+                )
+                if combined is not None:
+                    return combined
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        summed = p0 if p1 is None else (p0 + p1)
+        reduced = tensor_model_parallel_all_reduce(summed)
+        return self.combine(hidden_states, reduced, injection)
 
     @property
     def hyper_hidden_size(self) -> int:

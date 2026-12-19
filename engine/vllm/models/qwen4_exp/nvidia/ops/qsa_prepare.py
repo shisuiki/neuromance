@@ -87,11 +87,11 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
 
 @triton.jit
 def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+    """Round to target 16-bit dtype like the unfused path, then scale for FP8."""
     out_ty = dst.dtype.element_ty
-    x = x.to(tl.bfloat16)
     if out_ty == tl.float8e4nv:
-        x = x.to(tl.float32) / scale
+        x = x.to(tl.bfloat16).to(tl.float32) / scale
+        return x.to(out_ty)
     return x.to(out_ty)
 
 
@@ -226,8 +226,9 @@ def _qsa_prepare_kernel(
         y = x * inv_rms * w
         x1 = tl.load(src + rot).to(tl.float32)
         x2 = tl.load(src + HALF + rot).to(tl.float32)
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
+        act_ty: tl.constexpr = main_qkv_ptr.dtype.element_ty
+        x1 = (x1 * inv_rms * w1).to(act_ty).to(tl.float32)
+        x2 = (x2 * inv_rms * w2).to(act_ty).to(tl.float32)
         o1 = x1 * cos - x2 * sin
         o2 = x2 * cos + x1 * sin
         if is_k:
@@ -249,7 +250,7 @@ def _qsa_prepare_kernel(
                     )
                     _store_qat_row(
                         dst,
-                        key.to(tl.bfloat16).to(tl.float32),
+                        key.to(act_ty).to(tl.float32),
                         MAIN_D,
                         NATIVE_E4M3,
                     )
@@ -404,9 +405,11 @@ def _qsa_prepare_kernel(
                 mask=valid & source_valid[:, None],
                 other=0.0,
             ).to(tl.float32)
-            # Match the unfused path's BF16 pooled tensor before RMSNorm.
+            # Match the unfused path's 16-bit pooled tensor before RMSNorm.
             pooled = (
-                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                (tl.sum(source, axis=0) / COMPRESS_RATIO)
+                .to(q_ptr.dtype.element_ty)
+                .to(tl.float32)
             )
 
             first_position = end_position - (COMPRESS_RATIO - 1)
@@ -583,12 +586,97 @@ def qsa_prepare(
     main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
-    main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
-    main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
+    main_q_dtype = main_qkv.dtype if main_nvfp4 else main_kv_cache.dtype
     if num_tokens == 0:
+        main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+        main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
         return main_q_out, main_gate_out
     num_q_heads, head_dim = q_out.shape[1:]
+    is_2d_positions = positions.ndim == 2
+    is_k_mrope = bool(mrope_section)
+    cache_has_rope_pos = rope_pos_offset is not None
+    section = mrope_section if mrope_section is not None else (0, 0, 0)
+
+    # Native Volta (sm_70) fused pre-indexer + QSA prep (0 emulated instructions).
+    if (
+        not main_nvfp4
+        and not is_2d_positions
+        and main_head_dim == 256
+        and head_dim == 128
+        and num_main_kv_heads == 1
+        and 1 <= num_main_q_heads <= 7
+        and 1 <= num_q_heads <= 8
+        and main_qkv.dtype == torch.float16
+        and main_kv_cache.dtype == torch.float16
+        and q.dtype == torch.float16
+        and k.dtype == torch.float16
+        and q_out.dtype == torch.float16
+        and state_cache.dtype == torch.float16
+        and compressed_cache.dtype == torch.float16
+        and main_qkv.stride(0) % 8 == 0
+    ):
+        from vllm.platforms.sm70_qsa import (
+            ensure_sm70_qsa_loaded,
+            is_sm70_qsa_enabled,
+        )
+
+        if is_sm70_qsa_enabled():
+            ensure_sm70_qsa_loaded()
+            if hasattr(torch.ops, "vllm_sm70_qsa_indexer") and hasattr(
+                torch.ops.vllm_sm70_qsa_indexer, "pre_indexer_and_prep"
+            ):
+                main_key_cache, main_value_cache = main_kv_cache.split(
+                    main_head_dim, dim=-1
+                )
+                if (
+                    main_key_cache.stride(0) % 8 == 0
+                    and main_key_cache.stride(1) % 8 == 0
+                    and main_value_cache.stride(0) % 8 == 0
+                    and main_value_cache.stride(1) % 8 == 0
+                ):
+                    main_q_out = main_qkv.new_empty(
+                        num_tokens, num_main_q_heads, main_head_dim
+                    )
+                    main_gate_out = main_qkv[
+                        :, : 2 * num_main_q_heads * main_head_dim
+                    ].view(num_tokens, num_main_q_heads, 2, main_head_dim)[:, :, 1, :]
+                    torch.ops.vllm_sm70_qsa_indexer.pre_indexer_and_prep(
+                        main_qkv,
+                        cos_sin_cache,
+                        main_q_norm_weight,
+                        main_k_norm_weight,
+                        float(main_eps),
+                        main_q_out,
+                        main_key_cache,
+                        main_value_cache,
+                        main_slot_mapping,
+                        q,
+                        k,
+                        positions,
+                        cos_sin_cache,
+                        q_norm_weight,
+                        k_norm_weight,
+                        float(eps),
+                        q_out,
+                        state_cache,
+                        state_slots,
+                        state_block_table,
+                        query_start_loc,
+                        logical_positions,
+                        compressed_cache,
+                        compressed_slots,
+                        k_work_metadata,
+                        int(compress_ratio),
+                        int(section[1]),
+                        int(section[2]),
+                        is_k_mrope,
+                        cache_has_rope_pos,
+                        False,
+                    )
+                    return main_q_out, main_gate_out
+
+    main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+    main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     assert cos_sin_cache.shape[-1] * 2 == head_dim
     assert q.shape == (num_tokens, num_q_heads * head_dim)
     assert k.shape == (num_tokens, head_dim)
@@ -599,9 +687,6 @@ def qsa_prepare(
     assert state_cache.stride(-1) == 1
     assert compressed_cache.stride(-1) == 1
     assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
-    is_2d_positions = positions.ndim == 2
-    is_k_mrope = bool(mrope_section)
-    cache_has_rope_pos = rope_pos_offset is not None
     assert rope_pos_offset is None or rope_pos_offset == head_dim
     if is_2d_positions:
         assert positions.shape == (3, num_tokens)
@@ -610,7 +695,6 @@ def qsa_prepare(
     else:
         assert positions.shape == (num_tokens,)
         pos_stride_axis, pos_stride_token = 0, positions.stride(0)
-    section = mrope_section if mrope_section is not None else (0, 0, 0)
     assert len(section) == 3
     qkv_width = 2 * (num_main_q_heads + num_main_kv_heads) * main_head_dim
     assert main_qkv.shape == (num_tokens, qkv_width)

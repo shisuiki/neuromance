@@ -799,7 +799,7 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
     if is_fp8:
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
@@ -818,7 +818,7 @@ def qsa_sparse_paged_attention(
             assert k_cache.dtype == torch.float8_e4m3fn
             assert q.dtype == torch.float8_e4m3fn
     else:
-        assert q.dtype == torch.bfloat16
+        assert q.dtype == k_cache.dtype
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert indices.dtype == block_table.dtype == torch.int32
@@ -830,14 +830,17 @@ def qsa_sparse_paged_attention(
     assert indices.stride(1) == block_table.stride(1) == 1
     assert token_to_req.stride(0) == 1
 
+    expected_out_dtype = output_gate.dtype if is_fp8 else q.dtype
     if out is None:
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        out = torch.empty(q.shape, dtype=expected_out_dtype, device=q.device)
     if out.shape != q.shape:
         raise ValueError("QSA sparse output must match its query")
-    assert out.dtype == torch.bfloat16 and out.device == q.device
+    assert out.dtype == expected_out_dtype and out.device == q.device
     assert out.stride(2) == 1
-    assert output_gate.is_contiguous()
-    output_gate_view = output_gate.view_as(q)
+    assert output_gate.stride(-1) == 1
+    output_gate_view = (
+        output_gate if output_gate.shape == q.shape else output_gate.view_as(q)
+    )
     if not q.shape[0]:
         return out
 
@@ -895,7 +898,7 @@ def _qsa_sparse_paged_splitk(
     valid_counts: torch.Tensor | None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
@@ -1054,8 +1057,9 @@ def warmup_qsa_sparse_paged_attention(
     # bounds, so do_not_specialize lets warmup cover their different values.
     num_rows = 16
     num_requests = 16
+    act_dtype = torch.bfloat16 if is_fp8 else cache_dtype
     q_ptr = TritonWarmupTensor(
-        cache_dtype if is_fp8 else torch.bfloat16,
+        cache_dtype if is_fp8 else act_dtype,
         shape=(num_rows, num_query_heads, head_dim),
     )
     k_cache_ptr = TritonWarmupTensor(
@@ -1084,11 +1088,11 @@ def warmup_qsa_sparse_paged_attention(
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
     output_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        act_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     # The output gate is mandatory at runtime; warm the gated specialization.
     output_gate_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        act_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     head_stride = head_dim
     row_stride = num_query_heads * head_dim

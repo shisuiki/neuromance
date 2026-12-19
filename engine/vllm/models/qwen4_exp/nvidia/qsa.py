@@ -185,6 +185,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -295,6 +296,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            max_seq_len=cm.max_seq_len,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
@@ -369,13 +371,14 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
     # Triton kernel.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "float16",
         "fp8",
         "fp8_e4m3",
         "nvfp4",
@@ -435,9 +438,16 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "float16",
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4",
+        ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP16, FP8-e4m3 or NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -588,18 +598,85 @@ class Qwen4ExpQSAImpl(
         if self.index_group is None:
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             num_decode_tokens = nvidia_metadata.num_decode_tokens
-            self.attend(
-                layer,
-                query[:num_decode_tokens],
-                kv_cache,
-                block_indices[:num_decode_tokens],
-                nvidia_metadata.block_table,
-                token_to_req[:num_decode_tokens],
-                False,
-                out[:num_decode_tokens],
-                output_gate[:num_decode_tokens],
-                positions=positions[:num_decode_tokens],
-            )
+            if num_decode_tokens > 0:
+                used_sm70_dense = False
+                max_dense_tokens = (
+                    layer.indexer.token_topk + layer.indexer.compress_ratio - 1
+                )
+                if (
+                    not self.is_nvfp4
+                    and query.dtype == torch.float16
+                    and kv_cache.dtype == torch.float16
+                    and self.head_size == 256
+                    and self.num_kv_heads == 1
+                    and nvidia_metadata.max_seq_len <= max_dense_tokens
+                    and nvidia_metadata.num_decodes > 0
+                ):
+                    from vllm.platforms.sm70_qsa import (
+                        ensure_sm70_qsa_loaded,
+                        is_sm70_qsa_enabled,
+                    )
+
+                    if is_sm70_qsa_enabled():
+                        ensure_sm70_qsa_loaded()
+                        nreq = nvidia_metadata.num_decodes
+                        g = self.num_heads // self.num_kv_heads
+                        if (
+                            hasattr(torch.ops._C, "qsa_dense_decode_sm70_out")
+                            and 0 < g <= 32
+                            and (nreq > 1 or num_decode_tokens <= 32 // g)
+                            and nreq * self.num_heads <= 64
+                        ):
+                            splits = 16
+                            ws_o_n = nreq * self.num_kv_heads * splits * 32 * 256
+                            ws_ml_n = nreq * self.num_kv_heads * splits * 32 * 2
+                            ws_o = getattr(self, "_sm70_dense_ws_o", None)
+                            ws_ml = getattr(self, "_sm70_dense_ws_ml", None)
+                            if (
+                                ws_o is None
+                                or ws_o.device != query.device
+                                or ws_o.numel() < ws_o_n
+                            ):
+                                ws_o = torch.empty(
+                                    ws_o_n, dtype=torch.float32, device=query.device
+                                )
+                                ws_ml = torch.empty(
+                                    ws_ml_n, dtype=torch.float32, device=query.device
+                                )
+                                self._sm70_dense_ws_o = ws_o
+                                self._sm70_dense_ws_ml = ws_ml
+                            kc, vc = kv_cache.transpose(1, 2).split(
+                                self.head_size, dim=-1
+                            )
+                            torch.ops._C.qsa_dense_decode_sm70_out(
+                                out[:num_decode_tokens],
+                                query[:num_decode_tokens],
+                                kc,
+                                vc,
+                                nvidia_metadata.block_table[:nreq],
+                                token_to_req[:num_decode_tokens],
+                                positions[:num_decode_tokens],
+                                output_gate[:num_decode_tokens],
+                                ws_o,
+                                ws_ml,
+                                nreq,
+                                splits,
+                                8,
+                            )
+                            used_sm70_dense = True
+                if not used_sm70_dense:
+                    self.attend(
+                        layer,
+                        query[:num_decode_tokens],
+                        kv_cache,
+                        block_indices[:num_decode_tokens],
+                        nvidia_metadata.block_table,
+                        token_to_req[:num_decode_tokens],
+                        False,
+                        out[:num_decode_tokens],
+                        output_gate[:num_decode_tokens],
+                        positions=positions[:num_decode_tokens],
+                    )
             if num_decode_tokens == num_tokens:
                 return output
             prefill_rows = slice(num_decode_tokens, num_tokens)
@@ -708,11 +785,12 @@ class Qwen4ExpQSAImpl(
             v_scale = layer._v_scale_float
         if query.dtype != layer.q_dtype or key_cache.dtype not in (
             torch.bfloat16,
+            torch.float16,
             torch.float8_e4m3fn,
             torch.uint8,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+                "Qwen4Exp QSA requires BF16/FP16 Q and K/V, or FP8-e4m3 Q and K/V"
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -756,17 +834,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if model_config.dtype not in (torch.bfloat16, torch.float16):
+            raise NotImplementedError(
+                "Qwen4Exp QSA currently requires BF16 or FP16"
+            )
         if cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
+            "float16",
             "fp8",
             "fp8_e4m3",
             "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP16, FP8-e4m3 or NVFP4 main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -861,12 +942,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
-        if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
+        if self.kv_cache_torch_dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.uint8,
+        ) or (
             self.kv_cache_torch_dtype == torch.uint8
             and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "Qwen4Exp QSA requires BF16, FP16, FP8-e4m3, or NVFP4 (uint8) "
+                "cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -908,11 +994,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
+        # An FP8 cache takes FP8 Q with unit scale; BF16/FP16/NVFP4 keep model dtype Q.
         self.q_dtype = (
             torch.float8_e4m3fn
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            else torch.bfloat16
+            else model_config.dtype
         )
         self.flashinfer_qsa_supported = (
             index_group is None

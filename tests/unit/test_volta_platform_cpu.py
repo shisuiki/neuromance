@@ -146,3 +146,150 @@ def test_normalize_build_flags_preserves_opt_and_arch() -> None:
     assert "-O2" in cflags_o2
     assert "-O3" not in cflags_o2
 
+
+def test_milestone3_sm70_sources_and_hooks_exist() -> None:
+    engine_root = Path(__file__).resolve().parents[2] / "engine"
+    assert (engine_root / "csrc" / "sm70_volta_check.h").is_file()
+    for rel in (
+        "csrc/sm70_moe/sm70_moe_bindings.cpp",
+        "csrc/sm70_comm/sm70_comm_bindings.cpp",
+        "csrc/sm70_qsa/sm70_qsa_bindings.cpp",
+        "vllm/platforms/sm70_moe.py",
+        "vllm/platforms/sm70_comm.py",
+        "vllm/platforms/sm70_qsa.py",
+        "vllm/distributed/device_communicators/sm70_ring.py",
+        "vllm/distributed/device_communicators/sm70_hc_ll.py",
+        "vllm/model_executor/layers/sm70_compact_topk.py",
+        "vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py",
+        "vllm/models/qwen4_exp/nvidia/sm70_hcx.py",
+        "vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py",
+    ):
+        assert (engine_root / rel).is_file(), f"missing {rel}"
+
+    # Verify Q4S padding-safe routing guard is in skinny_sm70_moe.py
+    moe_src = (
+        engine_root
+        / "vllm"
+        / "model_executor"
+        / "layers"
+        / "fused_moe"
+        / "experts"
+        / "skinny_sm70_moe.py"
+    ).read_text()
+    assert "Zero-init y2 so skipped padding slots never introduce NaN * 0.0." in moe_src
+    assert "eff_weights = torch.where(" in moe_src
+
+
+def test_sm70_ring_find_peer_order() -> None:
+    ring_path = (
+        Path(__file__).resolve().parents[2]
+        / "engine"
+        / "vllm"
+        / "distributed"
+        / "device_communicators"
+        / "sm70_ring.py"
+    )
+    import itertools
+
+    src = ring_path.read_text()
+    fn_src = src[src.index("def find_peer_order") : src.index("class Sm70RingCommunicator:")]
+    ns: dict = {"itertools": itertools}
+    exec(fn_src, ns)
+    find_peer_order = ns["find_peer_order"]
+
+    # Full mesh (4x Tesla V100 SXM2 NVLink quad) preserves full-mesh transport -> None
+    full_mesh = [[i != j for j in range(4)] for i in range(4)]
+    assert find_peer_order(full_mesh) is None
+
+    # Pure 4-cycle (2-cube) 0-2-3-1-0: 0 connected to {2, 1}, 3 connected to {2, 1}
+    cycle = [[False] * 4 for _ in range(4)]
+    for a, b in ((0, 2), (2, 3), (3, 1), (1, 0)):
+        cycle[a][b] = cycle[b][a] = True
+    order_c = find_peer_order(cycle)
+    assert order_c is not None and len(order_c) == 4 and set(order_c) == {0, 1, 2, 3}
+    for i in range(4):
+        assert cycle[order_c[i]][order_c[i ^ 1]]
+        assert cycle[order_c[i]][order_c[i ^ 2]]
+
+    # Disconnected -> None
+    disc = [[False] * 4 for _ in range(4)]
+    disc[0][1] = disc[1][0] = True
+    assert find_peer_order(disc) is None
+
+
+def test_sm70_hcx_pack_down_up_shapes() -> None:
+    hcx_path = (
+        Path(__file__).resolve().parents[2]
+        / "engine"
+        / "vllm"
+        / "models"
+        / "qwen4_exp"
+        / "nvidia"
+        / "sm70_hcx.py"
+    )
+    # Load helper functions directly without requiring full vllm import tree
+    src = hcx_path.read_text()
+    ns: dict = {"torch": torch}
+    start = src.index("_LANE_R =")
+    end = src.index("class Sm70HcxRuntime:")
+    # Extract just _LANE_R, _LANE_Q, pack_down_1hop_fp16, pack_up_1hop_fp16
+    lane_block = "\n".join(
+        line for line in src[start : src.index("_H2048_1HOP_DEVICES")].splitlines()
+    )
+    pack_block = src[src.index("def pack_down_1hop_fp16") : end]
+    exec(lane_block + "\n" + pack_block, ns)
+
+    w_down = torch.randn((272, 8192), dtype=torch.float16)
+    w_up = torch.randn((8192, 256), dtype=torch.float16)
+    for r in range(4):
+        wd, inj = ns["pack_down_1hop_fp16"](w_down, r)
+        assert wd.shape == (64, 8, 4, 32, 8) and wd.dtype == torch.float16 and wd.is_contiguous()
+        assert inj.shape == (64, 4, 32) and inj.dtype == torch.float16 and inj.is_contiguous()
+        wu, empty = ns["pack_up_1hop_fp16"](w_up, r)
+        assert wu.shape == (64, 8, 4, 32, 8) and wu.dtype == torch.float16 and wu.is_contiguous()
+        assert empty.numel() == 0 and empty.dtype == torch.float16
+
+
+def test_q4sfuse_sm70_build_vf_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    sb_path = (
+        Path(__file__).resolve().parents[2]
+        / "packages"
+        / "q4sfuse"
+        / "q4sfuse"
+        / "sm70_build.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_q4s_sm70_build", str(sb_path))
+    assert spec is not None and spec.loader is not None
+    sb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sb)
+
+    class _Props:
+        def __init__(self, major: int, minor: int, name: str, sms: int) -> None:
+            self.major = major
+            self.minor = minor
+            self.name = name
+            self.multi_processor_count = sms
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # Spoofed vf 0.1.7 (7.5) on physical V100-SXM2-16GB (80 SMs)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _i=0: _Props(7, 5, "Tesla V100-SXM2-16GB", 80),
+    )
+    assert sb.is_volta_device(0) is True
+    assert sb.is_volta_sm_at_least(80, 0) is True
+    assert sb.is_volta_sm_at_least(108, 0) is False
+
+    # Non-Volta RTX 4090
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _i=0: _Props(8, 9, "NVIDIA GeForce RTX 4090", 128),
+    )
+    assert sb.is_volta_device(0) is False
+    assert sb.is_volta_sm_at_least(80, 0) is False
+
+

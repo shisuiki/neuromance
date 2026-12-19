@@ -74,6 +74,7 @@ from vllm.model_executor.models.utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
+from vllm.logger import init_logger
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_all_gather_packed,
@@ -104,6 +105,8 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+
+logger = init_logger(__name__)
 
 
 def without_modelopt_fp4(
@@ -353,7 +356,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=vllm_config.model_config.dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -366,6 +369,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
+        self._sm70_partial_hc = False
 
     def forward(
         self,
@@ -385,13 +389,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if prev_block_output is None:
             assert prev_injection is None
         attn_hc = self.attn_hyper_connection
+        partial_hc = self._sm70_partial_hc
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
             # must be materialized before the addition.
             if prev_block_output is not None:
-                hidden_states = attn_hc.combine(
-                    hidden_states, prev_block_output, prev_injection
-                )
+                if partial_hc:
+                    hidden_states = attn_hc.combine_partial(
+                        hidden_states, prev_block_output, prev_injection
+                    )
+                else:
+                    hidden_states = attn_hc.combine(
+                        hidden_states, prev_block_output, prev_injection
+                    )
                 prev_block_output = prev_injection = None
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
@@ -405,9 +415,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None:
-            hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                hidden_states, prev_block_output, prev_injection
-            )
+            if partial_hc:
+                hidden_states, block_input, injection = attn_hc.combine_and_mix_partial(
+                    hidden_states, prev_block_output, prev_injection
+                )
+            else:
+                hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                    hidden_states, prev_block_output, prev_injection
+                )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
@@ -428,9 +443,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
             attn_out = sp_reduce_scatter(attn_out)
-        hidden_states, block_input, injection = mlp_hc.combine_and_mix(
-            hidden_states, attn_out, injection
-        )
+        if partial_hc:
+            hidden_states, block_input, injection = mlp_hc.combine_and_mix_partial(
+                hidden_states, attn_out, injection
+            )
+        else:
+            hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+                hidden_states, attn_out, injection
+            )
         if self.use_sequence_parallel:
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
@@ -570,7 +590,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
                 hidden_size=config.hidden_size,
-                params_dtype=torch.bfloat16,
+                params_dtype=vllm_config.model_config.dtype,
                 hc_lowrank=config.hc_lowrank,
                 rms_norm_eps=config.rms_norm_eps,
                 hc_per_branch_norm=True,
@@ -604,11 +624,86 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         else:
             self._mtp_hidden_buffer = None
 
+        self._sm70_partial_hc = False
+        self._vllm_dtype = vllm_config.model_config.dtype
+        self._has_lora = vllm_config.lora_config is not None
+
+    def _maybe_enable_sm70_partial_hc(self, device: torch.device) -> None:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        from .sm70_hcx import get_hcx_runtime, is_sm70_hcx_enabled
+
+        if (
+            self._sm70_partial_hc
+            or self.use_hc_sequence_parallel
+            or self.use_sequence_parallel
+            or self._has_lora
+            or envs.VLLM_BATCH_INVARIANT
+            or self._vllm_dtype != torch.float16
+            or self.config.hidden_size != 2048
+            or self.config.hc_count != 4
+            or self.config.hc_lowrank != 256
+            or get_tensor_model_parallel_world_size() != 4
+            or not is_sm70_hcx_enabled()
+        ):
+            return
+        runtime = get_hcx_runtime(device)
+        if not (runtime.enabled and runtime.full):
+            return
+
+        active_layers = list(islice(self.layers, self.start_layer, self.end_layer))
+        # Verify every layer supports returning TP-partial attention & MoE outputs.
+        for layer in active_layers:
+            if not isinstance(layer, Qwen4ExpDecoderLayer):
+                return
+            if layer.layer_type == "linear_attention":
+                if not hasattr(layer.linear_attn, "out_proj"):
+                    return
+            elif layer.layer_type == "indexed_attention":
+                if not hasattr(layer.self_attn, "o_proj"):
+                    return
+            mlp = layer.mlp
+            if getattr(mlp, "_q4s_ep4_active", False):
+                continue
+            if not isinstance(mlp, Qwen4ExpSparseMoeBlock) or getattr(
+                mlp, "replicate_shared_expert", False
+            ):
+                return
+            if getattr(mlp.experts, "_fused_output_is_reduced", False):
+                return
+
+        hcs: list[GatedResidual] = []
+        for layer in active_layers:
+            hcs.append(layer.attn_hyper_connection)
+            hcs.append(layer.mlp_hyper_connection)
+        if self.hyper_connection_mixer is not None:
+            hcs.append(self.hyper_connection_mixer)
+        if not all(hc.enable_sm70_partial_inputs(runtime) for hc in hcs):
+            for hc in hcs:
+                hc._hcx_runtime = None
+                hc._hcx_1hop = None
+            return
+
+        for layer in active_layers:
+            layer._sm70_partial_hc = True
+            if layer.layer_type == "linear_attention":
+                layer.linear_attn.out_proj.reduce_results = False
+            elif layer.layer_type == "indexed_attention":
+                layer.self_attn.o_proj.reduce_results = False
+            mlp = layer.mlp
+            if getattr(mlp, "_q4s_ep4_active", False):
+                mlp._sm70_partial_output = True
+            else:
+                mlp.experts.moe_config.skip_final_all_reduce = True
+        self._sm70_partial_hc = True
+        logger.info_once(
+            "NEUROMANCE SM70 partial-HC 1-hop enabled across %d layers "
+            "(TP4 full-mesh NVLink, H=2048).",
+            len(active_layers),
+        )
+
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
-        if all(buffer is None or not buffer.is_meta for buffer in buffers):
-            return
-        # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
         device = next((p.device for p in self.parameters() if p.is_cuda), None)
         if device is None:
             return
@@ -617,6 +712,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 torch.utils.swap_tensors(
                     buffer, torch.empty_like(buffer, device=device)
                 )
+        self._maybe_enable_sm70_partial_hc(device)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -738,17 +834,27 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 )
                 # Deepstack is an external addition to the materialized
                 # multi-stream state and therefore terminates delayed combine.
-                hidden_states = layer.mlp_hyper_connection.combine(
-                    hidden_states, block_output, injection
-                )
+                if self._sm70_partial_hc:
+                    hidden_states = layer.mlp_hyper_connection.combine_partial(
+                        hidden_states, block_output, injection
+                    )
+                else:
+                    hidden_states = layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
             if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
                 if block_output is not None and injection is not None:
-                    hidden_states = layer.mlp_hyper_connection.combine(
-                        hidden_states, block_output, injection
-                    )
+                    if self._sm70_partial_hc:
+                        hidden_states = layer.mlp_hyper_connection.combine_partial(
+                            hidden_states, block_output, injection
+                        )
+                    else:
+                        hidden_states = layer.mlp_hyper_connection.combine(
+                            hidden_states, block_output, injection
+                        )
                     block_output = None
                     injection = None
                 aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
@@ -757,9 +863,14 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             # PP transports one tensor, not the delayed HC tuple. Materialize
             # with the HC module that produced the pending injection.
             if last_layer is not None and block_output is not None:
-                hidden_states = last_layer.mlp_hyper_connection.combine(
-                    hidden_states, block_output, injection
-                )
+                if self._sm70_partial_hc:
+                    hidden_states = last_layer.mlp_hyper_connection.combine_partial(
+                        hidden_states, block_output, injection
+                    )
+                else:
+                    hidden_states = last_layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
             return IntermediateTensors({"hidden_states": hidden_states})
 
         # The final mixer consumes the last pending combine and returns both
@@ -767,9 +878,16 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
         if block_output is not None and injection is not None:
-            multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
-                hidden_states, block_output, injection
-            )
+            if self._sm70_partial_hc:
+                multi_hidden, sample_hidden_states, _ = (
+                    final_mixer.combine_and_mix_partial(
+                        hidden_states, block_output, injection
+                    )
+                )
+            else:
+                multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+                    hidden_states, block_output, injection
+                )
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
         if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:

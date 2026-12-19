@@ -53,12 +53,21 @@ try:
     from vllm.config import VllmConfig
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator import (
+            DraftModelSpeculator as _SpeculatorBase,
+        )
+    except Exception:
+        _SpeculatorBase = BaseSpeculator  # type: ignore[assignment]
 except Exception:  # Allow standalone unit testing outside vLLM runtime
     VllmConfig = Any  # type: ignore[misc,assignment]
     CUDAGraphMode = Any  # type: ignore[misc,assignment]
 
     class BaseSpeculator:  # type: ignore[no-redef]
         pass
+
+    _SpeculatorBase = BaseSpeculator  # type: ignore[assignment]
 
 
 # =================================================================================================
@@ -479,7 +488,18 @@ class QPN8Linear(nn.Module):
 
     @classmethod
     def from_fp8(cls, w8: torch.Tensor, scale: torch.Tensor, device: torch.device) -> "QPN8Linear":
-        import vllm._C  # noqa: F401
+        prep_op = getattr(getattr(torch.ops, "_C", None), "fp8_qpn8_prepare_sm70", None)
+        if prep_op is None:
+            try:
+                import vllm._C  # noqa: F401
+                prep_op = getattr(getattr(torch.ops, "_C", None), "fp8_qpn8_prepare_sm70", None)
+            except Exception:
+                prep_op = None
+        if prep_op is None:
+            from vllm.platforms.sm70_qpn import ensure_sm70_qpn_loaded
+
+            qpn_ns = ensure_sm70_qpn_loaded()
+            prep_op = qpn_ns.fp8_qpn8_prepare_sm70
 
         out_f, in_f = int(w8.shape[0]), int(w8.shape[1])
         n_pad = (out_f + 63) & ~63
@@ -491,7 +511,7 @@ class QPN8Linear(nn.Module):
             w8_p[:out_f].copy_(w8_g)
             sc_p[:out_f].copy_(sc_g)
             w8_g, sc_g = w8_p, sc_p
-        codes, s16 = torch.ops._C.fp8_qpn8_prepare_sm70(w8_g, sc_g)[:2]
+        codes, s16 = prep_op(w8_g, sc_g)[:2]
         return cls(codes, s16, in_f, out_f, n_pad)
 
     @classmethod
@@ -505,13 +525,33 @@ class QPN8Linear(nn.Module):
         m = int(x.shape[0])
         if m == 0:
             return out
-        from vllm.model_executor.kernels.linear.qpn.fp8 import dispatch_channel_rows
+        try:
+            from vllm.model_executor.kernels.linear.qpn.fp8 import dispatch_channel_rows
+        except ImportError:
+            dispatch_channel_rows = None
 
-        if out.is_contiguous():
-            dispatch_channel_rows(out, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+        if dispatch_channel_rows is not None:
+            if out.is_contiguous():
+                dispatch_channel_rows(out, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+            else:
+                tmp = torch.empty((m, self.n_pad), dtype=out.dtype, device=out.device)
+                dispatch_channel_rows(tmp, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+                out.copy_(tmp[:, : out.shape[1]])
+            return out
+
+        from vllm.platforms.sm70_qpn import ensure_sm70_qpn_loaded
+
+        qpn_ns = ensure_sm70_qpn_loaded()
+        x_c = x.contiguous()
+        if out.is_contiguous() and out.shape[1] == self.n_pad:
+            qpn_ns.fp8_qpn8_dispatch_sm70_out(
+                out, 0, x_c, self.codes, self.s16, self.split_k, 1, False, False
+            )
         else:
             tmp = torch.empty((m, self.n_pad), dtype=out.dtype, device=out.device)
-            dispatch_channel_rows(tmp, x, self.codes, self.s16, self.split_k, 1, False, False, None)
+            qpn_ns.fp8_qpn8_dispatch_sm70_out(
+                tmp, 0, x_c, self.codes, self.s16, self.split_k, 1, False, False
+            )
             out.copy_(tmp[:, : out.shape[1]])
         return out
 
@@ -1405,10 +1445,15 @@ def _resolve_target_lm(target_model: nn.Module) -> nn.Module:
 # =================================================================================================
 # Q4S DFly2-KV vLLM v1.5.5b BaseSpeculator
 # =================================================================================================
-class Q4SDFly2Speculator(BaseSpeculator):
-    """vLLM v1.5.5b BaseSpeculator driving Q4SDFly2DraftModel with shared QSA KV and FULL CUDA graphs."""
+class Q4SDFly2Speculator(_SpeculatorBase):
+    """vLLM BaseSpeculator/DraftModelSpeculator driving Q4SDFly2DraftModel with shared QSA KV and FULL CUDA graphs."""
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: Any = None,
+    ) -> None:
         self.vllm_config = vllm_config
         self.device = device
         sc = vllm_config.speculative_config
@@ -1421,13 +1466,26 @@ class Q4SDFly2Speculator(BaseSpeculator):
         )
 
         self.max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
-        self.max_model_len = int(vllm_config.model_config.max_model_len)
+        self._max_model_len = int(vllm_config.model_config.max_model_len)
         self.vocab_size = int(vllm_config.model_config.get_vocab_size())
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = bool(getattr(vllm_config.model_config, "use_fp64_gumbel", False))
         self.supports_mm_inputs = False
         self.draft_step_listener = None
         self.query_cudagraph_manager = None
+        # vLLM 0.35.0 DraftModelSpeculator compatibility attributes (zero draft KV groups).
+        self.draft_attn_layer_names: set[str] = set()
+        self.dcp_size: int = 1
+        self.dp_size: int = int(getattr(vllm_config.parallel_config, "data_parallel_size", 1))
+        self.dp_rank: int = int(getattr(vllm_config.parallel_config, "data_parallel_rank", 0))
+        self.eplb_state = None
+        self.early_exit = None
+        self.acceptance_estimator = None
+        self.enable_adaptive_verification = False
+        self.can_reuse_target_attn_metadata = True
+        self.num_query_per_req = 1
+        self.pcp_manager = None
+        self.use_local_argmax_reduction = False
 
         self._last_k = self.num_speculative_steps
         self.model: Q4SDFly2DraftModel | None = None
@@ -1438,7 +1496,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self.block_tables = None
         self.kv_cache_config = None
         self.model_state = None
-        self.req_states = None
+        self.req_states = req_states
         self.tp_rank = 0
         self.tp_size = 4
 
@@ -1478,6 +1536,9 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self.draft_tokens = torch.zeros(
             self.max_num_reqs, self.num_speculative_steps, dtype=torch.int64, device=device
         )
+        self.draft_token_confidence_probs = torch.empty_like(
+            self.draft_tokens, dtype=torch.float32
+        )
         self.temperature = torch.zeros(self.max_num_reqs, dtype=torch.float32, device=device)
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.draft_logits: torch.Tensor | None = None
@@ -1505,6 +1566,19 @@ class Q4SDFly2Speculator(BaseSpeculator):
 
     def set_req_states(self, req_states) -> None:
         self.req_states = req_states
+
+    def free_unused_weights(self, target_model: nn.Module) -> None:
+        del target_model
+
+    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler) -> None:
+        del input_batch, num_sampled, num_rejected, sampler
+
+    @property
+    def max_model_len(self) -> int:
+        return self._max_model_len
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        self._max_model_len = int(max_model_len)
 
     def next_num_draft_tokens(self) -> int:
         return self._last_k
@@ -1557,6 +1631,17 @@ class Q4SDFly2Speculator(BaseSpeculator):
             allow_graph=allow_graph,
         )
 
+    def load_draft_model(
+        self,
+        target_model: nn.Module,
+        target_attn_layer_names: set[str] | None = None,
+    ) -> nn.Module:
+        del target_attn_layer_names
+        if self.model is None:
+            self.load_model(target_model)
+        assert self.model is not None
+        return self.model
+
     def load_model(self, target_model: nn.Module) -> None:
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
@@ -1596,7 +1681,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
         self.target_attn_mods = [decoder_layers[li].self_attn for li in self.model.all_tap_layers]
         self._dev_topk_eager = [None] * len(self.model.all_tap_layers)
 
-        if not use_nvfp4_kv():
+        if not use_nvfp4_kv() or self._get_nvfp4_state(0) is None:
             if self.target_attn_mods and getattr(self.target_attn_mods[0], "host_kv_enabled", False):
                 self._install_host_qsa_topk_hooks()
             else:
@@ -1622,32 +1707,52 @@ class Q4SDFly2Speculator(BaseSpeculator):
 
         for li, attn_mod in enumerate(self.target_attn_mods):
             idx_mod = attn_mod.indexer
-            width = int(getattr(idx_mod, "output_width", TOPK_MAX_DEFAULT))
+            compress_ratio = int(getattr(idx_mod, "compress_ratio", 4) or 4)
+            block_topk = int(getattr(idx_mod, "block_topk", 0) or 0)
+            token_topk = int(getattr(idx_mod, "token_topk", TOPK_MAX_DEFAULT) or TOPK_MAX_DEFAULT)
+            width = int(getattr(idx_mod, "output_width", token_topk + compress_ratio - 1))
+            if width < token_topk:
+                width = token_topk + compress_ratio - 1
             buf = torch.full((tap_cap, width), -1, dtype=torch.int32, device=self.device)
             self._dev_topk_bufs.append(buf)
             orig_fwd = idx_mod.forward
+            cr_offsets = torch.arange(compress_ratio, dtype=torch.int32, device=self.device).view(1, 1, compress_ratio)
 
-            def _make_idx_hook(orig_fn, dst_buf: torch.Tensor, slot_li: int):
+            def _make_idx_hook(orig_fn, dst_buf: torch.Tensor, slot_li: int, cr: int, blk_k: int, offs: torch.Tensor):
                 eager_list = self._dev_topk_eager
 
-                def _hooked_indexer_forward(hidden_states, positions, out=None, select=True):
-                    res = orig_fn(hidden_states, positions, out=out, select=select)
-                    if select and isinstance(res, torch.Tensor) and res.ndim == 2:
-                        n = int(res.shape[0])
-                        w = min(int(res.shape[1]), int(dst_buf.shape[1]))
+                def _hooked_indexer_forward(*args, **kwargs):
+                    res = orig_fn(*args, **kwargs)
+                    select = kwargs.get("select", args[3] if len(args) > 3 and isinstance(args[3], bool) else True)
+                    sel = res[0] if isinstance(res, tuple) else res
+                    if select and isinstance(sel, torch.Tensor) and sel.ndim == 2:
+                        n = int(sel.shape[0])
+                        sel_w = int(sel.shape[1])
+                        if blk_k > 0 and sel_w == blk_k and cr > 1:
+                            # vLLM 0.35.0 returns compressed block IDs [N, 512]; expand to token IDs [N, 2048].
+                            tok = torch.where(
+                                (sel >= 0).unsqueeze(-1),
+                                sel.unsqueeze(-1) * cr + offs,
+                                -1,
+                            ).reshape(n, sel_w * cr)
+                        else:
+                            tok = sel
+                        w = min(int(tok.shape[1]), int(dst_buf.shape[1]))
                         if n > 0 and w > 0:
                             if n <= int(dst_buf.shape[0]):
-                                dst_buf[:n, :w].copy_(res[:, :w])
+                                dst_buf[:n, :w].copy_(tok[:, :w])
+                                if w < int(dst_buf.shape[1]):
+                                    dst_buf[:n, w:].fill_(-1)
                                 eager_list[slot_li] = None
                             elif not torch.cuda.is_current_stream_capturing():
-                                eager_list[slot_li] = res.clone()
+                                eager_list[slot_li] = tok.clone()
                     elif not select and not torch.cuda.is_current_stream_capturing():
                         eager_list[slot_li] = None
                     return res
 
                 return _hooked_indexer_forward
 
-            idx_mod.forward = _make_idx_hook(orig_fwd, buf, li)
+            idx_mod.forward = _make_idx_hook(orig_fwd, buf, li, compress_ratio, block_topk, cr_offsets)
         if self.tp_rank == 0:
             mb = sum(t.numel() * t.element_size() for t in self._dev_topk_bufs) / 1e6
             log.info(
@@ -2730,7 +2835,12 @@ class Q4SDFly2Speculator(BaseSpeculator):
         torch.cuda.synchronize(self.device)
 
         self._graph_pool = torch.cuda.graph_pool_handle()
-        with graph_capture(device=self.device, context=self._capture_context) as ctx:
+        gc_cm = (
+            graph_capture(device=self.device, context=self._capture_context)
+            if self._capture_context is not None
+            else graph_capture(device=self.device)
+        )
+        with gc_cm as ctx:
             for b, k_val in ordered:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
@@ -2782,14 +2892,19 @@ class Q4SDFly2Speculator(BaseSpeculator):
         num_sampled_tokens_cpu=None,
         all_token_ids_cpu=None,
         active_spec_steps: int | None = None,
+        dp_sync_state=None,
+        num_speculative_tokens: int | None = None,
+        **_extra_kwargs,
     ) -> torch.Tensor:
-        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp
+        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp, dp_sync_state
         del mm_inputs, output_copy_event, sampled_token_ids_cpu, num_sampled_tokens_cpu, all_token_ids_cpu
 
         num_reqs = int(input_batch.num_reqs)
         k = self._active_k_for(num_reqs)
         if active_spec_steps is not None:
             k = min(k, int(active_spec_steps))
+        if num_speculative_tokens is not None:
+            k = min(k, int(num_speculative_tokens))
         self._last_k = k
 
         if num_reqs <= 0 or k <= 0:
@@ -2839,6 +2954,11 @@ class Q4SDFly2Speculator(BaseSpeculator):
         b_graph = None if (dummy_run or has_eager_topk) else self._pick_graph_b(num_reqs, k)
         b_pad = b_graph if b_graph is not None else num_reqs
 
+        next_prefill_1d = (
+            next_prefill_tokens[0]
+            if next_prefill_tokens.ndim >= 2
+            else next_prefill_tokens
+        )
         dfly2_ops_ext().extract_inputs(
             input_batch.query_start_loc,
             input_batch.seq_lens,
@@ -2848,7 +2968,7 @@ class Q4SDFly2Speculator(BaseSpeculator):
             num_sampled,
             num_rejected,
             last_sampled,
-            next_prefill_tokens,
+            next_prefill_1d,
             self._bufs["anchor_tok"],
             self._bufs["ctx_len"],
             self._bufs["ctx_len_8"],
@@ -2896,7 +3016,7 @@ def install() -> None:
 
     orig_init = SD.init_speculator
 
-    def _init_speculator(vllm_config: VllmConfig, device: torch.device):
+    def _init_speculator(vllm_config: VllmConfig, device: torch.device, *args: Any, **kwargs: Any):
         sc = vllm_config.speculative_config
         if sc is not None and sc.method == "mtp" and enabled():
             src = os.path.basename(ckpt_path().rstrip("/")) if ckpt_path() else "SYNTHETIC_TEST"
@@ -2905,8 +3025,9 @@ def install() -> None:
                 src,
                 sc.num_speculative_tokens,
             )
-            return Q4SDFly2Speculator(vllm_config, device)
-        return orig_init(vllm_config, device)
+            req_states = kwargs.get("req_states", args[0] if args else None)
+            return Q4SDFly2Speculator(vllm_config, device, req_states=req_states)
+        return orig_init(vllm_config, device, *args, **kwargs)
 
     SD.init_speculator = _init_speculator
     MR.init_speculator = _init_speculator

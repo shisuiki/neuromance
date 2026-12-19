@@ -248,8 +248,9 @@ def _is_sm70_device(device: torch.device | int | None = None) -> bool:
         idx = device.index if device.index is not None else torch.cuda.current_device()
     ok = _DEVICE_SM70.get(idx)
     if ok is None:
-        props = torch.cuda.get_device_properties(idx)
-        ok = props.major == 7 and props.minor == 0
+        from .sm70_build import is_volta_device
+
+        ok = is_volta_device(idx)
         _DEVICE_SM70[idx] = ok
     return ok
 
@@ -258,12 +259,9 @@ def _is_fused_device_supported(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     ok = _DEVICE_FUSED_OK.get(idx)
     if ok is None:
-        props = torch.cuda.get_device_properties(idx)
-        ok = (
-            props.major == 7
-            and props.minor == 0
-            and props.multi_processor_count >= _MIN_FUSED_SMS
-        )
+        from .sm70_build import is_volta_sm_at_least
+
+        ok = is_volta_sm_at_least(_MIN_FUSED_SMS, idx)
         _DEVICE_FUSED_OK[idx] = ok
     return ok
 
@@ -1887,7 +1885,10 @@ def install() -> None:
             tensor_model_parallel_all_reduce,
         )
         from vllm.model_executor.layers.linear import ReplicatedLinear
-        from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
+        try:
+            from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
+        except ImportError:
+            from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
         from vllm.model_executor.models.utils import extract_layer_index
         from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpSparseMoeBlock
     except Exception as exc:

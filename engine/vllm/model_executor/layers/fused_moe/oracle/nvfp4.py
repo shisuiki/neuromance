@@ -54,6 +54,7 @@ class NvFp4MoeBackend(Enum):
     FLASHINFER_B12X = "FLASHINFER_B12X"
     VLLM_CUTLASS = "VLLM_CUTLASS"
     MARLIN = "MARLIN"
+    SM70_SKINNY = "SM70_SKINNY"
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
@@ -149,6 +150,12 @@ def backend_to_kernel_cls(
         )
 
         return [MarlinExperts]
+    elif backend == NvFp4MoeBackend.SM70_SKINNY:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            Nvfp4SkinnySm70Experts,
+        )
+
+        return [Nvfp4SkinnySm70Experts]
     elif backend == NvFp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
             BatchedHummingGroupedExperts,
@@ -188,6 +195,7 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "flashinfer_moe_ep_cutedsl": NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
         "flashinfer_b12x": NvFp4MoeBackend.FLASHINFER_B12X,
         "marlin": NvFp4MoeBackend.MARLIN,
+        "sm70_skinny": NvFp4MoeBackend.SM70_SKINNY,
         "humming": NvFp4MoeBackend.HUMMING,
         "emulation": NvFp4MoeBackend.EMULATION,
     }
@@ -252,6 +260,7 @@ def select_nvfp4_moe_backend(
     # the upstream CUTLASS SM121 MMA op guard is resolved; use
     # moe_backend="flashinfer_b12x" to opt in explicitly.
     AVAILABLE_BACKENDS = [
+        NvFp4MoeBackend.SM70_SKINNY,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
@@ -276,6 +285,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.MARLIN,
+        NvFp4MoeBackend.SM70_SKINNY,
         NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.HUMMING,
     }
@@ -492,6 +502,11 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale_2=w2_scale_2,
             is_act_and_mul=is_act_and_mul,
         )
+    elif nvfp4_backend == NvFp4MoeBackend.SM70_SKINNY:
+        # Activations stay fp16; Nvfp4SkinnySm70Experts prepacks weights in-place
+        # inside process_weights_after_loading.
+        a13_scale = None
+        a2_scale = None
     elif nvfp4_backend == NvFp4MoeBackend.EMULATION:
         # Move the E2M1 lookup table to the device now, because
         # `.to(device)` is not allowed during CUDA graph capture.
@@ -566,7 +581,7 @@ def make_nvfp4_moe_quant_config(
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif backend == NvFp4MoeBackend.MARLIN or (
+    elif backend in (NvFp4MoeBackend.MARLIN, NvFp4MoeBackend.SM70_SKINNY) or (
         backend == NvFp4MoeBackend.B12X and use_a16
     ):
         return nvfp4_w4a16_moe_quant_config(
@@ -637,8 +652,11 @@ def make_nvfp4_moe_kernel(
     per_token_activation: bool = False,
     csf_scales: bool = False,
 ) -> mk.FusedMoEKernel:
-    # Marlin consumes A16 and must not receive per-token A4 metadata.
-    if backend == NvFp4MoeBackend.MARLIN and moe_quant_config.use_nvfp4_w4a16:
+    # Marlin / SM70_SKINNY consume A16 and must not receive per-token A4 metadata.
+    if (
+        backend in (NvFp4MoeBackend.MARLIN, NvFp4MoeBackend.SM70_SKINNY)
+        and moe_quant_config.use_nvfp4_w4a16
+    ):
         per_token_activation = False
 
     extra_kwargs: dict[str, Any] = {}

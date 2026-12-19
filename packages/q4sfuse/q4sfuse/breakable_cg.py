@@ -326,6 +326,16 @@ def _install_blocking_copy_event() -> bool:
 
 def _install_eager_break_hooks() -> bool:
     """Install break-point hooks on Qwen4 PLE, GDN recurrent core, and QSA core."""
+    try:
+        import vllm.compilation.breakable_cudagraph as _native_bcg
+
+        if hasattr(_native_bcg, "BreakableCUDAGraphWrapper"):
+            log.info(
+                "q4sfuse.breakable_cg: native vLLM BreakableCUDAGraph detected; skipping legacy patch"
+            )
+            return False
+    except ImportError:
+        pass
     ok_ple = _hook_ple_break()
     ok_gdn = _hook_gdn_break()
     ok_qsa = _hook_qsa_break()

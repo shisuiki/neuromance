@@ -157,6 +157,21 @@ def required_cpp_std() -> str:
     return "-std=c++17"
 
 
+def find_csrc_root() -> Path:
+    """Locate NEUROMANCE vendored `engine/csrc` for both editable and site-packages installs."""
+    candidates: list[Path] = [
+        Path(__file__).resolve().parents[2] / "csrc",
+    ]
+    env_root = (os.environ.get("NEUROMANCE_ENGINE_ROOT") or "").strip()
+    if env_root:
+        candidates.append(Path(env_root) / "csrc")
+    candidates.append(Path("/data/neuromance/repo/engine/csrc"))
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
+
+
 def abi_cache_tag() -> str:
     """ABI-specific cache suffix separating CUDA 12 / CUDA 13 & PyTorch builds."""
     cu = (getattr(torch.version, "cuda", None) or "cpu").replace(".", "")

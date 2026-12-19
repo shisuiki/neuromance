@@ -226,8 +226,9 @@ def _is_sm70_device(device: torch.device | int | None = None) -> bool:
         idx = device.index if device.index is not None else torch.cuda.current_device()
     ok = _DEVICE_SM70.get(idx)
     if ok is None:
-        props = torch.cuda.get_device_properties(idx)
-        ok = props.major == 7 and props.minor == 0
+        from .sm70_build import is_volta_device
+
+        ok = is_volta_device(idx)
         _DEVICE_SM70[idx] = ok
     return ok
 
@@ -236,12 +237,9 @@ def _is_fused_device_supported(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     ok = _DEVICE_FUSED_OK.get(idx)
     if ok is None:
-        props = torch.cuda.get_device_properties(idx)
-        ok = (
-            props.major == 7
-            and props.minor == 0
-            and props.multi_processor_count >= _MIN_FUSED_SMS
-        )
+        from .sm70_build import is_volta_sm_at_least
+
+        ok = is_volta_sm_at_least(_MIN_FUSED_SMS, idx)
         _DEVICE_FUSED_OK[idx] = ok
     return ok
 
@@ -1850,7 +1848,10 @@ def install() -> None:
     _INSTALLED = True
 
     try:
-        from vllm.config.execution_policy import layer_policy
+        try:
+            from vllm.config.execution_policy import layer_policy
+        except ImportError:
+            layer_policy = None
         from vllm.distributed import (
             get_ep_group,
             get_tensor_model_parallel_rank,
@@ -1858,7 +1859,10 @@ def install() -> None:
             tensor_model_parallel_all_reduce,
         )
         from vllm.model_executor.layers.linear import ReplicatedLinear
-        from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
+        try:
+            from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
+        except ImportError:
+            from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
         from vllm.model_executor.models.utils import extract_layer_index
         from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpSparseMoeBlock
     except Exception as exc:
@@ -1875,11 +1879,17 @@ def install() -> None:
     orig_forward_partials = getattr(Qwen4ExpSparseMoeBlock, "forward_partials", None)
     activated_layers = [0]
 
-    def _wrapped_init(self: Any, vllm_config: Any, prefix: str = "") -> None:
+    def _wrapped_init(
+        self: Any,
+        vllm_config: Any,
+        prefix: str = "",
+        reduce_results: bool = True,
+    ) -> None:
         if not _should_activate_q4s_ep4(vllm_config, prefix):
             self._q4s_ep4_active = False
-            orig_init(self, vllm_config=vllm_config, prefix=prefix)
+            orig_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
             return
+        self._sm70_partial_output = not reduce_results
 
         # Construct Q4S EP4 MoE directly without instantiating/leaking a FusedMoE or
         # static_forward_context entry. Mirrors Qwen3NextSparseMoeBlock + Qwen4ExpSparseMoeBlock.
@@ -1933,7 +1943,7 @@ def install() -> None:
                 is_sequence_parallel=False,
                 prefix=f"{prefix}.shared_expert",
             )
-            if (
+            if layer_policy is not None and (
                 layer_policy().value("disable_shared_moe_overlap")
                 or not layer_policy().shared_moe_overlap
             ):
@@ -1960,12 +1970,17 @@ def install() -> None:
                 _prealloc_tokens(),
             )
 
-    def _wrapped_forward(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _wrapped_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
         if not getattr(self, "_q4s_ep4_active", False):
             return orig_forward(self, hidden_states)
 
         orig_shape = hidden_states.shape
         x = hidden_states.view(-1, orig_shape[-1])
+        m = int(x.shape[0])
         if not torch.compiler.is_compiling():
             try:
                 from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
@@ -1973,6 +1988,89 @@ def install() -> None:
                 wait_hc_ag_peers_if_needed(x)
             except Exception:
                 pass
+        if getattr(self, "_sm70_partial_output", False):
+            # NEUROMANCE SM70 partial-HC mode: return unreduced local partial so
+            # attn_hc.combine_and_mix_partial fuses TP4 AllReduce + HC4 + Norm (+ Down/Up).
+            if m <= _chunk_cap():
+                x_c = x.contiguous()
+                sh_weights = _extract_fused_shared_weights(self)
+                if (
+                    sh_weights is not None
+                    and is_ep4_moe_fused_eligible(
+                        x_c,
+                        self.gate.weight,
+                        self.experts.w13_weight,
+                        self.experts.w2_weight,
+                        self.experts.expert_lo,
+                        self.experts.expert_hi,
+                    )
+                ):
+                    is_pad: torch.Tensor | None = None
+                    try:
+                        import vllm.envs as envs
+                        from vllm.forward_context import (
+                            get_forward_context,
+                            is_forward_context_available,
+                        )
+
+                        if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
+                            is_pad = getattr(get_forward_context(), "is_padding", None)
+                    except Exception:
+                        pass
+                    sh_gu_w, sh_dn_w, sh_gt_w = sh_weights
+                    out = ep4_nvfp4_moe_fused_cuda(
+                        x_c,
+                        self.gate.weight,
+                        self.experts.w13_weight,
+                        self.experts.w13_weight_scale,
+                        self.experts.w13_weight_scale_2,
+                        self.experts.w2_weight,
+                        self.experts.w2_weight_scale,
+                        self.experts.w2_weight_scale_2,
+                        self.experts.expert_lo,
+                        self.experts.expert_hi,
+                        is_padding=is_pad,
+                        sh_gu_w=sh_gu_w,
+                        sh_dn_w=sh_dn_w,
+                        sh_gt_w=sh_gt_w,
+                    )
+                    return out.view(orig_shape)
+                if self.shared_expert is not None and m > MAX_FUSED_TOKENS and x_c.dtype == torch.float16:
+                    sh_out = self.shared_expert(x_c)
+                    is_pad = None
+                    try:
+                        import vllm.envs as envs
+                        from vllm.forward_context import (
+                            get_forward_context,
+                            is_forward_context_available,
+                        )
+
+                        if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
+                            is_pad = getattr(get_forward_context(), "is_padding", None)
+                    except Exception:
+                        pass
+                    combined_partial = _run_q4s_ep4_chunk(
+                        x_c,
+                        self.gate.weight,
+                        self.experts.w13_weight,
+                        self.experts.w13_weight_scale,
+                        self.experts.w13_weight_scale_2,
+                        self.experts.w2_weight,
+                        self.experts.w2_weight_scale,
+                        self.experts.w2_weight_scale_2,
+                        self.experts.expert_lo,
+                        self.experts.expert_hi,
+                        is_pad,
+                        shared_out=sh_out,
+                    )
+                    return combined_partial.view(orig_shape)
+            routed_partial = self.experts(x, self.gate.weight)
+            combined_partial = (
+                routed_partial + self.shared_expert(x)
+                if self.shared_expert is not None
+                else routed_partial
+            )
+            return combined_partial.view(orig_shape)
         routed_partial = self.experts(x, self.gate.weight)
         if self.shared_expert is not None:
             combined_partial = routed_partial + self.shared_expert(x)

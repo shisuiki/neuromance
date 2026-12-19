@@ -21,7 +21,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.utils import replace_parameter
-from vllm.platforms.volta import is_volta_gpu, load_sm70_ext
+from vllm.platforms.volta import find_csrc_root, is_volta_gpu, load_sm70_ext
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
@@ -66,7 +66,7 @@ def is_sm70_qpn_enabled() -> bool:
 
 
 def _csrc_root() -> Path:
-    return Path(__file__).resolve().parents[2] / "csrc"
+    return find_csrc_root()
 
 
 def _sm70_qpn_sources() -> tuple[list[Path], list[Path], list[Path]]:

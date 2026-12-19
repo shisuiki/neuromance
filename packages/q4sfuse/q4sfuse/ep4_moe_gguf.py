@@ -87,6 +87,8 @@ _REPACK_STAGE: dict[int, torch.Tensor] = {}
 
 _EP4_GGUF_EXPERTS: dict[str, Q4SEp4GgufExperts] = {}
 _EP4_GGUF_BLOCKS: dict[str, Any] = {}
+_GGUF_PREFILL_HOT_DEPS: dict[str, Any] | None = None
+_LOGGED_GGUF_RS_IPC = False
 
 _INSTALLED = False
 _CUSTOM_OP_REGISTERED = False
@@ -914,7 +916,84 @@ def run_gguf_experts_prefill_cuda(
 # ---------------------------------------------------------------------------
 
 
-def _current_is_padding() -> torch.Tensor | None:
+def _get_gguf_prefill_hot_deps() -> dict[str, Any]:
+    """Lazily resolve vLLM prefill hot-path symbols once (avoids 240+ imports/step across 40 layers)."""
+    global _GGUF_PREFILL_HOT_DEPS
+    if _GGUF_PREFILL_HOT_DEPS is not None:
+        return _GGUF_PREFILL_HOT_DEPS
+
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
+        HCX_BATCH_M,
+        can_defer_ll_allreduce,
+        hc_prefill_sequence_parallel_active,
+    )
+
+    wait_hc_ag = None
+    pop_pending_gl = None
+    try:
+        from vllm._sm70_flashnext_prefill_ops import (
+            pop_pending_shared_gate_logits as _pop_gl,
+            wait_hc_ag_peers_if_needed as _wait_ag,
+        )
+
+        wait_hc_ag = _wait_ag
+        pop_pending_gl = _pop_gl
+    except Exception:
+        pass
+
+    unquant_cls = None
+    try:
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod as _ulm
+
+        unquant_cls = _ulm
+    except Exception:
+        pass
+
+    cur_rt_res = None
+    try:
+        from vllm.runtime_resources import current_runtime_resources as _crr
+
+        cur_rt_res = _crr
+    except Exception:
+        pass
+
+    skip_padding = False
+    get_fc = None
+    is_fc_avail = None
+    try:
+        import vllm.envs as envs
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+
+        skip_padding = bool(getattr(envs, "VLLM_MOE_SKIP_PADDING", False))
+        get_fc = get_forward_context
+        is_fc_avail = is_forward_context_available
+    except Exception:
+        pass
+
+    _GGUF_PREFILL_HOT_DEPS = {
+        "tp_all_reduce": tensor_model_parallel_all_reduce,
+        "hcx_batch_m": int(HCX_BATCH_M),
+        "can_defer_ll_ar": can_defer_ll_allreduce,
+        "hc_sp_active": hc_prefill_sequence_parallel_active,
+        "wait_hc_ag": wait_hc_ag,
+        "pop_pending_gl": pop_pending_gl,
+        "unquant_cls": unquant_cls,
+        "cur_rt_res": cur_rt_res,
+        "skip_padding": skip_padding,
+        "get_fc": get_fc,
+        "is_fc_avail": is_fc_avail,
+        "chunk_cap": _chunk_cap(),
+    }
+    return _GGUF_PREFILL_HOT_DEPS
+
+
+def _current_is_padding(deps: dict[str, Any] | None = None) -> torch.Tensor | None:
+    d = _GGUF_PREFILL_HOT_DEPS if deps is None else deps
+    if d is not None:
+        if d["skip_padding"] and d["is_fc_avail"] is not None and d["is_fc_avail"]():
+            return getattr(d["get_fc"](), "is_padding", None)
+        return None
     try:
         import vllm.envs as envs
         from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -1236,12 +1315,8 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
     block_key: str,
 ) -> torch.Tensor:
     """Dynamo-opaque prefill/general EP4 GGUF MoE + shared_expert partial (with HC RS-IPC)."""
-    from vllm.distributed import tensor_model_parallel_all_reduce
-    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
-        HCX_BATCH_M,
-        can_defer_ll_allreduce,
-        hc_prefill_sequence_parallel_active,
-    )
+    global _LOGGED_GGUF_RS_IPC
+    d = _get_gguf_prefill_hot_deps()
 
     block = _EP4_GGUF_BLOCKS[block_key]
     experts: Q4SEp4GgufExperts = block.experts
@@ -1249,6 +1324,9 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
     rows = int(x_c.shape[0])
     if rows == 0:
         return x_c.new_empty(x_c.shape)
+
+    wait_hc_ag = d["wait_hc_ag"]
+    pop_pending_gl = d["pop_pending_gl"]
 
     # 1. Synchronize async HC AllGather peers BEFORE running shared_expert unless shared_expert
     #    takes an AG-overlap-aware path (FP16 `qwen38_fn_shared_expert_prefill` or our `q4s_q8_0`
@@ -1258,27 +1336,23 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
     shared_mlp = block.shared_expert
     shared_handles_ag = False
     if shared_mlp is not None and rows > 64:
-        gu_proj = getattr(shared_mlp, "gate_up_proj", None)
-        dn_proj = getattr(shared_mlp, "down_proj", None)
-        if getattr(gu_proj, "_q4s_q8_0_ready", False):
-            shared_handles_ag = True
-        else:
-            try:
-                from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-                shared_handles_ag = (
-                    type(getattr(dn_proj, "quant_method", None)) is UnquantizedLinearMethod
-                    and type(getattr(gu_proj, "quant_method", None)) is UnquantizedLinearMethod
+        cached_ag = getattr(block, "_q4s_shared_handles_ag", None)
+        if cached_ag is None:
+            gu_proj = getattr(shared_mlp, "gate_up_proj", None)
+            dn_proj = getattr(shared_mlp, "down_proj", None)
+            if getattr(gu_proj, "_q4s_q8_0_ready", False):
+                cached_ag = True
+            elif d["unquant_cls"] is not None:
+                cached_ag = (
+                    type(getattr(dn_proj, "quant_method", None)) is d["unquant_cls"]
+                    and type(getattr(gu_proj, "quant_method", None)) is d["unquant_cls"]
                 )
-            except Exception:
-                shared_handles_ag = False
-    if not shared_handles_ag:
-        try:
-            from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
-
-            wait_hc_ag_peers_if_needed(x_c)
-        except Exception:
-            pass
+            else:
+                cached_ag = False
+            block._q4s_shared_handles_ag = cached_ag
+        shared_handles_ag = bool(cached_ag)
+    if not shared_handles_ag and wait_hc_ag is not None:
+        wait_hc_ag(x_c)
 
     if shared_mlp is not None:
         prev_defer = bool(getattr(shared_mlp, "_fn_defer_gate_to_moe", False))
@@ -1290,30 +1364,20 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
         if isinstance(sh, torch.Tensor):
             if not sh.is_contiguous():
                 sh = sh.contiguous()
-            down_w = getattr(getattr(shared_mlp, "down_proj", None), "weight", None)
-            if isinstance(down_w, torch.Tensor):
-                try:
-                    from vllm._sm70_flashnext_prefill_ops import (
-                        pop_pending_shared_gate_logits,
-                    )
-
-                    pending_gl = pop_pending_shared_gate_logits(
+            if pop_pending_gl is not None:
+                down_w = getattr(getattr(shared_mlp, "down_proj", None), "weight", None)
+                if isinstance(down_w, torch.Tensor):
+                    pending_gl = pop_pending_gl(
                         x_c.device.index or 0, int(down_w.data_ptr())
                     )
                     if pending_gl is not None and not pending_gl.is_contiguous():
                         pending_gl = pending_gl.contiguous()
-                except Exception:
-                    pending_gl = None
 
-    try:
-        from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
+    if wait_hc_ag is not None:
+        wait_hc_ag(x_c)
 
-        wait_hc_ag_peers_if_needed(x_c)
-    except Exception:
-        pass
-
-    is_padding = _current_is_padding()
-    cap = _chunk_cap()
+    is_padding = _current_is_padding(d)
+    cap = d["chunk_cap"]
 
     def _run_prefill_chunks(dst: torch.Tensor, padded_end: int, scale_0125: bool) -> None:
         for t0 in range(0, rows, cap):
@@ -1336,33 +1400,31 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
         rows >= 320
         and not torch.cuda.is_current_stream_capturing()
         and getattr(experts, "_hc_prefill_peer_consumer", False)
+        and d["cur_rt_res"] is not None
     ):
-        try:
-            from vllm.runtime_resources import current_runtime_resources
-
-            if hc_prefill_sequence_parallel_active():
-                resources = current_runtime_resources()
-                owner = resources.get("hc_prefill_peer") if resources is not None else None
-                if owner is not None and getattr(owner, "p2p_enabled", False):
-                    padded_rows = ((rows + 3) // 4) * 4
-                    ipc_view = owner.get_next_rs_view(padded_rows)
-                    if ipc_view is not None:
-                        _run_prefill_chunks(ipc_view, padded_rows, scale_0125=True)
-                        out = ipc_view[:rows]
-                        owner.mark_rs_prestaged(
-                            int(out.data_ptr()),
-                            0,
-                            True,
-                            int(ipc_view.data_ptr()),
-                            False,
-                        )
-                        log.info_once(
+        if d["hc_sp_active"]():
+            resources = d["cur_rt_res"]()
+            owner = resources.get("hc_prefill_peer") if resources is not None else None
+            if owner is not None and getattr(owner, "p2p_enabled", False):
+                padded_rows = ((rows + 3) // 4) * 4
+                ipc_view = owner.get_next_rs_view(padded_rows)
+                if ipc_view is not None:
+                    _run_prefill_chunks(ipc_view, padded_rows, scale_0125=True)
+                    out = ipc_view[:rows]
+                    owner.mark_rs_prestaged(
+                        int(out.data_ptr()),
+                        0,
+                        True,
+                        int(ipc_view.data_ptr()),
+                        False,
+                    )
+                    if not _LOGGED_GGUF_RS_IPC:
+                        _LOGGED_GGUF_RS_IPC = True
+                        log.info(
                             "q4sfuse.ep4_moe_gguf: SM70 EP4 GGUF prefill MoE direct-to-RS-IPC "
                             "(E_local=64, I=512, fused shared+routed*0.125f) enabled."
                         )
-                        return out
-        except Exception as exc:
-            log.debug("q4sfuse.ep4_moe_gguf: RS-IPC prefill path skipped (%s)", exc)
+                    return out
 
     # 3. Standard prefill path with fused combine (+ shared_out).
     if rows <= MAX_FUSED_TOKENS and sh is None:
@@ -1372,12 +1434,12 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
         _run_prefill_chunks(combined, rows, scale_0125=False)
 
     if (
-        0 < rows <= HCX_BATCH_M
-        or hc_prefill_sequence_parallel_active()
-        or can_defer_ll_allreduce(rows)
+        0 < rows <= d["hcx_batch_m"]
+        or d["hc_sp_active"]()
+        or d["can_defer_ll_ar"](rows)
     ):
         return combined
-    return tensor_model_parallel_all_reduce(combined)
+    return d["tp_all_reduce"](combined)
 
 
 def _q4s_ep4_gguf_moe_block_prefill_fake(x: torch.Tensor, block_key: str) -> torch.Tensor:

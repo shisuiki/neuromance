@@ -67,6 +67,7 @@ def register() -> None:
         ple_bf16,
         profile,
         qsa_nvfp4,
+        sched_queue,
         spec_k,
     )
 
@@ -79,6 +80,7 @@ def register() -> None:
     ple_bf16.install()
     dfly2.install()
     spec_k.install()
+    sched_queue.install()
     profile.install()
 
     # Optional online FP8 dense override (default OFF on v1.6.0, which already runs native
@@ -90,7 +92,7 @@ def register() -> None:
 
     log.info(
         "q4sfuse: registered Qwen4-35B-A3B v1.6.0 stack (EP4 NVFP4=%s / EP4 GGUF=%s MoE + "
-        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s)",
+        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s, sched_queue=%s)",
         ep4_moe.is_ep4_enabled(),
         ep4_moe_gguf.is_ep4_gguf_enabled(),
         gguf_dense.gguf_dense_enabled(),
@@ -100,4 +102,5 @@ def register() -> None:
         ple_bf16.active_label(is_gguf=False),
         ple_bf16.active_label(is_gguf=True),
         dfly2.enabled(),
+        sched_queue.enabled(),
     )

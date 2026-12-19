@@ -344,7 +344,16 @@ def _hip_gdn_unsupported_reasons(
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
 ) -> tuple[
-    str, Literal["triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "hip"]
+    str,
+    Literal[
+        "triton",
+        "flashinfer",
+        "cutedsl",
+        "aiter_flydsl",
+        "sycl",
+        "hip",
+        "flashqla_sm70",
+    ],
 ]:
     """Resolve GDN prefill backend.
 
@@ -492,6 +501,34 @@ def _resolve_gdn_prefill_backend(
 
     supports_flashinfer = False
     supports_cutedsl = False
+    supports_flashqla_sm70 = False
+
+    from vllm.platforms.volta import is_volta_gpu
+
+    if (
+        is_volta_gpu()
+        and head_k_dim == 128
+        and head_v_dim == 128
+        and vllm_config.model_config.dtype == torch.float16
+        and not getattr(
+            vllm_config.model_config.hf_text_config,
+            "linear_allow_neg_eigval",
+            False,
+        )
+        and (os.environ.get("NEUROMANCE_DISABLE_FLASHQLA_SM70") or "").strip().lower()
+        not in ("1", "true", "yes", "on")
+    ):
+        try:
+            from flash_qla.ops.gated_delta_rule.chunk.sm70 import (  # noqa: F401
+                chunk_gated_delta_rule_fwd_sm70_vlk_varlen,
+            )
+
+            supports_flashqla_sm70 = True
+        except Exception:
+            supports_flashqla_sm70 = False
+
+    if backend in ("auto", "flashqla_sm70") and supports_flashqla_sm70:
+        return backend, "flashqla_sm70"
 
     if current_platform.is_device_capability(90):
         supports_flashinfer = head_k_dim == head_v_dim == 128
@@ -547,6 +584,7 @@ def _log_gdn_backend_decision(
 
     chosen = {
         "flashinfer": "FlashInfer",
+        "flashqla_sm70": "FlashQLA-SM70",
         "cutedsl": "CuteDSL",
         "aiter_flydsl": "AITER FlyDSL",
         "hip": "HIP",
@@ -702,6 +740,8 @@ class ChunkGatedDeltaRule(CustomOp):
 
         if active_backend == "flashinfer":
             self._forward_method = self.forward_cuda
+        elif active_backend == "flashqla_sm70":
+            self._forward_method = self.forward_flashqla_sm70
         elif active_backend == "cutedsl":
             self._forward_method = self.forward_cutedsl
         elif active_backend == "aiter_flydsl":
@@ -908,6 +948,74 @@ class ChunkGatedDeltaRule(CustomOp):
         if not output_final_state:
             final_state = None
         return o, final_state
+
+    def forward_flashqla_sm70(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        output_final_state: bool,
+        cu_seqlens: torch.Tensor | None = None,
+        chunk_indices: torch.Tensor | None = None,
+        chunk_offsets: torch.Tensor | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        core_attn_out: torch.Tensor | None = None,
+        aiter_prefill_metadata: object | None = None,
+    ):
+        if (
+            not q.is_cuda
+            or q.dtype != torch.float16
+            or q.shape[-1] != 128
+            or v.shape[-1] != 128
+            or cu_seqlens is None
+        ):
+            return self.forward_native(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                core_attn_out=core_attn_out,
+            )
+
+        from flash_qla.ops.gated_delta_rule.chunk.sm70 import (
+            chunk_gated_delta_rule_fwd_sm70_vlk_varlen,
+        )
+
+        if use_qk_l2norm_in_kernel:
+            q = l2norm_fwd(q)
+            k = l2norm_fwd(k)
+
+        cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+        out_buf = None
+        if core_attn_out is not None:
+            cand = core_attn_out.view(-1)[: v.numel()].view(v.shape)
+            if cand.dtype == v.dtype and cand.is_contiguous():
+                out_buf = cand
+
+        return chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+            q=q.contiguous(),
+            k=k.contiguous(),
+            v=v.contiguous(),
+            g=g.contiguous(),
+            beta=beta.contiguous(),
+            cu_seqlens=cu.contiguous(),
+            scale=k.shape[-1] ** -0.5,
+            initial_state=initial_state.contiguous() if initial_state is not None else None,
+            output_final_state=output_final_state,
+            validate_cu_seqlens=False,
+            gate_is_exp=False,
+            output=out_buf,
+        )
 
 
 class QwenGDNAttentionBackend(GDNAttentionBackend):
@@ -1147,7 +1255,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         # Decodes must take the same kernels with or without prefills alongside.
         self.enable_packed_recurrent_decode = (
-            envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
+            (
+                envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
+                or self.gdn_prefill_backend == "flashqla_sm70"
+            )
             and self.beta_scale == 1.0
             and not envs.VLLM_BATCH_INVARIANT
         )
@@ -3380,6 +3491,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.use_replayssm:
             self._replayssm_decode(
                 mixed_qkv_non_spec, a, b, state_indices, out_buf, attn_metadata
+            )
+            return
+        if (
+            self.gdn_prefill_backend == "flashqla_sm70"
+            and mixed_qkv_non_spec.dtype == torch.float16
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.beta_scale == 1.0
+            and state_indices.dtype == torch.int32
+        ):
+            from flash_qla.ops.gated_delta_rule.chunk.sm70 import (
+                gdn_decode_mixed_qkv_global_state_sm70,
+            )
+
+            gdn_decode_mixed_qkv_global_state_sm70(
+                mixed_qkv=mixed_qkv_non_spec,
+                a=a.contiguous(),
+                b=b.contiguous(),
+                A_log=self.A_log.contiguous(),
+                dt_bias=self.dt_bias.contiguous(),
+                state=ssm_state,
+                state_indices=state_indices.contiguous(),
+                output=core_attn_out[:num_actual_tokens],
+                scale=self.head_k_dim**-0.5,
+                use_qk_l2norm_in_kernel=True,
             )
             return
         fused_recurrent_gated_delta_rule_packed_decode(

@@ -20,6 +20,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.platforms.sm70_qpn import (
+    apply_fp8_sm70_qpn8_linear,
+    prepare_fp8_layer_for_sm70_qpn8,
+)
 
 from .base import (
     Fp8LinearKernel,
@@ -78,6 +82,12 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
             replace_parameter(layer, "weight", weight.data)
             replace_parameter(layer, scale_name, weight_scale.data)
         # Non-block: callers must pass weight in (K, N) layout.
+        if prepare_fp8_layer_for_sm70_qpn8(
+            layer,
+            size_k_first=self.size_k_first,
+            block_quant=self.block_quant,
+        ):
+            return
 
         # A loaded input_scale stays registered; weight-only Marlin ignores it.
         prepare_fp8_layer_for_marlin(layer, self.size_k_first)
@@ -88,6 +98,8 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_sm70_fp8_qpn8", False):
+            return apply_fp8_sm70_qpn8_linear(layer, x, bias)
         if self.block_quant:
             weight_scale = getattr(layer, self._block_scale_name(layer))
         else:

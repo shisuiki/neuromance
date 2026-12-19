@@ -29,7 +29,9 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 class MarlinLinearKernel(MPLinearKernel):
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled
+
+        return 70 if is_sm70_marlin_enabled() else 75
 
     @classmethod
     def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:

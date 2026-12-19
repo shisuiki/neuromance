@@ -21,13 +21,16 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
 
 
 def is_fp8_marlin_supported():
-    return current_platform.has_device_capability(75)
+    return current_platform.is_cuda() and (
+        current_platform.has_device_capability(75) or is_sm70_marlin_enabled()
+    )
 
 
 def fp8_fused_exponent_bias_into_scales(scales):

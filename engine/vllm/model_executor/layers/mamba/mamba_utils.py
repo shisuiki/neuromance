@@ -151,6 +151,10 @@ class MambaStateDtypeCalculator:
         base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
+        if mamba_ssm_cache_dtype == "auto" and base_dtypes[1] == torch.float16:
+            # GDN recurrent state accumulates across long decode sequences and
+            # overflows/drifts in fp16; FlashQLA-SM70 also requires fp32 state.
+            base_dtypes = (base_dtypes[0], torch.float32)
         if not use_replayssm:
             return base_dtypes
         ring_dtype = base_dtypes[1]

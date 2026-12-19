@@ -18,9 +18,11 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_repacked_nk,
     marlin_unpad_output,
     should_use_atomic_add_reduce,
+    sm70_marlin_logical_scales,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled
 from vllm.scalar_type import scalar_types
 from vllm.utils.math_utils import round_up
 
@@ -30,7 +32,9 @@ logger = init_logger(__name__)
 
 
 def is_fp4_marlin_supported():
-    return current_platform.is_cuda() and current_platform.has_device_capability(75)
+    return current_platform.is_cuda() and (
+        current_platform.has_device_capability(75) or is_sm70_marlin_enabled()
+    )
 
 
 def _nvfp4_compute_scale_factor(
@@ -228,11 +232,20 @@ def prepare_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     weight_scale = marlin_pad_scales(
         weight_scale, part_size_n, part_size_k, padded_n, padded_k, group_size
     )
-    weight_scale = marlin_permute_scales(
-        s=weight_scale,
-        size_k=padded_k,
-        size_n=padded_n,
-        group_size=group_size,
+    weight_scale = (
+        sm70_marlin_logical_scales(
+            s=weight_scale,
+            size_k=padded_k,
+            size_n=padded_n,
+            group_size=group_size,
+        )
+        if is_sm70_marlin_enabled()
+        else marlin_permute_scales(
+            s=weight_scale,
+            size_k=padded_k,
+            size_n=padded_n,
+            group_size=group_size,
+        )
     )
 
     if is_nvfp4:
@@ -378,11 +391,20 @@ def prepare_nvfp4_moe_layer_for_marlin(
 
         for i in range(E):
             scale = scales[i].T
-            marlin_scales = marlin_permute_scales(
-                s=scale,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=GROUP_SIZE,
+            marlin_scales = (
+                sm70_marlin_logical_scales(
+                    s=scale,
+                    size_k=size_k,
+                    size_n=size_n,
+                    group_size=GROUP_SIZE,
+                )
+                if is_sm70_marlin_enabled()
+                else marlin_permute_scales(
+                    s=scale,
+                    size_k=size_k,
+                    size_n=size_n,
+                    group_size=GROUP_SIZE,
+                )
             )
             marlin_scales, _ = nvfp4_marlin_process_scales(
                 marlin_scales, scale_factor=combined_scale_factor, a_dtype=param_dtype
@@ -456,11 +478,20 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
         for i in range(e):
             scale = scales[i].T
-            marlin_scales = marlin_permute_scales(
-                s=scale,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=group_size,
+            marlin_scales = (
+                sm70_marlin_logical_scales(
+                    s=scale,
+                    size_k=size_k,
+                    size_n=size_n,
+                    group_size=group_size,
+                )
+                if is_sm70_marlin_enabled()
+                else marlin_permute_scales(
+                    s=scale,
+                    size_k=size_k,
+                    size_n=size_n,
+                    group_size=group_size,
+                )
             )
             marlin_scales = mxfp4_marlin_process_scales(marlin_scales)
             tensor_list.append(marlin_scales)
@@ -520,11 +551,20 @@ def rand_marlin_weight_nvfp4_like(weight, group_size):
         num_bits=4,
     )
 
-    marlin_scales = marlin_permute_scales(
-        s=scales.T.to(weight.dtype),
-        size_k=size_k,
-        size_n=size_n,
-        group_size=group_size,
+    marlin_scales = (
+        sm70_marlin_logical_scales(
+            s=scales.T.to(weight.dtype),
+            size_k=size_k,
+            size_n=size_n,
+            group_size=group_size,
+        )
+        if is_sm70_marlin_enabled()
+        else marlin_permute_scales(
+            s=scales.T.to(weight.dtype),
+            size_k=size_k,
+            size_n=size_n,
+            group_size=group_size,
+        )
     )
     marlin_scales, scale_factor = nvfp4_marlin_process_scales(marlin_scales)
 
@@ -571,11 +611,20 @@ def rand_marlin_weight_mxfp4_like(weight, group_size):
         num_bits=4,
     )
 
-    marlin_scales = marlin_permute_scales(
-        s=scales.T.to(weight.dtype),
-        size_k=size_k,
-        size_n=size_n,
-        group_size=group_size,
+    marlin_scales = (
+        sm70_marlin_logical_scales(
+            s=scales.T.to(weight.dtype),
+            size_k=size_k,
+            size_n=size_n,
+            group_size=group_size,
+        )
+        if is_sm70_marlin_enabled()
+        else marlin_permute_scales(
+            s=scales.T.to(weight.dtype),
+            size_k=size_k,
+            size_n=size_n,
+            group_size=group_size,
+        )
     )
 
     marlin_scales = mxfp4_marlin_process_scales(marlin_scales)

@@ -165,6 +165,15 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TURBOQUANT,
             ]
         else:
+            from vllm.platforms.volta import is_volta_gpu
+
+            if is_volta_gpu():
+                return [
+                    AttentionBackendEnum.FLASH_ATTN_V100,
+                    AttentionBackendEnum.TRITON_ATTN,
+                    AttentionBackendEnum.FLEX_ATTENTION,
+                    AttentionBackendEnum.TURBOQUANT,
+                ]
             return [
                 *(
                     [AttentionBackendEnum.TRITON_FLASH_ATTN]

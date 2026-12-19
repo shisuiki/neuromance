@@ -29,7 +29,20 @@ def find_nccl_library() -> str:
         )
     else:
         if torch.version.cuda is not None:
-            so_file = "libnccl.so.2"
+            from vllm.platforms.volta import (
+                find_cuda12_nccl_so,
+                is_volta_forever_active,
+            )
+
+            vf_nccl = find_cuda12_nccl_so() if is_volta_forever_active() else None
+            if vf_nccl:
+                so_file = vf_nccl
+                logger.info(
+                    "NEUROMANCE volta-forever: using native sm_70 CUDA 12 NCCL %s",
+                    so_file,
+                )
+            else:
+                so_file = "libnccl.so.2"
         elif torch.version.hip is not None:
             so_file = "librccl.so.1"
         else:

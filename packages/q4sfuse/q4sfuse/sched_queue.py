@@ -610,7 +610,7 @@ def install() -> None:
         return
 
     orig_schedule = Scheduler.schedule
-    orig_balanced = Scheduler._balanced_prefill_chunk
+    orig_balanced = getattr(Scheduler, "_balanced_prefill_chunk", None)
 
     def _wrapped_balanced_prefill_chunk(
         self: Any, request: Any, num_computed_tokens: int, num_new_tokens: int
@@ -625,11 +625,12 @@ def install() -> None:
                 # Waiting loop (scheduler.py:1701): stop admitting non-short waiting prompts during
                 # a short-turn yield step so running long prefills are never jumped by a long prompt.
                 return 0
+        assert orig_balanced is not None
         return orig_balanced(self, request, num_computed_tokens, num_new_tokens)
 
-    def _wrapped_schedule(self: Any):
+    def _wrapped_schedule(self: Any, *args: Any, **kwargs: Any):
         if not enabled() or getattr(self, "policy", None) != SchedulingPolicy.FCFS:
-            return orig_schedule(self)
+            return orig_schedule(self, *args, **kwargs)
 
         cfg = load_config()
         stats = _get_stats(self)
@@ -739,7 +740,7 @@ def install() -> None:
                     self._q4s_yield_cooldown = cd - 1
 
         try:
-            out = orig_schedule(self)
+            out = orig_schedule(self, *args, **kwargs)
         finally:
             if saved_cap is not None:
                 self._split_mtp_concurrent_prefill_cap = saved_cap
@@ -798,7 +799,8 @@ def install() -> None:
 
         return out
 
-    Scheduler._balanced_prefill_chunk = _wrapped_balanced_prefill_chunk  # type: ignore[method-assign]
+    if orig_balanced is not None:
+        Scheduler._balanced_prefill_chunk = _wrapped_balanced_prefill_chunk  # type: ignore[method-assign]
     Scheduler.schedule = _wrapped_schedule  # type: ignore[method-assign]
     Scheduler._q4s_sched_queue_patched = True  # type: ignore[attr-defined]
     cfg = load_config()

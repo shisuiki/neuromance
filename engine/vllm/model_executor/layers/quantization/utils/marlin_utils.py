@@ -59,7 +59,10 @@ def query_marlin_supported_quant_types(
             )
 
         if device_capability < 75:
-            return []
+            from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled
+
+            if not (device_capability == 70 and is_sm70_marlin_enabled()):
+                return []
 
     # - has_zp is True: return quant_types that has zero points
     # - has_zp is False: return quant_types that has not zero points
@@ -454,6 +457,26 @@ def _marlin_gemm(
 ) -> torch.Tensor:
     if workspace is None:
         workspace = get_marlin_workspace(a.device)
+    from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled, sm70_marlin_gemm
+
+    if is_sm70_marlin_enabled():
+        return sm70_marlin_gemm(
+            a,
+            None,
+            b_q_weight,
+            b_bias,
+            b_scales,
+            global_scale,
+            b_zeros,
+            workspace,
+            b_q_type_id,
+            size_m,
+            size_n,
+            size_k,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float,
+        )
     return torch.ops._C.marlin_gemm(
         a,
         None,
@@ -514,6 +537,22 @@ def get_scale_perms():
     for i in range(4):
         scale_perm_single.extend([2 * i + j for j in [0, 1, 8, 9, 16, 17, 24, 25]])
     return scale_perm, scale_perm_single
+
+
+def sm70_marlin_logical_scales(
+    s: torch.Tensor, size_k: int, size_n: int, group_size: int
+) -> torch.Tensor:
+    """Return SM70 metadata in logical N-contiguous order."""
+    del size_k, group_size
+    return s.reshape((-1, size_n)).contiguous()
+
+
+def sm70_marlin_moe_logical_scales(
+    s: torch.Tensor, size_k: int, size_n: int, group_size: int
+) -> torch.Tensor:
+    """Return SM70 MoE metadata as [experts, groups, N] logical order."""
+    del size_k, group_size
+    return s.reshape((s.shape[0], -1, size_n)).contiguous()
 
 
 def marlin_permute_scales(

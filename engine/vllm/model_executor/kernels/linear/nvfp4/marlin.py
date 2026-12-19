@@ -10,6 +10,10 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_fp4_layer_for_marlin,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.platforms.sm70_qpn import (
+    apply_nvfp4_sm70_qpn2_linear,
+    prepare_nvfp4_layer_for_sm70_qpn2,
+)
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
@@ -38,6 +42,8 @@ class MarlinNvFp4LinearKernel(NvFp4LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if prepare_nvfp4_layer_for_sm70_qpn2(layer):
+            return
         logger.warning_once(
             "Your GPU does not have native support for FP4 computation but "
             "FP4 quantization is being used. Weight-only FP4 compression "
@@ -52,6 +58,8 @@ class MarlinNvFp4LinearKernel(NvFp4LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_sm70_nvfp4_qpn2", False):
+            return apply_nvfp4_sm70_qpn2_linear(layer, x, bias)
         return apply_fp4_marlin_linear(
             input=x,
             weight=layer.weight,

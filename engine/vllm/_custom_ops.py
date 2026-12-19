@@ -1114,6 +1114,13 @@ def gptq_marlin_repack(
     size_n: int,
     num_bits: int,
 ) -> torch.Tensor:
+    from vllm.platforms.sm70_marlin import (
+        is_sm70_marlin_enabled,
+        sm70_gptq_marlin_repack,
+    )
+
+    if is_sm70_marlin_enabled():
+        return sm70_gptq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
     return torch.ops._C.gptq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
 
 
@@ -1142,6 +1149,13 @@ def awq_marlin_repack(
     size_n: int,
     num_bits: int,
 ) -> torch.Tensor:
+    from vllm.platforms.sm70_marlin import (
+        is_sm70_marlin_enabled,
+        sm70_awq_marlin_repack,
+    )
+
+    if is_sm70_marlin_enabled():
+        return sm70_awq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
     return torch.ops._C.awq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
 
 
@@ -1177,7 +1191,7 @@ def gptq_marlin_moe_repack(
         dtype=b_q_weight.dtype,
     )
     for e in range(num_experts):
-        output[e] = torch.ops._C.gptq_marlin_repack(
+        output[e] = gptq_marlin_repack(
             b_q_weight[e], size_k, size_n, num_bits
         )
     return output
@@ -1197,7 +1211,7 @@ def awq_marlin_moe_repack(
         dtype=b_q_weight.dtype,
     )
     for e in range(num_experts):
-        output[e] = torch.ops._C.awq_marlin_repack(
+        output[e] = awq_marlin_repack(
             b_q_weight[e], size_k, size_n, num_bits
         )
     return output
@@ -1220,6 +1234,26 @@ def marlin_gemm(
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
 ) -> torch.Tensor:
+    from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled, sm70_marlin_gemm
+
+    if is_sm70_marlin_enabled():
+        return sm70_marlin_gemm(
+            a,
+            c,
+            b_q_weight,
+            b_bias,
+            b_scales,
+            global_scale,
+            b_zeros,
+            workspace,
+            b_q_type.id,
+            size_m,
+            size_n,
+            size_k,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float,
+        )
     return torch.ops._C.marlin_gemm(
         a,
         c,

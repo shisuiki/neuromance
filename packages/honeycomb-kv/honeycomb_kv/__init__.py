@@ -2,7 +2,8 @@
 
 Registers:
   - OffloadingSpec:  ``HoneycombTieredOffloadingSpec``
-  - SecondaryTier:   ``honeycomb_flash_ring``
+  - SecondaryTier:   ``honeycomb_flash_ring`` (O_DIRECT NVMe ring)
+  - SecondaryTier:   ``honeycomb_shm_ring`` (zero-syscall /dev/shm mmap ring)
 """
 
 from __future__ import annotations
@@ -46,8 +47,15 @@ def register() -> None:
             "HoneycombFlashRingTier",
         )
 
+    if "honeycomb_shm_ring" not in SecondaryTierFactory._registry:
+        SecondaryTierFactory.register_tier(
+            "honeycomb_shm_ring",
+            "honeycomb_kv.flash_ring",
+            "HoneycombShmRingTier",
+        )
+
     _REGISTERED = True
     logger.info(
-        "honeycomb_kv: registered HoneycombTieredOffloadingSpec and "
-        "honeycomb_flash_ring secondary tier"
+        "honeycomb_kv: registered HoneycombTieredOffloadingSpec, "
+        "honeycomb_flash_ring, and honeycomb_shm_ring secondary tiers"
     )

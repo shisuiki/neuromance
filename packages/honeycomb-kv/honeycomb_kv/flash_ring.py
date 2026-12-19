@@ -75,6 +75,334 @@ _STATE_EMPTY = 0
 _STATE_WRITING = 1
 _STATE_READY = 2
 
+# GIL-releasing C memcpy for multi-threaded /dev/shm mmap tier throughput
+_LIBC_MEMCPY: Any = None
+try:
+    _libc = ctypes.CDLL(None)
+    _fn = _libc.memcpy
+    _fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    _fn.restype = ctypes.c_void_p
+    _LIBC_MEMCPY = _fn
+except Exception:
+    _LIBC_MEMCPY = None
+
+
+def _buf_addr(mv: memoryview) -> int | None:
+    try:
+        return ctypes.addressof(ctypes.c_char.from_buffer(mv))
+    except Exception:
+        return None
+
+
+class RingStorageBackend:
+    """Abstract block-slot storage transport decoupled from the shared ring index.
+
+    Enables identical cross-DP index/clock/ABA metadata across:
+      - ``ODirectFileBackend`` (NVMe Flash Ring via preadv/pwritev)
+      - ``MmapShmBackend`` (host /dev/shm or DAX/BAR mmap via GIL-free memcpy)
+      - Future switch-local DMA endpoints (e.g. AU10P-Memory-Card BAR0 doorbell / VRAMShare)
+    """
+
+    label: str = "abstract"
+    direct_io_active: bool = False
+
+    def open(self, dat_path: str, ring_bytes: int, preallocate: bool) -> int:
+        """Open backing store; return pre-existing byte size before any preallocation."""
+        raise NotImplementedError
+
+    def ensure_size(self, ring_bytes: int) -> None:
+        raise NotImplementedError
+
+    def write_slot(self, buf: memoryview, file_off: int) -> None:
+        raise NotImplementedError
+
+    def read_slot(self, buf: memoryview, file_off: int) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+
+class ODirectFileBackend(RingStorageBackend):
+    """Fixed-size file transport using O_DIRECT (or buffered fallback) preadv/pwritev."""
+
+    label = "file"
+
+    def __init__(
+        self,
+        *,
+        group_idx: int,
+        raw_block_bytes: int,
+        buf_aligned: bool,
+        want_direct: bool,
+    ) -> None:
+        self._group_idx = group_idx
+        self._raw_block_bytes = raw_block_bytes
+        self._buf_aligned = buf_aligned
+        self._want_direct = want_direct
+        self._fd: int = -1
+        self.direct_io_active = False
+
+    def open(self, dat_path: str, ring_bytes: int, preallocate: bool) -> int:
+        del ring_bytes, preallocate
+        base_flags = os.O_CREAT | os.O_RDWR
+        can_direct = (
+            self._want_direct
+            and _O_DIRECT != 0
+            and (self._raw_block_bytes % _ALIGN) == 0
+            and self._buf_aligned
+        )
+        if self._want_direct and _O_DIRECT != 0 and not can_direct:
+            logger.warning(
+                "honeycomb_flash_ring[g%d]: buffer or stride not %dB-aligned "
+                "(raw_block_bytes=%d, buf_aligned=%s); using buffered I/O",
+                self._group_idx,
+                _ALIGN,
+                self._raw_block_bytes,
+                self._buf_aligned,
+            )
+        if can_direct:
+            try:
+                self._fd = os.open(dat_path, base_flags | _O_DIRECT, 0o644)
+                self.direct_io_active = True
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                    raise
+                logger.warning(
+                    "honeycomb_flash_ring[g%d]: O_DIRECT unsupported on %s (%s); "
+                    "falling back to buffered I/O",
+                    self._group_idx,
+                    dat_path,
+                    exc,
+                )
+        if self._fd < 0:
+            self._fd = os.open(dat_path, base_flags, 0o644)
+            self.direct_io_active = False
+        return os.fstat(self._fd).st_size
+
+    def ensure_size(self, ring_bytes: int) -> None:
+        cur_size = os.fstat(self._fd).st_size
+        if cur_size == ring_bytes:
+            return
+        if cur_size > ring_bytes:
+            os.ftruncate(self._fd, ring_bytes)
+            return
+        falloc = getattr(os, "posix_fallocate", None)
+        if falloc is not None:
+            try:
+                falloc(self._fd, 0, ring_bytes)
+                return
+            except OSError as exc:
+                logger.debug(
+                    "honeycomb_flash_ring[g%d]: posix_fallocate fallback (%s)",
+                    self._group_idx,
+                    exc,
+                )
+        os.ftruncate(self._fd, ring_bytes)
+
+    def write_slot(self, buf: memoryview, file_off: int) -> None:
+        nbytes = len(buf)
+        written = 0
+        pwritev = getattr(os, "pwritev", None)
+        while written < nbytes:
+            sub = buf[written:]
+            if pwritev is not None:
+                n = pwritev(self._fd, [sub], file_off + written)
+            else:
+                n = os.pwrite(self._fd, sub, file_off + written)
+            if n <= 0:
+                raise OSError(
+                    f"Short pwritev at off={file_off + written}: wrote {written}/{nbytes}"
+                )
+            written += n
+
+    def read_slot(self, buf: memoryview, file_off: int) -> None:
+        nbytes = len(buf)
+        read_total = 0
+        preadv = getattr(os, "preadv", None)
+        while read_total < nbytes:
+            sub = buf[read_total:]
+            if preadv is not None:
+                n = preadv(self._fd, [sub], file_off + read_total)
+            else:
+                chunk = os.pread(self._fd, len(sub), file_off + read_total)
+                n = len(chunk)
+                if n > 0:
+                    sub[:n] = chunk
+            if n <= 0:
+                raise OSError(
+                    f"Short preadv at off={file_off + read_total}: read {read_total}/{nbytes}"
+                )
+            read_total += n
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+class MmapShmBackend(RingStorageBackend):
+    """Zero-syscall shared-memory mmap transport (/dev/shm, DAX, or BAR aperture)."""
+
+    label = "shm_mmap"
+
+    def __init__(self, *, group_idx: int) -> None:
+        self._group_idx = group_idx
+        self._fd: int = -1
+        self._mm: mmap.mmap | None = None
+        self._mv: memoryview | None = None
+        self._base_addr: int | None = None
+        self.direct_io_active = False
+
+    def _map(self, ring_bytes: int) -> None:
+        if self._mv is not None:
+            self._mv.release()
+            self._mv = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        self._mm = mmap.mmap(
+            self._fd,
+            ring_bytes,
+            flags=mmap.MAP_SHARED,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+        madv = getattr(self._mm, "madvise", None)
+        if madv is not None:
+            for opt_name in ("MADV_HUGEPAGE", "MADV_RANDOM"):
+                opt = getattr(mmap, opt_name, None)
+                if opt is not None:
+                    try:
+                        madv(opt)
+                    except OSError:
+                        pass
+        self._mv = memoryview(self._mm)
+        self._base_addr = _buf_addr(self._mv)
+
+    def open(self, dat_path: str, ring_bytes: int, preallocate: bool) -> int:
+        self._fd = os.open(dat_path, os.O_CREAT | os.O_RDWR, 0o644)
+        cur_size = os.fstat(self._fd).st_size
+        if cur_size == ring_bytes and ring_bytes > 0:
+            self._map(ring_bytes)
+        elif preallocate:
+            self.ensure_size(ring_bytes)
+        return cur_size
+
+    def ensure_size(self, ring_bytes: int) -> None:
+        cur_size = os.fstat(self._fd).st_size
+        if cur_size != ring_bytes:
+            if cur_size > ring_bytes:
+                os.ftruncate(self._fd, ring_bytes)
+            else:
+                falloc = getattr(os, "posix_fallocate", None)
+                ok = False
+                if falloc is not None:
+                    try:
+                        falloc(self._fd, 0, ring_bytes)
+                        ok = True
+                    except OSError:
+                        ok = False
+                if not ok:
+                    os.ftruncate(self._fd, ring_bytes)
+        if self._mm is None or len(self._mm) != ring_bytes:
+            self._map(ring_bytes)
+
+    def write_slot(self, buf: memoryview, file_off: int) -> None:
+        nbytes = len(buf)
+        if _LIBC_MEMCPY is not None and self._base_addr is not None:
+            src_addr = _buf_addr(buf)
+            if src_addr is not None:
+                _LIBC_MEMCPY(self._base_addr + file_off, src_addr, nbytes)
+                return
+        assert self._mv is not None
+        self._mv[file_off : file_off + nbytes] = buf
+
+    def read_slot(self, buf: memoryview, file_off: int) -> None:
+        nbytes = len(buf)
+        if _LIBC_MEMCPY is not None and self._base_addr is not None:
+            dst_addr = _buf_addr(buf)
+            if dst_addr is not None:
+                _LIBC_MEMCPY(dst_addr, self._base_addr + file_off, nbytes)
+                return
+        assert self._mv is not None
+        buf[:] = self._mv[file_off : file_off + nbytes]
+
+    def close(self) -> None:
+        self._base_addr = None
+        if self._mv is not None:
+            try:
+                self._mv.release()
+            except Exception:
+                pass
+            self._mv = None
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+class ReadOnlyRingIndex:
+    """Zero-lock read-only reader for ``ring_g<gid>.idx`` (for routers / telemetry)."""
+
+    def __init__(self, idx_path: str) -> None:
+        self._idx_path = idx_path
+        self._fd = os.open(idx_path, os.O_RDONLY)
+        size = os.fstat(self._fd).st_size
+        if size < _HEADER_SIZE:
+            os.close(self._fd)
+            raise ValueError(f"Ring index too small: {idx_path} ({size} B)")
+        self._mm = mmap.mmap(self._fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+        hdr = struct.unpack_from(_HEADER_FMT, self._mm, 0)
+        magic, version, gid, num_slots, slot_stride, raw_block_bytes, _, _, layout_hash, _ = hdr
+        if magic != _MAGIC or version != _VERSION:
+            self.close()
+            raise ValueError(f"Invalid ring index header in {idx_path}: {magic!r} v{version}")
+        self.group_idx = int(gid)
+        self.num_slots = int(num_slots)
+        self.slot_stride = int(slot_stride)
+        self.raw_block_bytes = int(raw_block_bytes)
+        self.layout_hash_hex = layout_hash.hex()
+        self._cached_epoch = -1
+        self._ready_digests: frozenset[bytes] = frozenset()
+
+    def epoch(self) -> int:
+        return struct.unpack_from("<Q", self._mm, _EPOCH_OFFSET)[0]
+
+    def ready_digests(self) -> frozenset[bytes]:
+        ep = self.epoch()
+        if ep == self._cached_epoch:
+            return self._ready_digests
+        ready: set[bytes] = set()
+        for s in range(self.num_slots):
+            digest, state, *_ = struct.unpack_from(_SLOT_FMT, self._mm, _HEADER_SIZE + s * _SLOT_SIZE)
+            if state == _STATE_READY:
+                ready.add(digest)
+        self._ready_digests = frozenset(ready)
+        self._cached_epoch = ep
+        return self._ready_digests
+
+    def contains_key(self, key: OffloadKey | bytes) -> bool:
+        return _key_digest(key) in self.ready_digests()
+
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None  # type: ignore[assignment]
+        if getattr(self, "_fd", -1) >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
 
 def _align_up(n: int, align: int = _ALIGN) -> int:
     return ((n + align - 1) // align) * align
@@ -240,6 +568,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         group_idx: int = 0,
         layout_hash: str = "",
         log_interval_s: float = 30.0,
+        storage_backend: str = "file",
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
 
@@ -298,7 +627,13 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         self._thread_lock = threading.Lock()
         self._lock_fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o644)
 
-        self._data_fd: int = -1
+        self._storage_backend_name: str = str(storage_backend or "file").strip().lower()
+        self._tier_log_name: str = (
+            "honeycomb_shm_ring"
+            if self._storage_backend_name in ("shm", "mmap", "shm_mmap")
+            else "honeycomb_flash_ring"
+        )
+        self._backend: RingStorageBackend | None = None
         self._direct_io_active: bool = False
         self._idx_fd: int = -1
         self._idx_mm: mmap.mmap | None = None
@@ -359,70 +694,29 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         except Exception:
             return False
 
-    def _open_data_fd(self, want_direct: bool) -> tuple[int, bool]:
-        base_flags = os.O_CREAT | os.O_RDWR
-        can_direct = (
-            want_direct
-            and _O_DIRECT != 0
-            and (self._raw_block_bytes % _ALIGN) == 0
-            and self._buffer_aligned()
+    def _create_backend(self, want_direct: bool) -> RingStorageBackend:
+        if self._storage_backend_name in ("shm", "mmap", "shm_mmap"):
+            return MmapShmBackend(group_idx=self._group_idx)
+        return ODirectFileBackend(
+            group_idx=self._group_idx,
+            raw_block_bytes=self._raw_block_bytes,
+            buf_aligned=self._buffer_aligned(),
+            want_direct=want_direct,
         )
-        if want_direct and _O_DIRECT != 0 and not can_direct:
-            logger.warning(
-                "honeycomb_flash_ring[g%d]: buffer or stride not %dB-aligned "
-                "(raw_block_bytes=%d, buf_aligned=%s); using buffered I/O",
-                self._group_idx,
-                _ALIGN,
-                self._raw_block_bytes,
-                self._buffer_aligned(),
-            )
-        if can_direct:
-            try:
-                fd = os.open(self._dat_path, base_flags | _O_DIRECT, 0o644)
-                return fd, True
-            except OSError as exc:
-                if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
-                    raise
-                logger.warning(
-                    "honeycomb_flash_ring[g%d]: O_DIRECT unsupported on %s (%s); "
-                    "falling back to buffered I/O",
-                    self._group_idx,
-                    self._dat_path,
-                    exc,
-                )
-        fd = os.open(self._dat_path, base_flags, 0o644)
-        return fd, False
-
-    def _preallocate_data_file(self, fd: int) -> None:
-        cur_size = os.fstat(fd).st_size
-        if cur_size == self._ring_bytes:
-            return
-        if cur_size > self._ring_bytes:
-            os.ftruncate(fd, self._ring_bytes)
-            return
-        falloc = getattr(os, "posix_fallocate", None)
-        if falloc is not None:
-            try:
-                falloc(fd, 0, self._ring_bytes)
-                return
-            except OSError as exc:
-                logger.debug(
-                    "honeycomb_flash_ring[g%d]: posix_fallocate fallback (%s)",
-                    self._group_idx,
-                    exc,
-                )
-        os.ftruncate(fd, self._ring_bytes)
 
     def _open_and_init(self, want_direct: bool) -> None:
         idx_bytes = _HEADER_SIZE + self._num_slots * _SLOT_SIZE
         self._meta_lock(exclusive=True)
         try:
-            self._data_fd, self._direct_io_active = self._open_data_fd(want_direct)
+            self._backend = self._create_backend(want_direct)
+            existing_dat_size = self._backend.open(
+                self._dat_path, self._ring_bytes, preallocate=False
+            )
+            self._direct_io_active = self._backend.direct_io_active
             self._idx_fd = os.open(self._idx_path, os.O_CREAT | os.O_RDWR, 0o644)
 
             reused = False
             existing_idx_size = os.fstat(self._idx_fd).st_size
-            existing_dat_size = os.fstat(self._data_fd).st_size
 
             if existing_idx_size == idx_bytes and existing_dat_size == self._ring_bytes:
                 mm = mmap.mmap(
@@ -458,14 +752,16 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                     reaped = self._reap_stale_locked()
                     self._rebuild_local_maps_locked()
                     logger.info(
-                        "honeycomb_flash_ring[g%d]: attached existing ring %s "
-                        "(%d/%d ready slots, %.2f GiB, slot=%.2f MiB, direct_io=%s, reaped=%d)",
+                        "%s[g%d]: attached existing ring %s "
+                        "(%d/%d ready slots, %.2f GiB, slot=%.2f MiB, backend=%s, direct_io=%s, reaped=%d)",
+                        self._tier_log_name,
                         self._group_idx,
                         self._dat_path,
                         len(self._ready_map),
                         self._num_slots,
                         self._ring_bytes / (1 << 30),
                         self._slot_stride / (1 << 20),
+                        self._backend.label,
                         self._direct_io_active,
                         reaped,
                     )
@@ -473,7 +769,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                     mm.close()
 
             if not reused:
-                self._preallocate_data_file(self._data_fd)
+                self._backend.ensure_size(self._ring_bytes)
                 os.ftruncate(self._idx_fd, 0)
                 os.ftruncate(self._idx_fd, idx_bytes)
                 self._idx_mm = mmap.mmap(
@@ -501,13 +797,15 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 self._ready_map.clear()
                 self._writing_map.clear()
                 logger.info(
-                    "honeycomb_flash_ring[g%d]: initialized fixed ring %s "
-                    "(%d slots x %.2f MiB = %.2f GiB, direct_io=%s, shared_index=%s)",
+                    "%s[g%d]: initialized fixed ring %s "
+                    "(%d slots x %.2f MiB = %.2f GiB, backend=%s, direct_io=%s, shared_index=%s)",
+                    self._tier_log_name,
                     self._group_idx,
                     self._dat_path,
                     self._num_slots,
                     self._slot_stride / (1 << 20),
                     self._ring_bytes / (1 << 30),
+                    self._backend.label,
                     self._direct_io_active,
                     self._shared_index,
                 )
@@ -656,42 +954,15 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         return None
 
     # ------------------------------------------------------------------
-    # Direct / buffered I/O primitives
+    # Storage backend dispatch (O_DIRECT file, /dev/shm mmap, or future DMA)
     # ------------------------------------------------------------------
     def _pwrite_exact(self, buf: memoryview, file_off: int) -> None:
-        nbytes = len(buf)
-        written = 0
-        pwritev = getattr(os, "pwritev", None)
-        while written < nbytes:
-            sub = buf[written:]
-            if pwritev is not None:
-                n = pwritev(self._data_fd, [sub], file_off + written)
-            else:
-                n = os.pwrite(self._data_fd, sub, file_off + written)
-            if n <= 0:
-                raise OSError(
-                    f"Short pwritev at off={file_off + written}: wrote {written}/{nbytes}"
-                )
-            written += n
+        assert self._backend is not None
+        self._backend.write_slot(buf, file_off)
 
     def _pread_exact(self, buf: memoryview, file_off: int) -> None:
-        nbytes = len(buf)
-        read_total = 0
-        preadv = getattr(os, "preadv", None)
-        while read_total < nbytes:
-            sub = buf[read_total:]
-            if preadv is not None:
-                n = preadv(self._data_fd, [sub], file_off + read_total)
-            else:
-                chunk = os.pread(self._data_fd, len(sub), file_off + read_total)
-                n = len(chunk)
-                if n > 0:
-                    sub[:n] = chunk
-            if n <= 0:
-                raise OSError(
-                    f"Short preadv at off={file_off + read_total}: read {read_total}/{nbytes}"
-                )
-            read_total += n
+        assert self._backend is not None
+        self._backend.read_slot(buf, file_off)
 
     def _exec_store_task(
         self, digest: bytes, slot_idx: int, gen: int, primary_bid: int
@@ -992,6 +1263,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 "writing_slots": len(self._writing_map),
                 "slot_stride_bytes": self._slot_stride,
                 "ring_bytes": self._ring_bytes,
+                "backend": self._backend.label if self._backend is not None else self._storage_backend_name,
                 "direct_io": self._direct_io_active,
                 "lookups": self._stats_lookups,
                 "hits": self._stats_hits,
@@ -1016,8 +1288,9 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         if st["stores"] == 0 and st["loads"] == 0 and st["hits"] == 0:
             return
         logger.info(
-            "honeycomb_flash_ring[g%d]: fill=%d/%d (%.1f%%), lookups=%d hits=%d, "
+            "%s[g%d]: fill=%d/%d (%.1f%%), lookups=%d hits=%d, "
             "stores=%d (dedup=%d evict=%d, %.0f MB/s), loads=%d (%.0f MB/s)",
+            self._tier_log_name,
             self._group_idx,
             st["ready_slots"],
             st["num_slots"],
@@ -1056,12 +1329,9 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 except OSError:
                     pass
                 self._idx_fd = -1
-            if self._data_fd >= 0:
-                try:
-                    os.close(self._data_fd)
-                except OSError:
-                    pass
-                self._data_fd = -1
+            if self._backend is not None:
+                self._backend.close()
+                self._backend = None
         finally:
             self._meta_unlock()
         if self._lock_fd >= 0:
@@ -1070,3 +1340,43 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             except OSError:
                 pass
             self._lock_fd = -1
+
+
+class HoneycombShmRingTier(HoneycombFlashRingTier):
+    """Cross-DP shared-memory (/dev/shm or DAX/BAR mmap) KV ring secondary tier.
+
+    Uses zero-syscall GIL-free ``memcpy`` over a shared ``MAP_SHARED`` data aperture
+    with the exact same DP-invariant index, clock eviction, ABA generation guard, and
+    dead-PID reaping as ``HoneycombFlashRingTier``.
+    """
+
+    def __init__(
+        self,
+        offloading_spec: "OffloadingSpec",
+        primary_kv_view: memoryview,
+        tier_type: str = "honeycomb_shm_ring",
+        ring_dir: str = "/dev/shm/honeycomb_kv_ring",
+        max_bytes: int = 48 * (1 << 30),
+        n_read_threads: int = 8,
+        n_write_threads: int = 4,
+        direct_io: bool = False,
+        shared_index: bool = True,
+        group_idx: int = 0,
+        layout_hash: str = "",
+        log_interval_s: float = 30.0,
+    ) -> None:
+        super().__init__(
+            offloading_spec=offloading_spec,
+            primary_kv_view=primary_kv_view,
+            tier_type=tier_type,
+            ring_dir=ring_dir,
+            max_bytes=max_bytes,
+            n_read_threads=n_read_threads,
+            n_write_threads=n_write_threads,
+            direct_io=False,
+            shared_index=shared_index,
+            group_idx=group_idx,
+            layout_hash=layout_hash,
+            log_interval_s=log_interval_s,
+            storage_backend="shm_mmap",
+        )

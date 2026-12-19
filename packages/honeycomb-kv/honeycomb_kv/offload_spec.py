@@ -71,6 +71,9 @@ except Exception:
     logger = logging.getLogger(__name__)
 
 
+_HONEYCOMB_RING_TYPES = frozenset({"honeycomb_flash_ring", "honeycomb_shm_ring"})
+
+
 def _align_up(n: int, align: int) -> int:
     if align <= 1:
         return n
@@ -559,7 +562,7 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
         group_max_bytes_map: dict[int, int] | None,
     ) -> dict[str, Any]:
         cfg = raw_cfg.copy()
-        if cfg.get("type") == "honeycomb_flash_ring":
+        if cfg.get("type") in _HONEYCOMB_RING_TYPES:
             cfg.setdefault("group_idx", group_idx)
             cfg.setdefault("layout_hash", self.layout_hash)
             if group_max_bytes_map is not None and group_idx in group_max_bytes_map:
@@ -572,10 +575,10 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             raise ValueError(
                 "store_threshold is not supported for HoneycombTieredOffloadingSpec"
             )
-        # Precompute proportional per-group Flash Ring budgets
+        # Precompute proportional per-group Flash/SHM Ring budgets
         per_tier_budgets: list[dict[int, int] | None] = []
         for cfg in self.secondary_tier_configs:
-            if cfg.get("type") == "honeycomb_flash_ring" and "max_bytes" in cfg:
+            if cfg.get("type") in _HONEYCOMB_RING_TYPES and "max_bytes" in cfg:
                 per_tier_budgets.append(
                     self._partition_flash_ring_max_bytes(int(cfg["max_bytes"]))
                 )

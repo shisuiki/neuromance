@@ -1,0 +1,75 @@
+{
+  "project": "NEUROMANCE",
+  "schema_version": 1,
+  "upstreams": {
+    "vllm-core": {
+      "repo": "vllm-project/vllm",
+      "branch": "main",
+      "pinned_sha": "8ed3d748fb90d0b07d95bc55e99167490ef9c0e2",
+      "pinned_date": "2026-12-19",
+      "role": "Official vLLM Python/C++ core (MRV2, Breakable CUDA Graphs, KV offload, scheduler, spec decode)",
+      "watch_paths": [
+        "vllm/compilation/breakable_cudagraph.py",
+        "vllm/v1/core/sched",
+        "vllm/v1/kv_offload",
+        "vllm/v1/worker/gpu/async_utils.py",
+        "vllm/v1/worker/gpu/cudagraph_utils.py",
+        "vllm/v1/worker/gpu/model_runner.py",
+        "vllm/v1/worker/gpu/kv_connector.py",
+        "vllm/v1/worker/gpu/spec_decode",
+        "vllm/v1/worker/gpu/model_states",
+        "vllm/distributed"
+      ],
+      "notes": "Audited BreakableCUDAGraphWrapper (P0), blocking=True AsyncOutput events (P0), adaptive spec_decode (P1), AsyncLookupManager + backpressure + P2P tiering (P1/P3)."
+    },
+    "vllm-frontend-rs": {
+      "repo": "vllm-project/vllm",
+      "branch": "main",
+      "pinned_sha": "8ed3d748fb90d0b07d95bc55e99167490ef9c0e2",
+      "pinned_date": "2026-12-19",
+      "role": "Official vLLM Rust northbound frontend (Axum HTTP/gRPC, ZMQ/Msgpack client, Qwen3 parsers, prompt block hasher, KvEvents)",
+      "watch_paths": [
+        "rust/src/engine-core-client",
+        "rust/src/server",
+        "rust/src/parser",
+        "rust/src/chat",
+        "rust/src/text",
+        "rust/src/mm-cache",
+        "rust/src/shm-object-storage"
+      ],
+      "notes": "Wire protocol matches 1Cat-vLLM v1.6.1 EngineCoreRequest on first 20 tuple fields; native qwen3 reasoning & qwen3_coder tool parsers already present."
+    },
+    "1catrt": {
+      "repo": "1CatAI/1CatRT",
+      "branch": "main",
+      "pinned_sha": "c961b11df2b84d3869cdaeaf89e9e6a9a9d9bae1",
+      "pinned_date": "2026-12-19",
+      "role": "AOT SM70 Volta CUDA kernels, GDN WY chunk prefill, PLE prefetch, and high-EP/PD runtime ideas",
+      "watch_paths": [
+        "csrc/sm70/kernels/ssm",
+        "csrc/sm70/kernels/moe",
+        "csrc/sm70/kernels/attention",
+        "csrc/sm70/kernels/norm_quant",
+        "csrc/sm70/comm",
+        "crates/onecat-models/src/qwen4_moe",
+        "crates/onecat-kv",
+        "crates/onecat-engine"
+      ],
+      "notes": "Audited v2.0.0+: gdn_chunk_prefill.cu (WY HMMA884 C=64, lmem=0) and ple_prefetch.rs yield guard are P2 backport candidates; hc_prefill_peer.cu already matches v1.6.1."
+    },
+    "volta-forever": {
+      "repo": "nbald/volta-forever",
+      "branch": "main",
+      "pinned_sha": "184a917916a72271dc6fb358d9211096e6c4b3bc",
+      "pinned_date": "2026-12-01",
+      "role": "CUDA 13 compatibility shim (vf) enabling Volta sm_70 + heterogeneous multi-GPU (V100 + Ada/Blackwell) on R580",
+      "watch_paths": [
+        "crates",
+        "docs/guides/vllm.md",
+        "LIMITS.md",
+        "scripts"
+      ],
+      "notes": "Release 0.1.7: runs stock PyTorch 2.14+cu130 & upstream vLLM 0.34 on V100 + coexists with newer GPUs per-device; native sm_70 cubins load verbatim."
+    }
+  }
+}

@@ -1,0 +1,51 @@
+# NEUROMANCE Upstream Watch & Backport Architecture
+
+**NEUROMANCE** is an independent project, not a downstream fork locked to any single serving engine's release train. Instead, we maintain a **continuous reference hook** across four upstream repositories so that every release or major optimization PR triggers a targeted audit for ideas, kernels, or runtime components we can cherry-pick into our own stack.
+
+## Tracked Upstreams ([`upstream_watch.json`](upstream_watch.json))
+
+| Upstream Key | Repository | Watched Subsystems | Why We Track It |
+|---|---|---|---|
+| `vllm-core` | [`vllm-project/vllm`](https://github.com/vllm-project/vllm) | `compilation/breakable_cudagraph.py`, `v1/core/sched`, `v1/kv_offload`, `v1/worker/gpu/{async_utils,cudagraph_utils,model_runner,spec_decode,model_states}`, `distributed` | Model Runner V2 deltas, zero-`torch.compile` Breakable CUDA Graphs, async KV offload/P2P tiering, adaptive speculative decoding |
+| `vllm-frontend-rs` | [`vllm-project/vllm/rust/`](https://github.com/vllm-project/vllm/tree/main/rust) | `rust/src/{engine-core-client,server,parser,chat,text,mm-cache,shm-object-storage}` | Native Rust HTTP/gRPC frontend, `qwen3` / `qwen3_coder` parsers, frontend `sha256` block hashing, `vllm.KvEvents` gRPC stream |
+| `1catrt` | [`1CatAI/1CatRT`](https://github.com/1CatAI/1CatRT) | `csrc/sm70/{kernels,comm}`, `crates/onecat-models/src/qwen4_moe`, `onecat-kv`, `onecat-engine` | Zero-spill AOT Volta (`sm_70`) kernels (`gdn_chunk_prefill.cu`, NVLink P2P-LL, SM partitioning), PLE background prefetching |
+| `volta-forever` | [`nbald/volta-forever`](https://github.com/nbald/volta-forever) | `crates/`, `docs/guides/vllm.md`, `LIMITS.md`, `scripts/` | CUDA 13 compatibility shim (`vf`) for running modern CUDA 13 PyTorch/vLLM on Tesla V100 (`sm_70`) alongside newer GPUs (`sm_89+`) |
+
+### Usage
+
+```bash
+# Show last-audited SHAs, watched paths, and current notes
+python3 tools/upstream_watch.py status
+
+# Check all upstreams (or a subset) for new commits touching watched subsystems
+python3 tools/upstream_watch.py check --only vllm-core vllm-frontend-rs 1catrt volta-forever
+
+# Advance a pinned SHA after auditing / backporting
+python3 tools/upstream_watch.py pin vllm-core <new-sha> --note "Audited BreakableCG updates"
+```
+
+---
+
+## CUDA 13 + `volta-forever` Coexistence Blueprint
+
+CUDA 13 dropped native `sm_70` (Volta) compiler/runtime support. Rather than staying frozen on CUDA 12.8 forever, **NEUROMANCE** targets **CUDA 13 + R580 driver** using [`nbald/volta-forever`](https://github.com/nbald/volta-forever) (`vf >= 0.1.7`) with a clean split:
+
+1. **Host Framework & Newer GPUs (Native CUDA 13):** Stock PyTorch `cu130`, modern upstream vLLM / Rust serving frontends, and newer heterogeneous accelerators (e.g., `RTX 4090-48GB` prefill nodes) run natively on CUDA 13.
+2. **Tesla V100 Nodes (`vf` Shim + Native `sm_70` Coexistence):**
+   - `vf` transparently retargets CUDA 13 PTX / translates `sm_75` cubins for stock PyTorch/vLLM kernels and routes cuBLAS/NCCL to CUDA 12.9 (`vf fetch --only libnccl` avoids 15-minute CUDA 13 multicast NCCL compiles; `VF_TRITON_TC=1` restores Volta Tensor Cores for Triton `tl.dot`).
+   - **Native `sm_70` cubins load verbatim with zero translation overhead:** `volta-forever` passes any cubin carrying native `sm_70` code straight to the R580 driver untouched. Our hand-tuned Volta `mma.sync.aligned.m8n8k4` (`HMMA.884`) multi-kernels compile AOT via a side-by-side CUDA 12.9.2 `nvcc` targeting `sm_70` and expose clean C/PyTorch-stable entrypoints so they run at 100% native Volta speed inside a CUDA 13 process.
+   - **Heterogeneous V100 + Ada/Blackwell in one host:** As of `vf 0.1.7`, each device gets its own architecture code — enabling single-host or single-switch disaggregated `4090 + 8× V100` pods on one unified CUDA 13 stack.
+
+---
+
+## Active Backport Queue (Initial Audit: `2026-12-19`)
+
+| Priority | Source | Item | Target Win |
+|---|---|---|---|
+| **P0** | `vllm-core` | `BreakableCUDAGraphWrapper` + `@eager_break_during_capture` (`breakable_cudagraph.py`) | Piecewise CUDA graphs *without* `torch.compile`; eliminates the `~110 ms` Python eager dispatch floor on `b300–b2k` prefills (`-40% to -65%` TTFT). |
+| **P0** | `vllm-core` | `torch.Event(blocking=True)` on `AsyncOutput.copy_event` (`async_utils.py`) | Eliminates busy-spin CPU lock contention across all 8 TP worker processes. |
+| **P1** | `vllm-core` | Online acceptance estimator & dynamic $K$ selection (`spec_decode/{acceptance_estimator,adaptive_verification}.py`) | Replaces static `Q4S_SPEC_K` tables with workload-adaptive DFly2 depth (skipping `sm_80+`-only CUDA-graph `WHILE` nodes). |
+| **P1** | `vllm-core` | `ThrottledDropPolicy` EMA backpressure + `AsyncLookupManager` (`v1/kv_offload/`) | Burst-safe secondary-tier offloading prerequisite for `AU10P` / NVMe / P2P KV pools. |
+| **P2** | `vllm-frontend-rs` | Selective Rust frontend adoption (`vllm-server`, `qwen3`/`qwen3_coder` parsers, `prompt_block_hasher`, `vllm.KvEvents` gRPC) | Zero-GIL per-replica tokenization/parsing & exact block-hash prefix telemetry into `router/`. |
+| **P2** | `1catrt` | `gdn_chunk_prefill.cu` (AOT WY `HMMA.884` $C=64$, `lmem=0`) + `ple_prefetch.rs` foreground-yield guard | ~`3–5%` faster long `b8k+` GDN prefill and stall-free cold PLE page-cache warmup. |
+| **P3** | `vllm-core` | `P2PSecondaryTierManager` (`v1/kv_offload/tiering/p2p/`) + `vramshare` `dma-buf` / `AU10P` BAR0 transport | Cross-node & cross-accelerator KV pooling for disaggregated `4090 + AU10P + V100` pods and rack-scale EP16–EP64 fabrics. |

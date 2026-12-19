@@ -1,0 +1,29 @@
+[package]
+name = "honeycomb-router"
+version = "0.1.0"
+edition = "2021"
+description = "Prefix-cache-aware and prefill-load-aware elastic DP/PD router for Honeycomb vLLM clusters"
+
+[[bin]]
+name = "honeycomb-router"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http = "1"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "charset", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

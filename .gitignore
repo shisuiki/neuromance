@@ -24,3 +24,4 @@ venv/
 *.nsys-rep
 *.ncu-rep
 .DS_Store
+router/target/

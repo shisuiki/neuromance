@@ -59,7 +59,6 @@ from .ops.fp8_dense_cuda import (
     load_fp8_dense_ext,
     prepare_qpn8_weight,
 )
-from .ops.loop import blend_rms_norm, pair_rms_norm
 from .ops.loop_blend_cuda import (
     load_loop_blend_ext,
     loop_blend_cuda,

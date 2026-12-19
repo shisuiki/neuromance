@@ -145,19 +145,6 @@ def pack_sel_bits(bits_slot: torch.Tensor, gated: bool, gpad: int) -> torch.Tens
     return _i32(sel).view(torch.uint8).view(gpad, NC, 384).contiguous()
 
 
-def unpack_sel_bits(sel: torch.Tensor, gated: bool, gpad: int) -> torch.Tensor:
-    """Inverse of pack_sel_bits: [gpad, K/32, 384] u8 -> [gpad * 96, K] uint8 (0/1)."""
-    dev = sel.device
-    NC = sel.shape[1]
-    sel_i32 = sel.contiguous().view(torch.int32).view(gpad, NC, 3, 32)
-    ls = lane_slot(gated).to(dev)
-    wsel = torch.empty((gpad, 96, NC), dtype=torch.int32, device=dev)
-    wsel[:, ls.view(-1), :] = sel_i32.permute(0, 2, 3, 1).reshape(gpad, 96, NC)
-    sh = torch.arange(32, dtype=torch.int64, device=dev)
-    bits = ((wsel.to(torch.int64)[..., None] >> sh) & 1).reshape(gpad * 96, NC * 32)
-    return bits.to(torch.uint8).contiguous()
-
-
 def unpack_i4_packed(P: torch.Tensor, gpad: int) -> tuple[torch.Tensor, bool]:
     """Invert (1, 256) packed rows P [64 * gpad, K] fp16 -> (c_slot [gpad * 96, K] int64, ok bool)."""
     K = P.shape[1]

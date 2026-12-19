@@ -9,7 +9,6 @@ import os
 import pathlib
 from typing import Any
 
-import torch
 import torch.distributed as dist
 
 log = logging.getLogger(__name__)

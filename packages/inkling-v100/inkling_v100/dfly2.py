@@ -24,7 +24,6 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -71,7 +70,6 @@ from .ops.dspark_markov import (
     pick_pack,
     shard_argmax,
     shard_argmax_parts,
-    shard_sample_slot,
     shard_sample_slot_parts,
     unpack_tokens,
 )

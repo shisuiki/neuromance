@@ -3,8 +3,6 @@
 Ported for 1Cat-vLLM v1.5.3 + v1.5.4: preserves v1.5.4 64-token decode-output prefix cache checkpoints
 (decode_ckpt_slots + spec_verified) while keeping the fixed 96 x 16 launch grid.
 """
-import torch
-
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu import mamba_align as _MA
 from vllm.v1.worker.gpu.mamba_align import _TEMPORAL_TILES, _copy_mamba_state_block

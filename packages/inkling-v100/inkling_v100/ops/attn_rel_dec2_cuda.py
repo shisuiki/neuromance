@@ -140,15 +140,6 @@ def preallocate_dec2_workspace(
     return ws
 
 
-def dec2_fault(device: torch.device | str | int | None = None) -> bool:
-    """Return True if a grid barrier ever timed out on `device` (host sync: tests/diagnostics only)."""
-    dev = _normalize_device(device)
-    cur = _WORKSPACES.get((dev.type, dev.index))
-    if cur is None:
-        return False
-    return bool(cur[3].item())
-
-
 def supports_dec2(
     num_heads: int,
     num_kv_heads: int,

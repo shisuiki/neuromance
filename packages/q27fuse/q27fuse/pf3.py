@@ -150,14 +150,6 @@ def _guard_bufs(dev, m: int = 0) -> dict:
     return G
 
 
-def guard_totals(dev=None) -> dict:
-    out = {}
-    for k, G in _S.items():
-        if isinstance(k, tuple) and k[0] == "guard" and (dev is None or k[1] == dev):
-            out[str(k[1])] = G["tot"].tolist()
-    return out
-
-
 def fuse_qmax(weight: torch.Tensor, m: int):
     """Called by pf2's unified ARN: return (qmax, u, R) to fuse H_32 activation quant into post-attn AR+Norm."""
     none = (0.0, None, None)

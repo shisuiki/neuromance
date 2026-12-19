@@ -1456,11 +1456,6 @@ def get_q4s_qsa_nvfp4_state(
     return Q4SNvFp4DirectView(st)
 
 
-def get_q4s_qsa_nvfp4_registry() -> dict[int, Q4SNvFp4LayerState]:
-    """Return the live mapping `layer_id -> Q4SNvFp4LayerState` for all active QSA target layers."""
-    return Q4S_NVFP4_REGISTRY
-
-
 def _is_target_q4s_qsa_layer(layer: Any) -> bool:
     if getattr(layer, "host_kv_is_draft", False):
         return False

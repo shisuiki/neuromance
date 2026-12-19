@@ -16,7 +16,6 @@ import torch
 
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     grouped_splitk,
-    qpn_prepack,
 )
 from vllm.triton_utils import tl, tldevice, triton
 

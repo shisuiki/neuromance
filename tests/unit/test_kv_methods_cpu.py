@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv_methods"))
 
 from kv_methods import (
     apply_inv_rand_hadamard,
-    apply_qjl_1bit_residual,
     apply_rand_hadamard,
     compress_kv_pair,
     compute_sphere_lloyd_max,

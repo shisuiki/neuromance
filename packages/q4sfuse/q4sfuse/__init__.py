@@ -58,6 +58,7 @@ def register() -> None:
     _REGISTERED = True
 
     from . import (
+        breakable_cg,
         dfly2,
         ep4_moe,
         ep4_moe_gguf,
@@ -81,6 +82,7 @@ def register() -> None:
     dfly2.install()
     spec_k.install()
     sched_queue.install()
+    breakable_cg.install()
     profile.install()
 
     # Optional online FP8 dense override (default OFF on v1.6.0, which already runs native
@@ -92,7 +94,7 @@ def register() -> None:
 
     log.info(
         "q4sfuse: registered Qwen4-35B-A3B v1.6.0 stack (EP4 NVFP4=%s / EP4 GGUF=%s MoE + "
-        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s, sched_queue=%s)",
+        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s, sched_queue=%s, breakable_cg=%s, blocking_ev=%s)",
         ep4_moe.is_ep4_enabled(),
         ep4_moe_gguf.is_ep4_gguf_enabled(),
         gguf_dense.gguf_dense_enabled(),
@@ -103,4 +105,6 @@ def register() -> None:
         ple_bf16.active_label(is_gguf=True),
         dfly2.enabled(),
         sched_queue.enabled(),
+        breakable_cg.breakable_cg_enabled(),
+        breakable_cg.blocking_copy_event_enabled(),
     )

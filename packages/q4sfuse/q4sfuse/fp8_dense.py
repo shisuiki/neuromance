@@ -34,7 +34,6 @@ Safety invariants:
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import logging
 import math
@@ -130,14 +129,6 @@ def _ext_dir() -> Path:
     return p
 
 
-def _load_so(ext_name: str, so_path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(ext_name, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def load_q4s_fp8_ext(
     device: torch.device | int | None = None,
     *,
@@ -152,41 +143,22 @@ def load_q4s_fp8_ext(
         build_dir = _ext_dir() / "q4s_fp8_dense"
         build_dir.mkdir(parents=True, exist_ok=True)
         ext_name = "q4s_fp8_dense_sm70"
-        so_path = build_dir / f"{ext_name}.so"
         rebuild = force_rebuild or os.environ.get("Q4S_FP8_REBUILD") == "1"
+        from .sm70_build import load_sm70_cuda_ext
 
-        if not rebuild and so_path.exists() and so_path.stat().st_mtime >= src.stat().st_mtime:
-            _EXT = _load_so(ext_name, so_path)
-        else:
-            lock_path = build_dir / ".build.lock"
-            with open(lock_path, "w") as lock_f:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-                try:
-                    if (
-                        not rebuild
-                        and so_path.exists()
-                        and so_path.stat().st_mtime >= src.stat().st_mtime
-                    ):
-                        _EXT = _load_so(ext_name, so_path)
-                    else:
-                        from torch.utils.cpp_extension import load as load_cpp_ext
-
-                        _ensure_cuda_in_path()
-                        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-                        _EXT = load_cpp_ext(
-                            name=ext_name,
-                            sources=[str(src)],
-                            build_directory=str(build_dir),
-                            extra_cuda_cflags=[
-                                "-O3",
-                                "-std=c++17",
-                                "-gencode=arch=compute_70,code=sm_70",
-                                "--use_fast_math",
-                            ],
-                            verbose=verbose,
-                        )
-                finally:
-                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        _EXT = load_sm70_cuda_ext(
+            name=ext_name,
+            sources=[src],
+            build_dir=build_dir,
+            extra_cuda_cflags=[
+                "-O3",
+                "-std=c++17",
+                "-gencode=arch=compute_70,code=sm_70",
+                "--use_fast_math",
+            ],
+            force_rebuild=rebuild,
+            verbose=verbose,
+        )
 
         _LIN_CFG_MAP = {
             desc.split(":", 2)[2]: idx

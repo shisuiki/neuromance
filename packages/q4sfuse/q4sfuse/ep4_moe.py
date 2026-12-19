@@ -25,11 +25,9 @@ Opt out with `Q4S_EP4=0` (default ON when `tp_size == 4` on SM70).
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import logging
 import os
-import shutil
 from collections.abc import Iterable
 from pathlib import Path
 from types import ModuleType
@@ -146,14 +144,6 @@ def _ensure_cuda_in_path() -> None:
             return
 
 
-def _load_so(ext_name: str, so_path: Path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(ext_name, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _load_cuda_ext(
     ext_name: str,
     cu_filename: str,
@@ -172,61 +162,26 @@ def _load_cuda_ext(
 
     ext_dir = _default_ext_dir()
     ext_dir.mkdir(parents=True, exist_ok=True)
-    so_path = ext_dir / f"{ext_name}.so"
-
     rebuild = force_rebuild or os.environ.get("Q4S_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc.stat().st_mtime:
-        mod = _load_so(ext_name, so_path)
-        _EXT_CACHE[ext_name] = mod
-        return mod
 
-    lock_path = ext_dir / f".{ext_name}.lock"
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            # Re-check under lock so concurrent TP4/EP4 spawn ranks compile at most once.
-            if (
-                not rebuild
-                and so_path.exists()
-                and so_path.stat().st_mtime >= csrc.stat().st_mtime
-            ):
-                mod = _load_so(ext_name, so_path)
-                _EXT_CACHE[ext_name] = mod
-                return mod
+    from .sm70_build import load_sm70_cuda_ext
 
-            _ensure_cuda_in_path()
-            os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-            from torch.utils.cpp_extension import load
-
-            build_dir = ext_dir / f"_build_{ext_name}"
-            build_dir.mkdir(parents=True, exist_ok=True)
-            built_so = build_dir / f"{ext_name}.so"
-            if rebuild:
-                for p in (*build_dir.glob("*.o"), built_so, so_path):
-                    if p.exists():
-                        p.unlink()
-
-            load(
-                name=ext_name,
-                sources=[str(csrc)],
-                build_directory=str(build_dir),
-                extra_cuda_cflags=[
-                    "-O3",
-                    "-gencode=arch=compute_70,code=sm_70",
-                    "-std=c++17",
-                    "--ptxas-options=-v",
-                ],
-                extra_cflags=["-O3", "-std=c++17"],
-                verbose=verbose,
-            )
-            tmp_so = ext_dir / f".{ext_name}.{os.getpid()}.tmp.so"
-            shutil.copy2(built_so, tmp_so)
-            os.replace(tmp_so, so_path)
-            mod = _load_so(ext_name, so_path)
-            _EXT_CACHE[ext_name] = mod
-            return mod
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    mod = load_sm70_cuda_ext(
+        name=ext_name,
+        sources=[csrc],
+        build_dir=ext_dir / f"_build_{ext_name}",
+        extra_cuda_cflags=[
+            "-O3",
+            "-gencode=arch=compute_70,code=sm_70",
+            "-std=c++17",
+            "--ptxas-options=-v",
+        ],
+        extra_cflags=["-O3", "-std=c++17"],
+        force_rebuild=rebuild,
+        verbose=verbose,
+    )
+    _EXT_CACHE[ext_name] = mod
+    return mod
 
 
 def load_ep4_moe_fused_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:

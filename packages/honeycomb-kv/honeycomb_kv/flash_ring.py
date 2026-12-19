@@ -36,12 +36,46 @@ from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, RequestOffloadingContext
+
+try:
+    from vllm.v1.kv_offload.base import LookupResult as _LookupResult
+except ImportError:
+    _LookupResult = None  # type: ignore[assignment]
+
+try:
+    from vllm.v1.kv_offload.base import Medium as _Medium
+except ImportError:
+    _Medium = None  # type: ignore[assignment]
+
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
-    JobMetadata,
     JobResult,
     SecondaryTierManager,
 )
+
+try:
+    from vllm.v1.kv_offload.tiering.base import JobMetadata as _TransferJob
+except ImportError:
+    from vllm.v1.kv_offload.tiering.base import TransferJob as _TransferJob  # type: ignore[no-redef]
+
+try:
+    from vllm.v1.kv_offload.tiering.base import (
+        SecondaryTierRequestContext as _SecondaryTierRequestContext,
+    )
+except ImportError:
+    _SecondaryTierRequestContext = None  # type: ignore[assignment]
+
+try:
+    from vllm.v1.kv_offload.tiering.base import ParentContext as _ParentContext
+except ImportError:
+    _ParentContext = None  # type: ignore[assignment]
+
+
+def _job_block_ids(job: Any) -> Any:
+    bids = getattr(job, "block_ids", None)
+    if bids is None:
+        bids = job.chunk_ids
+    return bids
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -461,6 +495,7 @@ class _PriorityIOPool:
         self._finished_q: deque[tuple[JobId, bool]] = deque()
         self._finished_lock = threading.Lock()
         self._cond = threading.Condition(threading.Lock())
+        self._inflight = 0
         self._stop = False
         self._threads: list[threading.Thread] = []
 
@@ -515,6 +550,13 @@ class _PriorityIOPool:
                 out.append(self._finished_q.popleft())
         return out
 
+    def wait_idle(self) -> None:
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._stop
+                or (not self._load_q and not self._store_q and self._inflight == 0)
+            )
+
     def shutdown(self, wait: bool = True) -> None:
         with self._cond:
             self._stop = True
@@ -539,12 +581,18 @@ class _PriorityIOPool:
                     fn, ctr = primary.popleft()
                 else:
                     fn, ctr = secondary.popleft()
+                self._inflight += 1
             ok = True
             try:
                 fn()
             except Exception as exc:
                 ok = False
                 logger.error("honeycomb_flash_ring: job %s I/O error: %s", ctr.job_id, exc)
+            finally:
+                with self._cond:
+                    self._inflight -= 1
+                    if self._inflight == 0 and not self._load_q and not self._store_q:
+                        self._cond.notify_all()
             done, job_ok = ctr.mark_done(ok)
             if done:
                 with self._finished_lock:
@@ -554,13 +602,16 @@ class _PriorityIOPool:
 class HoneycombFlashRingTier(SecondaryTierManager):
     """Fixed-size bounded O_DIRECT Flash/NVMe Ring Pool with shared cross-DP index."""
 
+    if _Medium is not None:
+        medium = _Medium.STORAGE
+
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
-        tier_type: str,
-        ring_dir: str,
-        max_bytes: int,
+        primary_kv_view: Any = None,
+        tier_type: str = "honeycomb_flash_ring",
+        ring_dir: str = "/tmp/honeycomb_kv_ring",
+        max_bytes: int = 0,
         n_read_threads: int = 16,
         n_write_threads: int = 8,
         direct_io: bool = True,
@@ -569,8 +620,27 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         layout_hash: str = "",
         log_interval_s: float = 30.0,
         storage_backend: str = "file",
+        parent_ctx: Any = None,
+        backpressure_detector: Any = None,
+        **_extra: Any,
     ) -> None:
-        super().__init__(offloading_spec, primary_kv_view, tier_type)
+        # Support both 1Cat-vLLM v1.6.1 (primary_kv_view) and vendored vLLM 0.35+ (parent_ctx).
+        if parent_ctx is None and _ParentContext is not None and primary_kv_view is not None:
+            parent_ctx = _ParentContext(lock=threading.Lock(), kv_view=primary_kv_view)
+        if parent_ctx is not None:
+            kv_view = getattr(parent_ctx, "kv_view", primary_kv_view)
+            try:
+                super().__init__(
+                    offloading_spec,
+                    parent_ctx,
+                    tier_type,
+                    backpressure_detector=backpressure_detector,
+                )
+            except TypeError:
+                super().__init__(offloading_spec, kv_view, tier_type)
+            primary_kv_view = kv_view
+        else:
+            super().__init__(offloading_spec, primary_kv_view, tier_type)
 
         assert primary_kv_view.strides is not None, (
             "primary_kv_view.strides cannot be None"
@@ -1053,11 +1123,13 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     # SecondaryTierManager interface
     # ------------------------------------------------------------------
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        if _SecondaryTierRequestContext is not None:
+            return _SecondaryTierRequestContext()
         return RequestOffloadingContext()
 
     def lookup(
         self, key: OffloadKey, req_context: ReqContext | None = None
-    ) -> bool | None:
+    ) -> Any:
         # Zero-syscall fast path: single 8-byte mmap read!
         if self._read_epoch() != self._local_epoch:
             self._meta_lock(exclusive=False)
@@ -1073,10 +1145,10 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             if hit:
                 self._stats_hits += 1
         if hit:
-            return True
+            return _LookupResult.HIT if _LookupResult is not None else True
         if digest in self._writing_map:
-            return None
-        return False
+            return _LookupResult.HIT_PENDING if _LookupResult is not None else None
+        return _LookupResult.MISS if _LookupResult is not None else False
 
     def touch(
         self, keys: Collection[OffloadKey], req_context: ReqContext | None = None
@@ -1107,7 +1179,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         finally:
             self._meta_unlock()
 
-    def submit_store(self, job_metadata: JobMetadata) -> None:
+    def submit_store(self, job_metadata: _TransferJob) -> None:
         tasks: list[Any] = []
         evicted_count = 0
         dedup_count = 0
@@ -1117,7 +1189,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             self._sync_if_stale_locked()
             mutated = False
             now = _now_ms()
-            for key, bid in zip(job_metadata.keys, job_metadata.block_ids):
+            for key, bid in zip(job_metadata.keys, _job_block_ids(job_metadata)):
                 digest = _key_digest(key)
                 ready_entry = self._ready_map.get(digest)
                 if ready_entry is not None:
@@ -1186,7 +1258,12 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         self._pool.enqueue_store(job_metadata.job_id, tasks)
         self._maybe_log_stats()
 
-    def submit_load(self, job_metadata: JobMetadata) -> None:
+    def submit_load(self, job_metadata: _TransferJob) -> None:
+        if hasattr(job_metadata, "materialize"):
+            if not job_metadata.materialize():
+                self._pool.complete_immediately(job_metadata.job_id, True)
+                return
+
         pinned: list[tuple[int, int, int]] = []  # (slot_idx, gen, primary_bid)
         missing = False
 
@@ -1194,7 +1271,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         try:
             self._sync_if_stale_locked()
             now = _now_ms()
-            for key, bid in zip(job_metadata.keys, job_metadata.block_ids):
+            for key, bid in zip(job_metadata.keys, _job_block_ids(job_metadata)):
                 digest = _key_digest(key)
                 entry = self._ready_map.get(digest)
                 if entry is None:
@@ -1249,6 +1326,9 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             JobResult(job_id=job_id, success=success)
             for job_id, success in self._pool.get_finished()
         ]
+
+    def drain_jobs(self) -> None:
+        self._pool.wait_idle()
 
     def get_stats(self) -> dict[str, Any]:
         with self._stats_lock:
@@ -1350,10 +1430,13 @@ class HoneycombShmRingTier(HoneycombFlashRingTier):
     dead-PID reaping as ``HoneycombFlashRingTier``.
     """
 
+    if _Medium is not None:
+        medium = _Medium.CPU
+
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        primary_kv_view: Any = None,
         tier_type: str = "honeycomb_shm_ring",
         ring_dir: str = "/dev/shm/honeycomb_kv_ring",
         max_bytes: int = 48 * (1 << 30),
@@ -1364,6 +1447,9 @@ class HoneycombShmRingTier(HoneycombFlashRingTier):
         group_idx: int = 0,
         layout_hash: str = "",
         log_interval_s: float = 30.0,
+        parent_ctx: Any = None,
+        backpressure_detector: Any = None,
+        **extra: Any,
     ) -> None:
         super().__init__(
             offloading_spec=offloading_spec,
@@ -1379,4 +1465,7 @@ class HoneycombShmRingTier(HoneycombFlashRingTier):
             layout_hash=layout_hash,
             log_interval_s=log_interval_s,
             storage_backend="shm_mmap",
+            parent_ctx=parent_ctx,
+            backpressure_detector=backpressure_detector,
+            **extra,
         )

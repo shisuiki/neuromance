@@ -31,7 +31,6 @@ Architecture (`Q4S DFly2-KV`, ~319-323M params, `block_size = 8 / gamma = 7`):
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import math
@@ -177,31 +176,18 @@ def _load_ext(name: str, src_file: str, header_deps: tuple[str, ...] = ()) -> An
     csrc_dir = Path(__file__).resolve().parent / "csrc"
     src_path = csrc_dir / src_file
     assert src_path.is_file(), f"Missing CUDA source: {src_path}"
-    deps = [src_path] + [csrc_dir / h for h in header_deps if (csrc_dir / h).is_file()]
-    newest_mtime = max(p.stat().st_mtime for p in deps)
+    watch_headers = [csrc_dir / h for h in header_deps if (csrc_dir / h).is_file()]
 
     build_dir = _ext_root() / name
     build_dir.mkdir(parents=True, exist_ok=True)
-    so_path = build_dir / f"{name}.so"
     rebuild = (os.environ.get("Q4S_REBUILD_EXT", "0") or "0").strip() == "1"
+    from .sm70_build import load_sm70_cuda_ext
 
-    if not rebuild and so_path.is_file() and so_path.stat().st_mtime >= newest_mtime:
-        spec = importlib.util.spec_from_file_location(name, str(so_path))
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _EXTS[name] = mod
-            return mod
-
-    _ensure_cuda_in_path()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-    from torch.utils.cpp_extension import load
-
-    mod = load(
+    mod = load_sm70_cuda_ext(
         name=name,
-        sources=[str(src_path)],
-        build_directory=str(build_dir),
-        extra_include_paths=[str(csrc_dir)],
+        sources=[src_path],
+        build_dir=build_dir,
+        extra_include_paths=[csrc_dir],
         extra_cuda_cflags=[
             "-O3",
             "-gencode=arch=compute_70,code=sm_70",
@@ -209,6 +195,8 @@ def _load_ext(name: str, src_file: str, header_deps: tuple[str, ...] = ()) -> An
             "--use_fast_math",
         ],
         extra_cflags=["-O3", "-std=c++17"],
+        watch_headers=watch_headers,
+        force_rebuild=rebuild,
         verbose=bool(os.environ.get("Q4S_EXT_VERBOSE")),
     )
     _EXTS[name] = mod

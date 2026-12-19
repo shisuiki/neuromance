@@ -30,30 +30,55 @@ from typing_extensions import override
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
+try:
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+except ImportError:
+    UniformTypeKVCacheSpecs = None  # type: ignore[assignment,misc]
+
 from vllm.v1.kv_offload.base import (
-    BlockIDsLoadStoreSpec,
-    CanonicalKVCacheRef,
     CanonicalKVCaches,
-    GPULoadStoreSpec,
     OffloadingManager,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import (
-    CpuGpuOffloadingHandlers,
-    SingleDirectionOffloadingHandler,
-    Transfer,
-    compute_sub_block_ptrs,
-)
-from vllm.v1.kv_offload.cpu.manager import GroupedCPUOffloadingManager
+
+try:
+    from vllm.v1.kv_offload.base import (
+        BlockIDsLoadStoreSpec,
+        CanonicalKVCacheRef,
+        GPULoadStoreSpec,
+    )
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        CpuGpuOffloadingHandlers,
+        SingleDirectionOffloadingHandler,
+        Transfer,
+        compute_sub_block_ptrs,
+    )
+    from vllm.v1.kv_offload.cpu.manager import GroupedCPUOffloadingManager
+    from vllm.v1.kv_offload.cpu.spec import mamba_state_slots
+    from vllm.v1.kv_offload.worker.worker import TransferSpec
+
+    _LEGACY_HANDLERS_API = True
+except ImportError:
+    BlockIDsLoadStoreSpec = Any  # type: ignore[assignment,misc]
+    CanonicalKVCacheRef = Any  # type: ignore[assignment,misc]
+    GPULoadStoreSpec = Any  # type: ignore[assignment,misc]
+    CpuGpuOffloadingHandlers = Any  # type: ignore[assignment,misc]
+    SingleDirectionOffloadingHandler = object  # type: ignore[assignment,misc]
+    Transfer = Any  # type: ignore[assignment,misc]
+    compute_sub_block_ptrs = None  # type: ignore[assignment]
+    GroupedCPUOffloadingManager = Any  # type: ignore[assignment,misc]
+    mamba_state_slots = None  # type: ignore[assignment]
+    TransferSpec = Any  # type: ignore[assignment,misc]
+    _LEGACY_HANDLERS_API = False
+
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.spec import mamba_state_slots
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-from vllm.v1.kv_offload.worker.worker import TransferSpec
 
 from honeycomb_kv.refine_hooks import (
     RefinePlan,
@@ -412,7 +437,7 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
 
 
 class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
-    """3-tier Honeycomb KV Offloading Spec (VRAM <-> Host DRAM <-> Fixed Flash Ring)."""
+    """3-tier Honeycomb KV Offloading Spec (VRAM <-> Host DRAM <-> Fixed Flash/SHM Ring)."""
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
         super().__init__(vllm_config, kv_cache_config)
@@ -422,9 +447,25 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
         self.refine_plan: RefinePlan = discover_refine_plan(
             vllm_config,
             kv_cache_config,
-            block_size_factor=self.block_size_factor,
+            block_size_factor=getattr(self, "block_size_factor", 1),
             include_host_refine=include_refine,
         )
+
+        # Vendored vLLM 0.35+ TieringOffloadingSpec natively enforces 4096B SharedOffloadRegion
+        # alignment and uses CPUOffloadingWorker + create_secondary_tier(parent_ctx).
+        if not _LEGACY_HANDLERS_API or not hasattr(self, "cpu_group_page_sizes"):
+            self.layout_hash = _compute_dp_invariant_layout_hash(
+                vllm_config=vllm_config,
+                kv_cache_config=kv_cache_config,
+                partition_by_group=bool(getattr(self, "partition_by_group", False)),
+                block_size_factor=int(getattr(self, "block_size_factor", 1)),
+                cpu_group_page_sizes=dict(getattr(self, "cpu_group_page_sizes", {})),
+                cpu_page_size_per_worker=int(
+                    getattr(self, "cpu_page_size_per_worker", 0)
+                ),
+                refine_plan=self.refine_plan,
+            )
+            return
 
         # Recompute page sizes (GPU KV + Host-UVA refine, 4096B aligned) and block counts
         cpu_bytes_to_use = int(self.extra_config["cpu_bytes_to_use"])
@@ -616,15 +657,16 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             cleanup.pop_all()
             return manager
 
-    @override
     def get_manager(self) -> OffloadingManager:
-        if self._manager is not None:
+        if getattr(self, "_manager", None) is not None:
             return self._manager
-        if self.partition_by_group:
+        if getattr(self, "partition_by_group", False) and _LEGACY_HANDLERS_API:
             return super().get_manager()
 
-        # Unpartitioned mode: inject group_idx=0 and layout_hash into honeycomb_flash_ring
-        orig_cfgs = self.secondary_tier_configs
+        # Inject group_idx=0 and layout_hash into honeycomb_flash_ring / honeycomb_shm_ring
+        orig_cfgs = getattr(self, "secondary_tier_configs", None)
+        if orig_cfgs is None:
+            return super().get_manager()
         self.secondary_tier_configs = [
             self._prepare_tier_config(cfg, 0, None) for cfg in orig_cfgs
         ]

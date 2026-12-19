@@ -8,7 +8,14 @@ from typing import Any
 
 import numpy as np
 
-from test_flash_ring_cpu import _ensure_vllm_kv_offload_stub, _make_aligned_view, _wait_jobs
+from test_flash_ring_cpu import (
+    _ensure_vllm_kv_offload_stub,
+    _is_hit,
+    _is_miss,
+    _make_aligned_view,
+    _make_job,
+    _wait_jobs,
+)
 
 
 def _dp0_writer_proc(
@@ -23,7 +30,6 @@ def _dp0_writer_proc(
     _ensure_vllm_kv_offload_stub()
     from honeycomb_kv.flash_ring import HoneycombShmRingTier
     from vllm.v1.kv_offload.base import ReqContext, make_offload_key
-    from vllm.v1.kv_offload.tiering.base import JobMetadata
 
     buf, kv_view = _make_aligned_view(4, block_bytes)
     rng = np.random.default_rng(seed)
@@ -44,7 +50,7 @@ def _dp0_writer_proc(
     )
     try:
         ctx = ReqContext(req_id="dp0-req")
-        tier.submit_store(JobMetadata(1, keys, np.arange(4, dtype=np.int64), False, ctx))
+        tier.submit_store(_make_job(1, keys, np.arange(4, dtype=np.int64), False, ctx))
         assert _wait_jobs(tier, {1})[1] is True
         ready_evt.set()
         done_evt.wait(timeout=15.0)
@@ -57,7 +63,6 @@ def test_shm_ring_cross_process_dp0_to_dp1_and_readonly_index(tmp_path: Path) ->
     _ensure_vllm_kv_offload_stub()
     from honeycomb_kv.flash_ring import HoneycombShmRingTier, ReadOnlyRingIndex
     from vllm.v1.kv_offload.base import ReqContext, make_offload_key
-    from vllm.v1.kv_offload.tiering.base import JobMetadata
 
     ring_dir = str(tmp_path / "shm_ring")
     block_bytes = 64 * 1024
@@ -101,10 +106,10 @@ def test_shm_ring_cross_process_dp0_to_dp1_and_readonly_index(tmp_path: Path) ->
             assert st["ready_slots"] == 4
 
             ctx1 = ReqContext(req_id="dp1-req")
-            assert all(dp1.lookup(k, ctx1) is True for k in keys)
+            assert all(_is_hit(dp1.lookup(k, ctx1)) for k in keys)
 
             buf1[:4] = 0
-            dp1.submit_load(JobMetadata(42, keys, np.arange(4, dtype=np.int64), True, ctx1))
+            dp1.submit_load(_make_job(42, keys, np.arange(4, dtype=np.int64), True, ctx1))
             assert _wait_jobs(dp1, {42})[42] is True
             for i in range(4):
                 assert buf1[i].tobytes() == expected[i]
@@ -132,7 +137,6 @@ def test_shm_ring_layout_hash_mismatch_isolates_stale_ring(tmp_path: Path) -> No
     _ensure_vllm_kv_offload_stub()
     from honeycomb_kv.flash_ring import HoneycombShmRingTier
     from vllm.v1.kv_offload.base import ReqContext, make_offload_key
-    from vllm.v1.kv_offload.tiering.base import JobMetadata
 
     ring_dir = str(tmp_path / "shm_mismatch")
     block_bytes = 32 * 1024
@@ -152,9 +156,9 @@ def test_shm_ring_layout_hash_mismatch_isolates_stale_ring(tmp_path: Path) -> No
     )
     try:
         ctx = ReqContext("r1")
-        t1.submit_store(JobMetadata(1, [k0], np.array([0], dtype=np.int64), False, ctx))
+        t1.submit_store(_make_job(1, [k0], np.array([0], dtype=np.int64), False, ctx))
         assert _wait_jobs(t1, {1})[1] is True
-        assert t1.lookup(k0, ctx) is True
+        assert _is_hit(t1.lookup(k0, ctx))
     finally:
         t1.shutdown()
 
@@ -170,7 +174,7 @@ def test_shm_ring_layout_hash_mismatch_isolates_stale_ring(tmp_path: Path) -> No
         log_interval_s=0.0,
     )
     try:
-        assert t2.lookup(k0, ReqContext("r2")) is False
+        assert _is_miss(t2.lookup(k0, ReqContext("r2")))
         assert t2.get_stats()["ready_slots"] == 0
     finally:
         t2.shutdown()

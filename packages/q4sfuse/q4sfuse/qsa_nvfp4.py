@@ -35,7 +35,6 @@ Opt out with `Q4S_NVFP4_KV=0`.
 from __future__ import annotations
 
 import copy
-import fcntl
 import hashlib
 import json
 import logging
@@ -320,8 +319,6 @@ def nvfp4_ext() -> Any:
     if _EXT is not None:
         return _EXT
 
-    from torch.utils.cpp_extension import load
-
     here = os.path.dirname(os.path.abspath(__file__))
     csrc_dir = os.environ.get("Q4S_CSRC_DIR", os.path.join(here, "csrc"))
     src_path = os.path.join(csrc_dir, "q4s_qsa_nvfp4.cu")
@@ -334,7 +331,6 @@ def nvfp4_ext() -> Any:
     arch = (os.environ.get("Q4S_CUDA_ARCH", "70") or "70").strip()
     tag = f"qsa_nvfp4_sm{arch}_{src_hash}"
     build_dir = _default_build_dir(tag)
-    os.makedirs(build_dir, exist_ok=True)
     mod_name = f"q4sfuse_{tag}"
 
     flags = [
@@ -344,20 +340,15 @@ def nvfp4_ext() -> Any:
         "--use_fast_math",
     ]
 
-    # Guard concurrent TP4 worker builds with an exclusive file lock.
-    lock_path = os.path.join(build_dir, ".build.lock")
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            _EXT = load(
-                name=mod_name,
-                sources=[src_path],
-                build_directory=build_dir,
-                extra_cuda_cflags=flags,
-                verbose=False,
-            )
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    from .sm70_build import load_sm70_cuda_ext
+
+    _EXT = load_sm70_cuda_ext(
+        name=mod_name,
+        sources=[src_path],
+        build_dir=build_dir,
+        extra_cuda_cflags=flags,
+        verbose=False,
+    )
     return _EXT
 
 

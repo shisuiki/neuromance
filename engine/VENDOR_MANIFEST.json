@@ -1,0 +1,25 @@
+{
+  "project": "NEUROMANCE",
+  "vendored_from": "https://github.com/vllm-project/vllm",
+  "upstream_commit": "8ed3d748fb90d0b07d95bc55e99167490ef9c0e2",
+  "upstream_version": "0.35.0",
+  "vendored_date": "2026-12-19",
+  "license": "Apache-2.0",
+  "included_paths": [
+    "vllm",
+    "csrc",
+    "rust",
+    "cmake",
+    "requirements",
+    "CMakeLists.txt",
+    "setup.py",
+    "pyproject.toml",
+    "MANIFEST.in",
+    "LICENSE",
+    "rust-toolchain.toml"
+  ],
+  "cuda_target": "CUDA 13 + nbald/volta-forever (vf >= 0.1.7) + AOT sm_70 HMMA.884 cubins (nvcc 12.9)",
+  "neuromance_patches": [
+    "First-class NEUROMANCE platform integration (sm_70 AOT CUDA 12.9 build support under CUDA 13/vf, Honeycomb/NEUROMANCE KV offload tiers, Qwen4-35B-A3B Volta kernels & DFly2-KV speculator, Rust elastic router + vllm-frontend-rs)."
+  ]
+}

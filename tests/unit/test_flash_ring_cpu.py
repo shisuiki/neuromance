@@ -101,11 +101,55 @@ def _wait_jobs(tier: Any, expected_ids: set[int], timeout_s: float = 15.0) -> di
     return out
 
 
+def _make_job(
+    job_id: int,
+    keys: list[Any],
+    block_ids: np.ndarray,
+    is_promotion: bool,
+    req_context: Any,
+) -> Any:
+    """Create a JobMetadata (1Cat-vLLM v1.6.1 / stub) or TransferJob (vLLM 0.35+)."""
+    import vllm.v1.kv_offload.tiering.base as tbase
+
+    if hasattr(tbase, "JobMetadata"):
+        return tbase.JobMetadata(job_id, keys, block_ids, is_promotion, req_context)
+
+    class _InlineTransferJob(tbase.TransferJob):
+        def __init__(self) -> None:
+            super().__init__(job_id, req_context, is_promotion)
+            self._keys = list(keys)
+            self._chunk_ids = block_ids
+
+        def materialize(self) -> bool:
+            return True
+
+        @property
+        def keys(self) -> list[Any]:
+            return self._keys
+
+        @property
+        def chunk_ids(self) -> np.ndarray:
+            return self._chunk_ids
+
+    return _InlineTransferJob()
+
+
+def _is_hit(res: Any) -> bool:
+    if res is True:
+        return True
+    return getattr(res, "name", None) == "HIT"
+
+
+def _is_miss(res: Any) -> bool:
+    if res is False:
+        return True
+    return getattr(res, "name", None) == "MISS"
+
+
 def test_flash_ring_bounded_store_load_evict_and_restart(tmp_path: Path) -> None:
     _ensure_vllm_kv_offload_stub()
     from honeycomb_kv.flash_ring import HoneycombFlashRingTier
     from vllm.v1.kv_offload.base import ReqContext, make_offload_key
-    from vllm.v1.kv_offload.tiering.base import JobMetadata
 
     ring_dir = str(tmp_path / "ring")
     block_bytes = 64 * 1024
@@ -143,18 +187,18 @@ def test_flash_ring_bounded_store_load_evict_and_restart(tmp_path: Path) -> None
             buf[i] = rng.integers(0, 256, size=block_bytes, dtype=np.uint8)
             patterns[i] = buf[i].tobytes()
 
-        tier.submit_store(JobMetadata(1, keys, np.arange(4, dtype=np.int64), False, ctx))
+        tier.submit_store(_make_job(1, keys, np.arange(4, dtype=np.int64), False, ctx))
         assert _wait_jobs(tier, {1})[1] is True
-        assert all(tier.lookup(k, ctx) for k in keys)
+        assert all(_is_hit(tier.lookup(k, ctx)) for k in keys)
 
         # Deduplicated store writes zero new blocks
         stores_before = tier.get_stats()["stores"]
-        tier.submit_store(JobMetadata(2, keys[:2], np.arange(2, dtype=np.int64), False, ctx))
+        tier.submit_store(_make_job(2, keys[:2], np.arange(2, dtype=np.int64), False, ctx))
         assert _wait_jobs(tier, {2})[2] is True
         assert tier.get_stats()["stores"] == stores_before
 
         buf[4:8] = 0
-        tier.submit_load(JobMetadata(3, keys, np.arange(4, 8, dtype=np.int64), True, ctx))
+        tier.submit_load(_make_job(3, keys, np.arange(4, 8, dtype=np.int64), True, ctx))
         assert _wait_jobs(tier, {3})[3] is True
         for i in range(4):
             assert buf[4 + i].tobytes() == patterns[i]
@@ -165,10 +209,10 @@ def test_flash_ring_bounded_store_load_evict_and_restart(tmp_path: Path) -> None
         buf[9] = rng.integers(0, 256, size=block_bytes, dtype=np.uint8)
         p4, p5 = buf[8].tobytes(), buf[9].tobytes()
         tier.touch([keys[0]], ctx)
-        tier.submit_store(JobMetadata(4, new_keys, np.array([8, 9], dtype=np.int64), False, ctx))
+        tier.submit_store(_make_job(4, new_keys, np.array([8, 9], dtype=np.int64), False, ctx))
         assert _wait_jobs(tier, {4})[4] is True
         assert dat_path.stat().st_size == max_bytes
-        assert tier.lookup(new_keys[0], ctx) and tier.lookup(new_keys[1], ctx)
+        assert _is_hit(tier.lookup(new_keys[0], ctx)) and _is_hit(tier.lookup(new_keys[1], ctx))
         assert tier.get_stats()["evictions"] >= 2
     finally:
         tier.shutdown()
@@ -191,9 +235,9 @@ def test_flash_ring_bounded_store_load_evict_and_restart(tmp_path: Path) -> None
     )
     try:
         ctx2 = ReqContext(req_id="restart-test")
-        assert tier2.lookup(new_keys[0], ctx2) and tier2.lookup(new_keys[1], ctx2)
+        assert _is_hit(tier2.lookup(new_keys[0], ctx2)) and _is_hit(tier2.lookup(new_keys[1], ctx2))
         buf2[:2] = 0
-        tier2.submit_load(JobMetadata(10, new_keys, np.array([0, 1], dtype=np.int64), True, ctx2))
+        tier2.submit_load(_make_job(10, new_keys, np.array([0, 1], dtype=np.int64), True, ctx2))
         assert _wait_jobs(tier2, {10})[10] is True
         assert buf2[0].tobytes() == p4
         assert buf2[1].tobytes() == p5

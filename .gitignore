@@ -25,3 +25,6 @@ venv/
 *.ncu-rep
 .DS_Store
 router/target/
+engine/rust/target/
+engine/build/
+engine/vllm/_version.py

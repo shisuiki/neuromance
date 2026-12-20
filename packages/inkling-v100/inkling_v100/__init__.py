@@ -86,15 +86,16 @@ def _install_sm70_runtime_compat() -> None:
             if len(parts) >= 2 and (int(parts[0]), int(parts[1])) >= (12, 8):
                 orig_tg = getattr(_st, "try_graph_greedy_draft_rejection", None)
                 orig_cap = getattr(_st, "maybe_capture_sparse_target_graphs", None)
+                from .sm70_build import is_volta_device
                 if orig_tg is not None:
                     def _g_tg(model, rej, hidden, *a, **kw):
-                        if hidden.device.type == "cuda" and torch.cuda.get_device_capability(hidden.device) == (7, 0):
+                        if is_volta_device(hidden.device):
                             return None
                         return orig_tg(model, rej, hidden, *a, **kw)
                     _st.try_graph_greedy_draft_rejection = _g_tg
                 if orig_cap is not None:
                     def _g_cap(spec, *a, **kw):
-                        if spec.device.type == "cuda" and torch.cuda.get_device_capability(spec.device) == (7, 0):
+                        if is_volta_device(spec.device):
                             return None
                         return orig_cap(spec, *a, **kw)
                     _st.maybe_capture_sparse_target_graphs = _g_cap

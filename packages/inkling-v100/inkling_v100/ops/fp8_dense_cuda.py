@@ -11,7 +11,6 @@ from typing import Any
 
 import torch
 from safetensors import safe_open
-from torch.utils.cpp_extension import load as load_cpp_ext
 
 log = logging.getLogger(__name__)
 
@@ -78,34 +77,23 @@ def load_fp8_dense_ext(verbose: bool = False, force_rebuild: bool = False):
     global _EXT, _CFG_MAP
     if _EXT is not None and not force_rebuild:
         return _EXT
+    from ..sm70_build import load_sm70_cuda_ext
+
     pkg_dir = Path(__file__).resolve().parent.parent
     src = pkg_dir / "csrc" / "fp8_dense.cu"
-    build_dir = _ext_dir() / "fp8_dense"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    ext_name = "inkling_fp8_dense_sm70"
-    so_path = build_dir / f"{ext_name}.so"
-    rebuild = force_rebuild or os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= src.stat().st_mtime:
-        spec = importlib.util.spec_from_file_location(ext_name, str(so_path))
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _EXT = mod
-    else:
-        _ensure_cuda_in_path()
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-        _EXT = load_cpp_ext(
-            name=ext_name,
-            sources=[str(src)],
-            build_directory=str(build_dir),
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                "-gencode=arch=compute_70,code=sm_70",
-                "--use_fast_math",
-            ],
-            verbose=verbose,
-        )
+    _EXT = load_sm70_cuda_ext(
+        name="inkling_fp8_dense_sm70",
+        sources=[src],
+        build_dir=_ext_dir() / "fp8_dense",
+        extra_cuda_cflags=[
+            "-O3",
+            "-std=c++17",
+            "-gencode=arch=compute_70,code=sm_70",
+            "--use_fast_math",
+        ],
+        force_rebuild=force_rebuild,
+        verbose=verbose,
+    )
     _CFG_MAP = {}
     for idx, desc in enumerate(_EXT.fp8_dense_configs()):
         parts = desc.split(":", 2)

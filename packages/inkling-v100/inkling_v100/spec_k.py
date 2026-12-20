@@ -100,8 +100,11 @@ def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
         max_k = self.num_spec_tokens
         if max_k >= 1:
             k = k_for(len(scheduler_output.num_scheduled_tokens), max_k, cfg)
-            if len(self._spec_token_placeholders) != k:
-                self._spec_token_placeholders = (-1,) * k
+            if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
+                scheduler_output.num_spec_tokens_to_schedule = k
+            elif hasattr(self, "_spec_token_placeholders"):
+                if len(self._spec_token_placeholders) != k:
+                    self._spec_token_placeholders = (-1,) * k
         orig(self, scheduler_output)
 
     AsyncScheduler._update_after_schedule = _update_after_schedule
@@ -128,7 +131,7 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
         have = {
             d.num_tokens
             for d in descs
-            if d.uniform_token_count == q and d.attention_context_bucket is None
+            if d.uniform_token_count == q and getattr(d, "attention_context_bucket", None) is None
         }
         new = [
             CU.BatchExecutionDescriptor(
@@ -165,7 +168,15 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
         )
         max_k = sc.num_speculative_tokens if is_target_dfly2 else 0
         rng = k_ranges(cfg, max_k, self.max_num_reqs) if is_target_dfly2 else []
-        if is_target_dfly2:
+        if hasattr(self, "decode_max_reqs"):
+            if is_target_dfly2:
+                for k, _, hi in rng:
+                    q = k + 1
+                    if 1 <= q <= self.decode_query_len and hi > self.decode_max_reqs.get(q, 0):
+                        self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
+            orig(self)
+            return
+        if is_target_dfly2 and hasattr(self, "decode_query_lens"):
             for k, _, _ in rng:
                 q = k + 1
                 if 1 <= q <= self.decode_query_len and q not in self.decode_query_lens:

@@ -69,45 +69,22 @@ def load_ep4_route_ext(verbose: bool = False, force_rebuild: bool = False) -> Mo
     global _EXT
     if _EXT is not None and not force_rebuild:
         return _EXT
+    from ..sm70_build import load_sm70_cuda_ext
+
     csrc = _pkg_dir() / "csrc" / "ep4_route.cu"
-    ext_dir = _default_ext_dir()
-    ext_dir.mkdir(parents=True, exist_ok=True)
-    so_path = ext_dir / f"{_EXT_NAME}.so"
-
-    rebuild = force_rebuild or os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc.stat().st_mtime:
-        _EXT = _load_so(so_path)
-        return _EXT
-
-    _ensure_cuda_in_path()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-    from torch.utils.cpp_extension import load
-
-    # Build in an isolated subdir to avoid ninja races with parallel extension builds,
-    # then atomically stage the final .so directly under `_ext/inkling_ep4_route.so`.
-    build_dir = ext_dir / f"_build_{_EXT_NAME}"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    built_so = build_dir / f"{_EXT_NAME}.so"
-    if rebuild:
-        for p in (*build_dir.glob("*.o"), built_so, so_path):
-            if p.exists():
-                p.unlink()
-    load(
+    _EXT = load_sm70_cuda_ext(
         name=_EXT_NAME,
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
+        sources=[csrc],
+        build_dir=_default_ext_dir() / f"_build_{_EXT_NAME}",
         extra_cuda_cflags=[
             "-O3",
             "-gencode=arch=compute_70,code=sm_70",
             "-std=c++17",
             "--ptxas-options=-v",
         ],
+        force_rebuild=force_rebuild,
         verbose=verbose,
     )
-    tmp_so = ext_dir / f".{_EXT_NAME}.{os.getpid()}.tmp.so"
-    shutil.copy2(built_so, tmp_so)
-    os.replace(tmp_so, so_path)
-    _EXT = _load_so(so_path)
     return _EXT
 
 

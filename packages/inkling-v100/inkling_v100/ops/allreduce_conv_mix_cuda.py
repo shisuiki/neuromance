@@ -48,40 +48,22 @@ def load_ar_conv_mix_ext(verbose: bool = False, force_rebuild: bool = False) -> 
     if _EXT is not None and not force_rebuild:
         return _EXT
 
+    from ..sm70_build import load_sm70_cuda_ext
+
     csrc = _pkg_dir() / "csrc" / "all_reduce_conv_mix.cu"
-    ext_dir = _default_ext_dir()
-    ext_dir.mkdir(parents=True, exist_ok=True)
-    so_path = ext_dir / f"{_EXT_NAME}.so"
-
-    rebuild = force_rebuild or os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc.stat().st_mtime:
-        spec = importlib.util.spec_from_file_location(_EXT_NAME, str(so_path))
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _EXT = mod
-        return _EXT
-
-    _ensure_cuda_in_path()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-    from torch.utils.cpp_extension import load
-
-    if rebuild and so_path.exists():
-        so_path.unlink()
-
-    mod = load(
+    _EXT = load_sm70_cuda_ext(
         name=_EXT_NAME,
-        sources=[str(csrc)],
-        build_directory=str(ext_dir),
+        sources=[csrc],
+        build_dir=_default_ext_dir() / _EXT_NAME,
         extra_cuda_cflags=[
             "-O3",
             "-gencode=arch=compute_70,code=sm_70",
             "-std=c++17",
             "--ptxas-options=-v",
         ],
+        force_rebuild=force_rebuild,
         verbose=verbose,
     )
-    _EXT = mod
     return _EXT
 
 

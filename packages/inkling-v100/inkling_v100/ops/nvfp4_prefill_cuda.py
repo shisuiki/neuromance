@@ -61,33 +61,13 @@ def load_nvfp4_prefill_ext(verbose: bool = False, force_rebuild: bool = False) -
     if _EXT is not None and not force_rebuild:
         return _EXT
 
+    from ..sm70_build import load_sm70_cuda_ext
+
     csrc = _pkg_dir() / "csrc" / "nvfp4_prefill_moe.cu"
-    build_dir = _default_ext_dir()
-    build_dir.mkdir(parents=True, exist_ok=True)
-    so_path = build_dir / f"{_EXT_NAME}.so"
-
-    rebuild = force_rebuild or os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc.stat().st_mtime:
-        spec = importlib.util.spec_from_file_location(_EXT_NAME, str(so_path))
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _EXT = mod
-        return _EXT
-
-    _ensure_cuda_in_path()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-    from torch.utils.cpp_extension import load
-
-    if rebuild:
-        for stale in (so_path, build_dir / "nvfp4_prefill_moe.cuda.o"):
-            if stale.exists():
-                stale.unlink()
-
-    _EXT = load(
+    _EXT = load_sm70_cuda_ext(
         name=_EXT_NAME,
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
+        sources=[csrc],
+        build_dir=_default_ext_dir(),
         extra_cuda_cflags=[
             "-O3",
             "-gencode=arch=compute_70,code=sm_70",
@@ -95,6 +75,7 @@ def load_nvfp4_prefill_ext(verbose: bool = False, force_rebuild: bool = False) -
             "--ptxas-options=-v",
         ],
         extra_cflags=["-O3", "-std=c++17"],
+        force_rebuild=force_rebuild,
         verbose=verbose,
     )
     return _EXT

@@ -34,34 +34,19 @@ def load_attn_rel_pf_ext(verbose: bool = False) -> Any:
     if _EXT is not None:
         return _EXT
 
+    from ..sm70_build import load_sm70_cuda_ext
+
     csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_pf.cu"
-    build_dir = _ext_dir() / "attn_rel_pf"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    so_path = build_dir / "inkling_attn_rel_pf.so"
-
-    rebuild = os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc_path.stat().st_mtime:
-        spec = importlib.util.spec_from_file_location("inkling_attn_rel_pf", str(so_path))
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _EXT = mod
-        return _EXT
-
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-    from torch.utils.cpp_extension import load
-
-    cuda_flags = [
-        "-O3",
-        "-gencode=arch=compute_70,code=sm_70",
-        "-std=c++17",
-        "--ptxas-options=-v",
-    ]
-    _EXT = load(
+    _EXT = load_sm70_cuda_ext(
         name="inkling_attn_rel_pf",
-        sources=[str(csrc_path)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=cuda_flags,
+        sources=[csrc_path],
+        build_dir=_ext_dir() / "attn_rel_pf",
+        extra_cuda_cflags=[
+            "-O3",
+            "-gencode=arch=compute_70,code=sm_70",
+            "-std=c++17",
+            "--ptxas-options=-v",
+        ],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=verbose,
     )

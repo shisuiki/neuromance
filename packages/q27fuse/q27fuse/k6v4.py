@@ -83,15 +83,14 @@ def _k6v4_csrc() -> str:
 def k6v4_ext():
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
         from .ops import default_build_dir
+        from .sm70_build import load_sm70_cuda_ext
         bdir = os.environ.get("Q27_K6V4_BUILD", "").strip() or default_build_dir("_k6v4")
-        os.makedirs(bdir, exist_ok=True)
-        _EXT = load(
+        _EXT = load_sm70_cuda_ext(
             name="q27_attn_k6v4_mq",
             sources=[_k6v4_csrc()],
-            build_directory=bdir,
-            extra_cuda_cflags=["-O3", "-arch=sm_70", "-std=c++17", "--use_fast_math", "--ptxas-options=-v"],
+            build_dir=bdir,
+            extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17", "--use_fast_math", "--ptxas-options=-v"],
             verbose=False,
         )
     return _EXT

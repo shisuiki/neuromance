@@ -77,61 +77,24 @@ def load_ep4_moe_fused_ext(verbose: bool = False, force_rebuild: bool = False) -
     if _EXT is not None and not force_rebuild:
         return _EXT
 
+    from ..sm70_build import load_sm70_cuda_ext
+
     csrc = _pkg_dir() / "csrc" / "ep4_moe_fused.cu"
-    ext_dir = _default_ext_dir()
-    ext_dir.mkdir(parents=True, exist_ok=True)
-    so_path = ext_dir / f"{_EXT_NAME}.so"
-
-    rebuild = force_rebuild or os.environ.get("INKLING_REBUILD_EXT") == "1"
-    if not rebuild and so_path.exists() and so_path.stat().st_mtime >= csrc.stat().st_mtime:
-        _EXT = _load_so(so_path)
-        return _EXT
-
-    lock_path = ext_dir / f".{_EXT_NAME}.lock"
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            # Re-check after acquiring lock so concurrent EP=4 ranks build at most once.
-            if (
-                not rebuild
-                and so_path.exists()
-                and so_path.stat().st_mtime >= csrc.stat().st_mtime
-            ):
-                _EXT = _load_so(so_path)
-                return _EXT
-
-            _ensure_cuda_in_path()
-            os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
-            from torch.utils.cpp_extension import load
-
-            build_dir = ext_dir / f"_build_{_EXT_NAME}"
-            build_dir.mkdir(parents=True, exist_ok=True)
-            built_so = build_dir / f"{_EXT_NAME}.so"
-            if rebuild:
-                for p in (*build_dir.glob("*.o"), built_so, so_path):
-                    if p.exists():
-                        p.unlink()
-
-            load(
-                name=_EXT_NAME,
-                sources=[str(csrc)],
-                build_directory=str(build_dir),
-                extra_cuda_cflags=[
-                    "-O3",
-                    "-gencode=arch=compute_70,code=sm_70",
-                    "-std=c++17",
-                    "--ptxas-options=-v",
-                ],
-                extra_cflags=["-O3", "-std=c++17"],
-                verbose=verbose,
-            )
-            tmp_so = ext_dir / f".{_EXT_NAME}.{os.getpid()}.tmp.so"
-            shutil.copy2(built_so, tmp_so)
-            os.replace(tmp_so, so_path)
-            _EXT = _load_so(so_path)
-            return _EXT
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    _EXT = load_sm70_cuda_ext(
+        name=_EXT_NAME,
+        sources=[csrc],
+        build_dir=_default_ext_dir() / f"_build_{_EXT_NAME}",
+        extra_cuda_cflags=[
+            "-O3",
+            "-gencode=arch=compute_70,code=sm_70",
+            "-std=c++17",
+            "--ptxas-options=-v",
+        ],
+        extra_cflags=["-O3", "-std=c++17"],
+        force_rebuild=force_rebuild,
+        verbose=verbose,
+    )
+    return _EXT
 
 
 def _device_index(device: torch.device | str | int | None) -> tuple[torch.device, int]:
@@ -146,8 +109,9 @@ def _is_device_supported(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     ok = _DEVICE_OK.get(idx)
     if ok is None:
-        props = torch.cuda.get_device_properties(idx)
-        ok = (props.major == 7 and props.minor == 0 and props.multi_processor_count >= _MIN_SMS)
+        from ..sm70_build import is_volta_sm_at_least
+
+        ok = is_volta_sm_at_least(_MIN_SMS, idx)
         _DEVICE_OK[idx] = ok
     return ok
 

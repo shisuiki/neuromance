@@ -42,14 +42,17 @@ def ext():
         from . import ops
         defs = os.environ.get("Q27_GDNV_DEFS", "")      # bench variants only (e.g. -DGDNV_TOKEN_UNROLL=0)
         if defs:
-            from torch.utils.cpp_extension import load
+            from .sm70_build import load_sm70_cuda_ext
             here = os.path.dirname(os.path.abspath(__file__))
             tag = "".join(ch for ch in defs if ch.isalnum())[-24:]
             build = ops.default_build_dir("_gdnv_" + tag)
-            os.makedirs(build, exist_ok=True)
-            _E = load(name="q27fuse_gdnv_" + tag, sources=[os.path.join(here, "csrc", "gdn_verify.cu")],
-                      build_directory=build, extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70",
-                                                                "-std=c++17", "--use_fast_math"] + defs.split())
+            _E = load_sm70_cuda_ext(
+                name="q27fuse_gdnv_" + tag,
+                sources=[os.path.join(here, "csrc", "gdn_verify.cu")],
+                build_dir=build,
+                extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17", "--use_fast_math"]
+                + defs.split(),
+            )
         else:
             _E = ops._load("q27fuse_gdnv", "gdn_verify.cu", "_gdnv")
     return _E

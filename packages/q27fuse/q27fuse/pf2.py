@@ -82,15 +82,19 @@ def _full_residual(weight) -> bool:
 def arn_ext():
     global _AX
     if _AX is None:
-        from torch.utils.cpp_extension import load
         from .ops import default_build_dir
+        from .sm70_build import load_sm70_cuda_ext
         here = os.path.dirname(os.path.abspath(__file__))
         csrc = os.environ.get("Q27_CSRC_DIR", os.path.join(here, "csrc"))
         build = default_build_dir("_arn")
-        os.makedirs(build, exist_ok=True)
         flags = ["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17"]
-        _AX = load(name="q27fuse_arn", sources=[os.path.join(csrc, "arn.cu")],
-                   build_directory=build, extra_cuda_cflags=flags, verbose=False)
+        _AX = load_sm70_cuda_ext(
+            name="q27fuse_arn",
+            sources=[os.path.join(csrc, "arn.cu")],
+            build_dir=build,
+            extra_cuda_cflags=flags,
+            verbose=False,
+        )
     return _AX
 
 

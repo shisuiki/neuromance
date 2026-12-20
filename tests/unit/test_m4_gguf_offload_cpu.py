@@ -111,9 +111,18 @@ def test_gguf_head_tiling_layout_roundtrip_and_tp4_sharding() -> None:
     assert torch.equal(x_restored, x)
 
     # Dot product invariance: x_gguf @ w_gguf.T == x @ w_vllm.T
-    w_gguf = torch.randn(16, 4096, dtype=torch.float32)
+    # Use float64 with deterministic unit-scale inputs so BLAS reduction-order
+    # differences across Apple Accelerate and x86 MKL/OpenBLAS cannot dominate.
+    gen = torch.Generator().manual_seed(0)
+    x_dot = torch.randn(2, 4096, generator=gen, dtype=torch.float64)
+    w_gguf = torch.randn(16, 4096, generator=gen, dtype=torch.float64)
     w_vllm = layout.weight_to_vllm(w_gguf, dim=1)
-    assert torch.allclose(x_gguf @ w_gguf.T, x @ w_vllm.T, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(
+        layout.input_to_gguf(x_dot) @ w_gguf.T,
+        x_dot @ w_vllm.T,
+        atol=1e-10,
+        rtol=1e-10,
+    )
 
     # TP4 shard_weight selects each rank's 2 groups across all 4 head tiles (Q8_0 block_size=32)
     # 8 groups * 4 heads_per_group = 32 head-groups; 128 cols per head -> packed dim = 4096 bytes

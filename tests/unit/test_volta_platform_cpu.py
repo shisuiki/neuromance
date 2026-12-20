@@ -272,24 +272,38 @@ def test_q4sfuse_sm70_build_vf_detection(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.delenv("NEUROMANCE_FORCE_VOLTA", raising=False)
 
-    # Spoofed vf 0.1.7 (7.5) on physical V100-SXM2-16GB (80 SMs)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _i=0: _Props(7, 5, "Tesla V100-SXM2-16GB", 80),
-    )
-    assert sb.is_volta_device(0) is True
-    assert sb.is_volta_sm_at_least(80, 0) is True
-    assert sb.is_volta_sm_at_least(108, 0) is False
+    def _clear_volta_cache() -> None:
+        try:
+            from vllm.platforms import volta as _vllm_volta
 
-    # Non-Volta RTX 4090
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _i=0: _Props(8, 9, "NVIDIA GeForce RTX 4090", 128),
-    )
-    assert sb.is_volta_device(0) is False
-    assert sb.is_volta_sm_at_least(80, 0) is False
+            _vllm_volta.is_volta_gpu.cache_clear()
+        except Exception:
+            pass
+
+    def _set_fake_gpu(major: int, minor: int, name: str, sms: int) -> None:
+        _clear_volta_cache()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _i=0: _Props(major, minor, name, sms),
+        )
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _i=0: (major, minor))
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: name)
+
+    try:
+        # Spoofed vf 0.1.7 (7.5) on physical V100-SXM2-16GB (80 SMs)
+        _set_fake_gpu(7, 5, "Tesla V100-SXM2-16GB", 80)
+        assert sb.is_volta_device(0) is True
+        assert sb.is_volta_sm_at_least(80, 0) is True
+        assert sb.is_volta_sm_at_least(108, 0) is False
+
+        # Non-Volta RTX 4090
+        _set_fake_gpu(8, 9, "NVIDIA GeForce RTX 4090", 128)
+        assert sb.is_volta_device(0) is False
+        assert sb.is_volta_sm_at_least(80, 0) is False
+    finally:
+        _clear_volta_cache()
 
 

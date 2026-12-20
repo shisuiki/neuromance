@@ -849,12 +849,22 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 B,
             )
 
+    def _clear_graphs(self) -> None:
+        """Drop stale profiling CUDA graphs when KV caches are re-bound (vLLM 0.35+)."""
+        if getattr(self, "_graphs", None):
+            self._graphs.clear()
+        self._capture_counts = []
+        self._capture_counts_by_k = {}
+        self._graph_pool = None
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode, capture_context=None) -> None:
+        self._clear_graphs()
         self._cudagraph_mode = cudagraph_mode
         self._capture_context = capture_context
 
     def set_attn(self, model_state, kv_cache_config, block_tables, *extra) -> None:
         del extra
+        self._clear_graphs()
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.block_tables = block_tables
@@ -1389,6 +1399,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
 
     def capture(self, captured_attn_states=None) -> None:
         del captured_attn_states
+        self._clear_graphs()
         self._ensure_ready()
         if not self._use_graphs or self._cudagraph_mode == CUDAGraphMode.NONE:
             return

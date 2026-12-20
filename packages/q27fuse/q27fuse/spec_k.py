@@ -84,8 +84,11 @@ def _patch_scheduler(cfg):
         K = self.num_spec_tokens
         if K >= 1:
             k = k_for(len(scheduler_output.num_scheduled_tokens), K, cfg)
-            if len(self._spec_token_placeholders) != k:
-                self._spec_token_placeholders = (-1,) * k
+            if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
+                scheduler_output.num_spec_tokens_to_schedule = k
+            elif hasattr(self, "_spec_token_placeholders"):
+                if len(self._spec_token_placeholders) != k:
+                    self._spec_token_placeholders = (-1,) * k
         orig(self, scheduler_output)
 
     AsyncScheduler._update_after_schedule = _update_after_schedule
@@ -132,7 +135,7 @@ def _patch_graphs(cfg):
         """FULL uniform-decode descriptors of q tokens per request for these request counts, where missing; batches of
         q-token requests between two such sizes pad up to the next one"""
         descs = self._capture_descs.setdefault(mode, [])
-        have = {d.num_tokens for d in descs if d.uniform_token_count == q and d.attention_context_bucket is None}
+        have = {d.num_tokens for d in descs if d.uniform_token_count == q and getattr(d, "attention_context_bucket", None) is None}
         new = [CU.BatchExecutionDescriptor(cg_mode=mode, num_tokens=q * b, num_reqs=b, uniform_token_count=q)
                for b in reqs if q * b not in have]
         if not new:
@@ -158,7 +161,15 @@ def _patch_graphs(cfg):
         K = sc.num_speculative_tokens if is_spec else 0
         rng = ranges(cfg, K, self.max_num_reqs) if is_spec else []
         verifier = is_spec and isinstance(self, CU.ModelCudaGraphManager) and self.decode_query_len == K + 1
-        if verifier:
+        if hasattr(self, "decode_max_reqs"):
+            if verifier:
+                for k, _, hi in rng:
+                    q = k + 1
+                    if 1 <= q <= self.decode_query_len and hi > self.decode_max_reqs.get(q, 0):
+                        self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
+            orig(self)
+            return
+        if verifier and hasattr(self, "decode_query_lens"):
             for k, _, _ in rng:
                 if 1 < k + 1 < self.decode_query_len and (k + 1) not in self.decode_query_lens:
                     self.decode_query_lens = (*self.decode_query_lens, k + 1)

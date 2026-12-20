@@ -17,15 +17,20 @@ def default_build_dir(suffix: str = "") -> str:
 
 
 def _load(name: str, src: str, suffix: str, ldflags=(), std17=True):
-    """Build (once, into $Q27_FUSE_BUILD<suffix>) and import csrc/<src>."""
-    from torch.utils.cpp_extension import load
+    """Build (once, into $Q27_FUSE_BUILD<suffix>/<abi>) and import csrc/<src>."""
+    from .sm70_build import load_sm70_cuda_ext
     here = os.path.dirname(os.path.abspath(__file__))
     build = default_build_dir(suffix)
-    os.makedirs(build, exist_ok=True)
     flags = ["-O3", "-gencode=arch=compute_70,code=sm_70"] + (["-std=c++17"] if std17 else []) + ["--use_fast_math"]
     csrc = os.environ.get("Q27_CSRC_DIR", os.path.join(here, "csrc"))
-    return load(name=name, sources=[os.path.join(csrc, src)], build_directory=build, extra_cuda_cflags=flags,
-                extra_ldflags=list(ldflags), verbose=False)
+    return load_sm70_cuda_ext(
+        name=name,
+        sources=[os.path.join(csrc, src)],
+        build_dir=build,
+        extra_cuda_cflags=flags,
+        extra_ldflags=list(ldflags) if ldflags else None,
+        verbose=False,
+    )
 
 
 # ------------------------------------------------------------------------------------------------ GDN glue (gdn_glue.cu)

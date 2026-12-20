@@ -80,14 +80,19 @@ def _spf_csrc(cu_name: str) -> str:
 
 
 def _load_spf(name: str, cu_name: str, suffix: str, fast_math: bool = True):
-    from torch.utils.cpp_extension import load
+    from .sm70_build import load_sm70_cuda_ext
     src = _spf_csrc(cu_name)
     bdir = _spf_build_root() + suffix
-    os.makedirs(bdir, exist_ok=True)
     flags = ["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17"]
     if fast_math:
         flags.append("--use_fast_math")
-    return load(name=name, sources=[src], build_directory=bdir, extra_cuda_cflags=flags, verbose=False)
+    return load_sm70_cuda_ext(
+        name=name,
+        sources=[src],
+        build_dir=bdir,
+        extra_cuda_cflags=flags,
+        verbose=False,
+    )
 
 
 def mlp_short_ext():

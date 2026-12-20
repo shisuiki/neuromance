@@ -241,15 +241,14 @@ def _ts_csrc() -> str:
 def ts_qjl2_ext():
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
         from .ops import default_build_dir
+        from .sm70_build import load_sm70_cuda_ext
         bdir = os.environ.get("Q27_TS_QJL2_BUILD", "").strip() or default_build_dir("_ts_qjl2")
-        os.makedirs(bdir, exist_ok=True)
-        _EXT = load(
+        _EXT = load_sm70_cuda_ext(
             name="q27_attn_ts_qjl2_mq",
             sources=[_ts_csrc()],
-            build_directory=bdir,
-            extra_cuda_cflags=["-O3", "-arch=sm_70", "-std=c++17", "--use_fast_math", "--ptxas-options=-v"],
+            build_dir=bdir,
+            extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17", "--use_fast_math", "--ptxas-options=-v"],
             verbose=False,
         )
     return _EXT

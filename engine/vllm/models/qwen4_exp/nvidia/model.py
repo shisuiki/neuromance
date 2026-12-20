@@ -663,7 +663,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 if not hasattr(layer.self_attn, "o_proj"):
                     return
             mlp = layer.mlp
-            if getattr(mlp, "_q4s_ep4_active", False):
+            if getattr(mlp, "_q4s_ep4_active", False) or getattr(
+                mlp, "_q4s_ep4_gguf_active", False
+            ):
                 continue
             if not isinstance(mlp, Qwen4ExpSparseMoeBlock) or getattr(
                 mlp, "replicate_shared_expert", False
@@ -691,7 +693,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             elif layer.layer_type == "indexed_attention":
                 layer.self_attn.o_proj.reduce_results = False
             mlp = layer.mlp
-            if getattr(mlp, "_q4s_ep4_active", False):
+            if getattr(mlp, "_q4s_ep4_active", False) or getattr(
+                mlp, "_q4s_ep4_gguf_active", False
+            ):
                 mlp._sm70_partial_output = True
             else:
                 mlp.experts.moe_config.skip_final_all_reduce = True

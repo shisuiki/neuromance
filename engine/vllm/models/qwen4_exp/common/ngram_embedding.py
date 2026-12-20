@@ -221,6 +221,8 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             )
         if quant_config is None:
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        if getattr(quant_config, "get_name", lambda: None)() == "gguf":
+            return Qwen4ExpPLEGGUFEmbeddingMethod()
         if isinstance(quant_config, ModelOptQuantConfigBase):
             if quant_config.is_layer_excluded(prefix):
                 return Qwen4ExpPLEUnquantizedEmbeddingMethod()
@@ -638,6 +640,213 @@ def _lookup_nvfp4_ple_embedding_kernel(
     tl.store(output_ptr + row * embedding_dim + offsets, values, mask=in_row)
 
 
+class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
+    """Packed GGUF PLE embedding (Q8_0 SM70 UVA fastpath + general GGML fallback)."""
+
+    supports_pre_processed_weights: bool = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._source_type: int | None = None
+        self._storage_dim: int = 0
+
+    def create_weights(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, extra_weight_attrs
+        self._embedding_dim = input_size_per_partition
+        self._local_rows = sum(output_partition_sizes)
+        self._output_dtype = params_dtype
+
+        # Non-parameter buffer placeholder until qweight_type & qweight arrive
+        # (keeps named_parameters() limited to qweight_type & qweight for AutoWeightsLoader).
+        layer.register_buffer(
+            "weight",
+            torch.empty((0, 0), dtype=torch.uint8, device="cpu"),
+            persistent=False,
+        )
+
+        qweight_type = nn.Parameter(
+            torch.zeros(1, dtype=torch.uint8, device="cpu"),
+            requires_grad=False,
+        )
+        set_weight_attrs(
+            qweight_type,
+            {
+                "is_gguf_weight_type": True,
+                "weight_type": 0,
+                "weight_loader": lambda p, w: self._load_qweight_type(layer, p, w),
+            },
+        )
+        layer.register_parameter("qweight_type", qweight_type)
+
+        qweight = nn.Parameter(
+            torch.empty((0, 0), dtype=torch.uint8, device="cpu"),
+            requires_grad=False,
+        )
+        set_weight_attrs(
+            qweight,
+            {
+                "is_gguf_weight": True,
+                "weight_loader": lambda p, w: self._load_qweight(layer, p, w),
+            },
+        )
+        layer.register_parameter("qweight", qweight)
+
+    def _load_qweight_type(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+    ) -> None:
+        del layer
+        self._source_type = int(loaded_weight.reshape(()).item())
+        param.weight_type = self._source_type
+        param.data.fill_(self._source_type)
+
+    def _load_qweight(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+    ) -> None:
+        del param
+        if self._source_type is None:
+            raise ValueError("GGUF PLE qweight arrived before qweight_type")
+        from vllm.transformers_utils.gguf_tensor_reader import quant_size
+
+        block, size = quant_size(self._source_type)
+        if self._embedding_dim % block:
+            raise ValueError(
+                f"GGUF PLE embedding_dim={self._embedding_dim} not divisible by block={block}"
+            )
+        self._storage_dim = self._embedding_dim // block * size
+        data = loaded_weight.detach().view(torch.uint8).reshape(loaded_weight.shape[0], -1)
+        if data.shape[1] != self._storage_dim:
+            raise ValueError(
+                f"GGUF PLE packed width {data.shape[1]} != expected {self._storage_dim}"
+            )
+        start = layer.shard_indices.org_vocab_start_index
+        end = layer.shard_indices.org_vocab_end_index
+        local_src = data[start:end]
+        table = layer.allocate_embedding_weight(
+            self._local_rows, self._storage_dim, torch.uint8
+        )
+        table[: local_src.shape[0]].copy_(local_src)
+        if local_src.shape[0] < self._local_rows:
+            table[local_src.shape[0] :].zero_()
+        layer.register_buffer("weight", table, persistent=False)
+        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding) and table.numel() > 0:
+            layer._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                layer.weight
+            )
+        logger.info(
+            "Loaded GGUF PLE table (type=%d, rows=%d, %d B/row, %.2f GiB, pinned=%s)",
+            self._source_type,
+            self._local_rows,
+            self._storage_dim,
+            (self._local_rows * self._storage_dim) / (1 << 30),
+            layer.weight.is_pinned(),
+        )
+
+    def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
+        return layer.params_dtype
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
+            if layer.weight.numel() == 0:
+                raise ValueError("GGUF PLE table was not loaded")
+            if getattr(layer, "_uva_weight", None) is None:
+                layer._uva_weight = (
+                    current_platform.get_accelerator_view_from_cpu_tensor(layer.weight)
+                )
+        super().process_weights_after_loading(layer)
+
+    def _decode_packet(self, packet: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+        if self._source_type in (0, 1, 30):
+            dtype = {0: torch.float32, 1: torch.float16, 30: torch.bfloat16}[
+                self._source_type
+            ]
+            return packet.view(dtype).to(output_dtype)
+        from vllm.model_executor.layers.quantization.gguf import dequantize_gguf_rows
+
+        return dequantize_gguf_rows(
+            packet, self._source_type, self._embedding_dim, output_dtype
+        )
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        flat_ids = input_.reshape(-1).long()
+        packet = torch.index_select(layer.weight, 0, flat_ids)
+        decoded = self._decode_packet(packet, layer.params_dtype)
+        return decoded.view(*input_.shape, self._embedding_dim)
+
+    def lookup_from_pinned(
+        self,
+        layer: "Qwen4ExpPLEPinnedHostEmbedding",
+        ids: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        if ids.numel() == 0:
+            return
+        start = layer.shard_indices.org_vocab_start_index
+        end = layer.shard_indices.org_vocab_end_index
+        out_flat = output.reshape(-1, self._embedding_dim)
+
+        # Native SM70 zero-spill UVA Q8_0 gather (q4sfuse.ple_bf16) when available.
+        if self._source_type == 8 and output.is_cuda and output.dtype == torch.float16:
+            try:
+                from q4sfuse import ple_bf16 as _ple_uva
+
+                ext = _ple_uva.load_ple_uva_ext()
+                owned = (ids >= start) & (ids < end)
+                local_ids = torch.where(owned, ids - start, 0).contiguous()
+                out_of_range_mask = (~owned).contiguous()
+                ext.ple_uva_gather_ex(
+                    int(layer._uva_weight.data_ptr()),
+                    local_ids,
+                    out_flat,
+                    _ple_uva.MODE_Q8_0,
+                    out_of_range_mask,
+                    _ple_uva.ple_aux_sms(),
+                    _ple_uva.uva_aux_smem_bytes(),
+                )
+                return
+            except Exception:
+                pass
+
+        packet = torch.empty(
+            (ids.numel(), self._storage_dim), dtype=torch.uint8, device=ids.device
+        )
+        _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
+            layer._uva_weight,
+            ids,
+            packet,
+            self._storage_dim,
+            start,
+            end,
+            BLOCK_D=triton.next_power_of_2(self._storage_dim),
+        )
+        decoded = self._decode_packet(packet, output.dtype)
+        owned = (ids >= start) & (ids < end)
+        out_flat.copy_(torch.where(owned.unsqueeze(-1), decoded, 0))
+
+    def dequantize(
+        self,
+        layer: nn.Module,
+        embeddings: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del layer
+        return embeddings.to(output_dtype)
+
+
 class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table allocated on the active model device."""
 
@@ -788,10 +997,12 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=reduce_results,
         )
-        if not self.weight.is_meta:
+        if not self.weight.is_meta and self.weight.numel() > 0:
             self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
                 self.weight
             )
+        else:
+            self._uva_weight = None
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()

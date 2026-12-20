@@ -234,6 +234,41 @@ async fn model_without_tokenizer_resolves_with_tokenizer_and_config_sources() {
 }
 
 #[tokio::test]
+async fn local_gguf_file_resolves_with_tokenizer_and_hf_config_preprocessor() {
+    let model_dir = tempdir().unwrap();
+    let gguf_file = model_dir.path().join("model-00001-of-00002.gguf");
+    fs::write(&gguf_file, "").unwrap();
+    let hf_cfg = tempdir().unwrap();
+    fs::write(hf_cfg.path().join("tokenizer.json"), "{}").unwrap();
+    fs::write(hf_cfg.path().join("config.json"), "{}").unwrap();
+    fs::write(hf_cfg.path().join("preprocessor_config.json"), "{}").unwrap();
+    fs::write(hf_cfg.path().join("processor_config.json"), "{}").unwrap();
+
+    let files = ResolvedModelFiles::from_sources(&ModelFileSources {
+        model: source(&gguf_file, None),
+        tokenizer: Some(source(hf_cfg.path(), None)),
+        hf_config: Some(source(hf_cfg.path(), None)),
+        skip_tokenizer_init: false,
+        hf_token: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        files.tokenizer.unwrap().path(),
+        hf_cfg.path().join("tokenizer.json")
+    );
+    assert_eq!(files.config_path, Some(hf_cfg.path().join("config.json")));
+    assert_eq!(
+        files.preprocessor_config_path,
+        Some(hf_cfg.path().join("preprocessor_config.json"))
+    );
+    assert_eq!(
+        files.processor_config_path,
+        Some(hf_cfg.path().join("processor_config.json"))
+    );
+}
+
+#[tokio::test]
 async fn only_explicit_config_source_requires_config_json() {
     let model = tempdir().unwrap();
     fs::write(model.path().join("tokenizer.json"), "{}").unwrap();

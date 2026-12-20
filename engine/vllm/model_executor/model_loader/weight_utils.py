@@ -319,33 +319,11 @@ def get_quant_config(
                 )
         return quant_cls(args=online_args)
 
-    model_name_or_path = (
-        maybe_download_from_modelscope(
-            model_config.model,
-            revision=model_config.revision,
-            download_dir=load_config.download_dir,
-            allow_patterns=["*.json"],
-        )
-        or model_config.model
-    )
-    is_local = os.path.isdir(model_name_or_path)
-    if not is_local:
-        # Download the config files.
-        with get_lock(model_config.model, load_config.download_dir):
-            hf_folder = hf_api().snapshot_download(
-                model_config.model,
-                revision=model_config.revision,
-                allow_patterns="*.json",
-                cache_dir=load_config.download_dir,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-                tqdm_class=DisabledTqdm,
-            )
-    else:
-        hf_folder = model_name_or_path
-
     possible_config_filenames = quant_cls.get_config_filenames()
 
-    # If the quantization config is not found, use the default config.
+    # If the quantization config has no checkpoint config filenames (e.g. GGUF
+    # or online quantization shorthands), avoid unnecessary HF Hub lookups —
+    # especially since local GGUF paths are files rather than repo IDs.
     if not possible_config_filenames:
         if model_config.quantization == "fp8":
             logger.warning_once(
@@ -366,6 +344,32 @@ def get_quant_config(
                 return quant_cls(args=args)
             return OnlineQuantizationConfig(args=args)
         return maybe_compose_online_quantization(quant_cls())
+
+    model_name_or_path = (
+        maybe_download_from_modelscope(
+            model_config.model,
+            revision=model_config.revision,
+            download_dir=load_config.download_dir,
+            allow_patterns=["*.json"],
+        )
+        or model_config.model
+    )
+    is_local = os.path.isdir(model_name_or_path)
+    if not is_local and os.path.isfile(model_name_or_path):
+        hf_folder = os.path.dirname(model_name_or_path) or "."
+    elif not is_local:
+        # Download the config files.
+        with get_lock(model_config.model, load_config.download_dir):
+            hf_folder = hf_api().snapshot_download(
+                model_config.model,
+                revision=model_config.revision,
+                allow_patterns="*.json",
+                cache_dir=load_config.download_dir,
+                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                tqdm_class=DisabledTqdm,
+            )
+    else:
+        hf_folder = model_name_or_path
 
     config_files = glob.glob(os.path.join(hf_folder, "*.json"))
 
@@ -2038,3 +2042,119 @@ def remap_moe_expert_weights(
     for name, weight in weights:
         remapped_name = maybe_remap_moe_expert_param_name(name, params_dict)
         yield (remapped_name, weight)
+
+
+def download_gguf(
+    repo_id: str,
+    quant_type: str,
+    cache_dir: str | None = None,
+    revision: str | None = None,
+    ignore_patterns: str | list[str] | None = None,
+) -> str:
+    allow_patterns = [
+        f"*-{quant_type}.gguf",
+        f"*-{quant_type}-*.gguf",
+        f"*/*-{quant_type}.gguf",
+        f"*/*-{quant_type}-*.gguf",
+    ]
+    folder = download_weights_from_hf(
+        model_name_or_path=repo_id,
+        cache_dir=cache_dir,
+        allow_patterns=allow_patterns,
+        revision=revision,
+        ignore_patterns=ignore_patterns,
+    )
+    local_files = []
+    for pattern in allow_patterns:
+        local_files.extend(glob.glob(os.path.join(folder, pattern)))
+    if not local_files:
+        raise ValueError(
+            f"Downloaded GGUF files not found in {folder} for quant_type {quant_type}"
+        )
+    local_files.sort(key=lambda x: (x.count("-"), x))
+    return local_files[0]
+
+
+def get_gguf_extra_tensor_names(
+    gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
+) -> list[str]:
+    from vllm.transformers_utils.gguf_tensor_reader import GGUFReader
+
+    reader = GGUFReader(gguf_file)
+    expected_gguf_keys = set(gguf_to_hf_name_map.keys())
+    exact_gguf_keys = {tensor.name for tensor in reader.tensors}
+    extra_keys = expected_gguf_keys - exact_gguf_keys
+    return [gguf_to_hf_name_map[key] for key in extra_keys]
+
+
+def get_gguf_weight_type_map(
+    gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
+) -> dict[str, str]:
+    from vllm.transformers_utils.gguf_tensor_reader import GGUFReader, quant_type_name
+
+    reader = GGUFReader(gguf_file)
+    return {
+        gguf_to_hf_name_map[tensor.name]: quant_type_name(tensor.tensor_type)
+        for tensor in reader.tensors
+        if tensor.name in gguf_to_hf_name_map
+    }
+
+
+def _gguf_tensor_to_torch(reader: Any, tensor: Any) -> torch.Tensor:
+    weight = tensor.data
+    weight_type = tensor.tensor_type
+    if weight_type.name == "BF16" and tensor.data.dtype == np.uint8:
+        weight = weight.view(np.uint16)
+        if reader.byte_order == "S":
+            weight = weight.byteswap()
+        return torch.tensor(weight).view(torch.bfloat16)
+    return torch.tensor(weight)
+
+
+def gguf_quant_weights_iterator(
+    gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    from vllm.transformers_utils.gguf_tensor_reader import GGUFReader
+
+    reader = GGUFReader(gguf_file)
+    for tensor in reader.tensors:
+        if tensor.name in gguf_to_hf_name_map:
+            weight_type = tensor.tensor_type
+            name = gguf_to_hf_name_map[tensor.name]
+            if weight_type.name not in ("F32", "BF16", "F16"):
+                yield name.replace("weight", "qweight_type"), torch.tensor(weight_type)
+
+    for tensor in reader.tensors:
+        if tensor.name in gguf_to_hf_name_map:
+            weight_type = tensor.tensor_type
+            name = gguf_to_hf_name_map[tensor.name]
+            if weight_type.name not in ("F32", "BF16", "F16"):
+                name = name.replace("weight", "qweight")
+            yield name, _gguf_tensor_to_torch(reader, tensor)
+
+
+def gguf_quant_weights_iterator_multi(
+    gguf_files: list[str], gguf_to_hf_name_map: dict[str, str]
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    from vllm.transformers_utils.gguf_tensor_reader import GGUFReader
+
+    readers = [GGUFReader(f) for f in gguf_files]
+    for reader in readers:
+        for tensor in reader.tensors:
+            if tensor.name in gguf_to_hf_name_map:
+                weight_type = tensor.tensor_type
+                name = gguf_to_hf_name_map[tensor.name]
+                if weight_type.name not in ("F32", "BF16", "F16"):
+                    yield (
+                        name.replace("weight", "qweight_type"),
+                        torch.tensor(weight_type),
+                    )
+
+    for reader in readers:
+        for tensor in reader.tensors:
+            if tensor.name in gguf_to_hf_name_map:
+                weight_type = tensor.tensor_type
+                name = gguf_to_hf_name_map[tensor.name]
+                if weight_type.name not in ("F32", "BF16", "F16"):
+                    name = name.replace("weight", "qweight")
+                yield name, _gguf_tensor_to_torch(reader, tensor)

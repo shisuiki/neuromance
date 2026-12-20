@@ -53,6 +53,7 @@ _VLLM_TOKENIZERS = {
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Tokenizer"),
     "deepseek_v41": ("deepseek_v41", "DeepseekV41Tokenizer"),
     "ergo": ("ergo", "ErgoTokenizer"),
+    "gguf": ("gguf", "GGUFTokenizer"),
     "hf": ("hf", "CachedHfTokenizer"),
     "glm5_next": ("hf", "CachedHfTokenizer"),
     "hy_v4": ("hf", "CachedHfTokenizer"),
@@ -141,6 +142,33 @@ def resolve_tokenizer_args(
                     ignore_file_pattern=[".*.pt", ".*.safetensors", ".*.bin"],
                 )
                 tokenizer_name = tokenizer_path
+
+    from vllm.transformers_utils.gguf_utils import (
+        check_gguf_file,
+        get_gguf_file_path_from_hf,
+        is_gguf,
+        is_remote_gguf,
+        split_remote_gguf,
+    )
+
+    if is_gguf(tokenizer_name) and tokenizer_mode in ("auto", "gguf"):
+        from vllm.transformers_utils.gguf_files import resolve_gguf_file
+
+        tokenizer_name = resolve_gguf_file(
+            tokenizer_name, revision=revision, cache_dir=download_dir
+        )
+        tokenizer_mode = "gguf"
+    elif is_gguf(tokenizer_name):
+        if check_gguf_file(tokenizer_name):
+            kwargs["gguf_file"] = Path(tokenizer_name).name
+            tokenizer_name = Path(tokenizer_name).parent
+        elif is_remote_gguf(tokenizer_name):
+            tokenizer_name, quant_type = split_remote_gguf(tokenizer_name)
+            kwargs["gguf_file"] = get_gguf_file_path_from_hf(
+                tokenizer_name,
+                quant_type,
+                revision=revision,
+            )
 
     if "truncation_side" not in kwargs:
         if runner_type == "generate" or runner_type == "draft":

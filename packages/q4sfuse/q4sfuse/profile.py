@@ -43,6 +43,42 @@ def is_q4s_config(hf_cfg: Any) -> bool:
     return ("qwen4_moe" in mt or "qwen4_exp" in mt) and hs == 2048
 
 
+def _install_v035_profile() -> None:
+    """Auto-wire Q4S DFly2-KV (method='mtp', K=7) on vendored vLLM 0.35+ when Q4S_DFLY2_CKPT is set."""
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+    except Exception as exc:
+        log.debug("q4sfuse.profile: EngineArgs unavailable (%s)", exc)
+        return
+
+    if getattr(EngineArgs.create_engine_config, "_q4s_v035_profile_wrapped", False):
+        return
+
+    orig_create = EngineArgs.create_engine_config
+
+    def _wrapped_create_engine_config(self: Any, *args: Any, **kwargs: Any):
+        from . import dfly2 as _dfly2_mod
+
+        if _dfly2_mod.enabled() and getattr(self, "speculative_config", None) is None:
+            # Peek model_config lazily only when DFly2 is requested and user didn't pass --speculative-config
+            try:
+                model_cfg = self.create_model_config()
+                if is_q4s_config(getattr(model_cfg, "hf_config", None)):
+                    self.speculative_config = {
+                        "method": "mtp",
+                        "num_speculative_tokens": 7,
+                    }
+                    log.info(
+                        "q4sfuse.profile: auto-enabled Q4S DFly2-KV (method='mtp', K=7) for vLLM 0.35+"
+                    )
+            except Exception as exc:
+                log.debug("q4sfuse.profile: v0.35 DFly2 auto-wire skipped (%s)", exc)
+        return orig_create(self, *args, **kwargs)
+
+    _wrapped_create_engine_config._q4s_v035_profile_wrapped = True  # type: ignore[attr-defined]
+    EngineArgs.create_engine_config = _wrapped_create_engine_config  # type: ignore[method-assign]
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED or os.environ.get("Q4S_PROFILE", "1") == "0":
@@ -52,7 +88,8 @@ def install() -> None:
     try:
         import vllm.sm70_profiles.auto_profile as ap
     except Exception as exc:
-        log.debug("q4sfuse.profile: auto_profile unavailable (%s)", exc)
+        log.debug("q4sfuse.profile: auto_profile unavailable (%s); using vLLM 0.35+ hook", exc)
+        _install_v035_profile()
         return
 
     if getattr(ap.resolve_sm70_auto_profile, "_q4s_profile_wrapped", False):

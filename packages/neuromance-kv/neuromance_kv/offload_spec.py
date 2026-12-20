@@ -446,11 +446,65 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
 class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
     """3-tier Honeycomb KV Offloading Spec (VRAM <-> Host DRAM <-> Fixed Flash/SHM Ring)."""
 
-    def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
+    if hasattr(TieringOffloadingSpec, "extra_config_keys"):
+        extra_config_keys = TieringOffloadingSpec.extra_config_keys | {
+            "include_host_refine",
+            "page_align_bytes",
+        }
+
+    def __init__(self, vllm_config: Any, kv_cache_config: Any = None) -> None:
+        if kv_cache_config is None:
+            # Vendored vLLM 0.35+ API: TieringOffloadingSpec(config: OffloadingConfig)
+            super().__init__(vllm_config)
+            self.page_align_bytes: int = int(
+                self.extra_config.get("page_align_bytes", 4096)
+            )
+            self.refine_plan = RefinePlan(groups={}, signature="none")
+            cfg = vllm_config
+            payload = {
+                "schema": "neuromance-kv-v2",
+                "model": str(getattr(cfg.model, "name", "")),
+                "dtype": str(getattr(cfg.model, "dtype", "")),
+                "tp": int(getattr(cfg.parallel, "tp_size", 1)),
+                "pp": int(getattr(cfg.parallel, "pp_size", 1)),
+                "dcp": int(getattr(cfg.parallel, "dcp_size", 1)),
+                "pcp": int(getattr(cfg.parallel, "pcp_size", 1)),
+                "tokens_per_hash": int(getattr(cfg.cache, "tokens_per_hash", 0)),
+                "blocks_per_chunk": int(getattr(cfg.cache, "blocks_per_chunk", 1)),
+                "worker_kv_bytes_per_block": int(
+                    getattr(cfg, "worker_kv_bytes_per_block", 0)
+                ),
+                "cpu_page_size_per_worker": int(
+                    getattr(self, "cpu_page_size_per_worker", 0)
+                ),
+                "replicated_layout": bool(getattr(cfg, "replicated_layout", False)),
+                "canonical_layout": bool(getattr(cfg, "canonical_layout", False)),
+                "groups": [
+                    {
+                        "gid": int(g.group_id),
+                        "tokens_per_block": int(g.tokens_per_block),
+                        "layers": list(g.layer_names),
+                    }
+                    for g in getattr(cfg, "groups", ())
+                ],
+            }
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            self.layout_hash = hashlib.sha256(raw).hexdigest()
+            logger.info(
+                "NeuromanceTieredOffloadingSpec (vLLM 0.35+): num_chunks=%d, "
+                "cpu_page_per_worker=%.2f MiB, layout_hash=%s",
+                int(getattr(self, "num_chunks", 0)),
+                int(getattr(self, "cpu_page_size_per_worker", 0)) / (1 << 20),
+                self.layout_hash[:12],
+            )
+            return
+
         super().__init__(vllm_config, kv_cache_config)
 
         include_refine = bool(self.extra_config.get("include_host_refine", True))
-        self.page_align_bytes: int = int(self.extra_config.get("page_align_bytes", 4096))
+        self.page_align_bytes = int(self.extra_config.get("page_align_bytes", 4096))
         self.refine_plan: RefinePlan = discover_refine_plan(
             vllm_config,
             kv_cache_config,
@@ -664,21 +718,21 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             cleanup.pop_all()
             return manager
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, *args: Any, **kwargs: Any) -> OffloadingManager:
         if getattr(self, "_manager", None) is not None:
             return self._manager
         if getattr(self, "partition_by_group", False) and _LEGACY_HANDLERS_API:
-            return super().get_manager()
+            return super().get_manager(*args, **kwargs)
 
-        # Inject group_idx=0 and layout_hash into honeycomb_flash_ring / honeycomb_shm_ring
+        # Inject group_idx=0 and layout_hash into neuromance_flash_ring / neuromance_shm_ring
         orig_cfgs = getattr(self, "secondary_tier_configs", None)
         if orig_cfgs is None:
-            return super().get_manager()
+            return super().get_manager(*args, **kwargs)
         self.secondary_tier_configs = [
             self._prepare_tier_config(cfg, 0, None) for cfg in orig_cfgs
         ]
         try:
-            return super().get_manager()
+            return super().get_manager(*args, **kwargs)
         finally:
             self.secondary_tier_configs = orig_cfgs
 

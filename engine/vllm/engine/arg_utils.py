@@ -2086,6 +2086,10 @@ class EngineArgs:
 
     def create_model_config(self) -> ModelConfig:
         from vllm.config.quantization import QuantizationConfigArgs
+        from vllm.transformers_utils.gguf_utils import is_gguf
+
+        if is_gguf(self.model):
+            self.quantization = self.load_format = "gguf"
 
         quantization_config = self.quantization_config
         if (

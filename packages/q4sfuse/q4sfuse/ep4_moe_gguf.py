@@ -1056,6 +1056,90 @@ def _q4s_ep4_gguf_moe_fake(
     return x.new_empty(x.shape)
 
 
+def _q4s_ep4_gguf_partial_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
+    """Dynamo-opaque EP4 GGUF MoE + shared_expert returning unreduced local partial."""
+    block = _EP4_GGUF_BLOCKS[block_key]
+    x_c = x if x.is_contiguous() else x.contiguous()
+    m = int(x_c.shape[0])
+    if m == 0:
+        return x_c.new_empty(x_c.shape)
+
+    experts: Q4SEp4GgufExperts = block.experts
+    is_padding = _current_is_padding()
+    sh_info = _extract_fused_shared_weights(block)
+    if sh_info is not None and is_ep4_gguf_fused_eligible(
+        x_c,
+        block.gate.weight,
+        experts.w13_qtype,
+        experts.w2_qtype,
+        experts.expert_lo,
+        experts.expert_hi,
+    ):
+        sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w = sh_info
+        return ep4_gguf_moe_fused_cuda(
+            x_c,
+            block.gate.weight,
+            experts.w13_qtype,
+            experts.w13_p0,
+            experts.w13_p1,
+            experts.w13_p2,
+            experts.w13_d,
+            experts.w2_qtype,
+            experts.w2_p0,
+            experts.w2_p1,
+            experts.w2_p2,
+            experts.w2_d,
+            experts.expert_lo,
+            experts.expert_hi,
+            is_padding=is_padding,
+            sh_mode=sh_mode,
+            sh_gu_w=sh_gu_w,
+            sh_gu_d=sh_gu_d,
+            sh_dn_w=sh_dn_w,
+            sh_dn_d=sh_dn_d,
+            sh_gt_w=sh_gt_w,
+        )
+
+    cap = _chunk_cap()
+    if m <= cap:
+        sh_out = (
+            block.shared_expert(x_c)
+            if (block.shared_expert is not None and x_c.dtype == torch.float16)
+            else None
+        )
+        return _run_q4s_ep4_gguf_chunk(
+            x_c,
+            block.gate.weight,
+            experts,
+            is_padding,
+            shared_out=sh_out,
+        )
+
+    out = torch.empty_like(x_c)
+    for t0 in range(0, m, cap):
+        t1 = min(t0 + cap, m)
+        xc = x_c[t0:t1].contiguous()
+        pad_c = None if is_padding is None else is_padding[t0:t1]
+        sh_out = (
+            block.shared_expert(xc)
+            if (block.shared_expert is not None and xc.dtype == torch.float16)
+            else None
+        )
+        out[t0:t1] = _run_q4s_ep4_gguf_chunk(
+            xc,
+            block.gate.weight,
+            experts,
+            pad_c,
+            shared_out=sh_out,
+        )
+    return out
+
+
+def _q4s_ep4_gguf_partial_fake(x: torch.Tensor, block_key: str) -> torch.Tensor:
+    del block_key
+    return x.new_empty(x.shape)
+
+
 def _q4s_ep4_gguf_moe_block_fused_impl(
     x: torch.Tensor,
     block_key: str,
@@ -1347,6 +1431,15 @@ def _ensure_custom_op() -> None:
                 op_func=_q4s_ep4_gguf_moe_block_prefill_impl,
                 fake_impl=_q4s_ep4_gguf_moe_block_prefill_fake,
             )
+        if not (
+            hasattr(torch.ops, "vllm")
+            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_partial")
+        ):
+            direct_register_custom_op(
+                op_name="q4s_ep4_gguf_partial",
+                op_func=_q4s_ep4_gguf_partial_impl,
+                fake_impl=_q4s_ep4_gguf_partial_fake,
+            )
     except Exception:
         lib = torch.library.Library("vllm", "FRAGMENT")
         if not (hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe")):
@@ -1378,6 +1471,13 @@ def _ensure_custom_op() -> None:
             lib.impl(
                 "q4s_ep4_gguf_moe_block_prefill", _q4s_ep4_gguf_moe_block_prefill_fake, "Meta"
             )
+        if not (
+            hasattr(torch.ops, "vllm")
+            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_partial")
+        ):
+            lib.define("q4s_ep4_gguf_partial(Tensor x, str block_key) -> Tensor")
+            lib.impl("q4s_ep4_gguf_partial", _q4s_ep4_gguf_partial_impl, "CUDA")
+            lib.impl("q4s_ep4_gguf_partial", _q4s_ep4_gguf_partial_fake, "Meta")
 
 
 class _Ep4RunnerStub:
@@ -1877,7 +1977,6 @@ def install() -> None:
     _INSTALLED = True
 
     try:
-        from vllm.config.execution_policy import layer_policy
         from vllm.distributed import (
             get_ep_group,
             get_tensor_model_parallel_rank,
@@ -1894,6 +1993,10 @@ def install() -> None:
     except Exception as exc:
         log.debug("q4sfuse.ep4_moe_gguf: vllm Qwen4ExpSparseMoeBlock unavailable (%s)", exc)
         return
+    try:
+        from vllm.config.execution_policy import layer_policy
+    except ImportError:
+        layer_policy = None  # type: ignore[assignment]
 
     if getattr(Qwen4ExpSparseMoeBlock.__init__, "_q4s_ep4_gguf_wrapped", False):
         return
@@ -1905,10 +2008,23 @@ def install() -> None:
     orig_forward_partials = getattr(Qwen4ExpSparseMoeBlock, "forward_partials", None)
     activated_layers = [0]
 
-    def _wrapped_init(self: Any, vllm_config: Any, prefix: str = "") -> None:
+    def _wrapped_init(
+        self: Any,
+        vllm_config: Any,
+        prefix: str = "",
+        reduce_results: bool = True,
+    ) -> None:
         if not _should_activate_q4s_ep4_gguf(vllm_config, prefix):
             self._q4s_ep4_gguf_active = False
-            orig_init(self, vllm_config=vllm_config, prefix=prefix)
+            try:
+                orig_init(
+                    self,
+                    vllm_config=vllm_config,
+                    prefix=prefix,
+                    reduce_results=reduce_results,
+                )
+            except TypeError:
+                orig_init(self, vllm_config=vllm_config, prefix=prefix)
             return
 
         nn.Module.__init__(self)
@@ -1966,7 +2082,7 @@ def install() -> None:
                 is_sequence_parallel=False,
                 prefix=f"{prefix}.shared_expert",
             )
-            if (
+            if layer_policy is not None and (
                 layer_policy().value("disable_shared_moe_overlap")
                 or not layer_policy().shared_moe_overlap
             ):
@@ -2000,9 +2116,16 @@ def install() -> None:
                 is_ep4_gguf_fuse_shared_enabled(),
             )
 
-    def _wrapped_forward(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _wrapped_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
         if not getattr(self, "_q4s_ep4_gguf_active", False):
-            return orig_forward(self, hidden_states)
+            try:
+                return orig_forward(self, hidden_states, already_sequence_parallel)
+            except TypeError:
+                return orig_forward(self, hidden_states)
 
         orig_shape = hidden_states.shape
         x = hidden_states.view(-1, orig_shape[-1])
@@ -2013,6 +2136,9 @@ def install() -> None:
                 wait_hc_ag_peers_if_needed(x)
             except Exception:
                 pass
+        if getattr(self, "_sm70_partial_output", False):
+            partial = torch.ops.vllm.q4s_ep4_gguf_partial(x, self._ep4_gguf_block_key)
+            return partial.view(orig_shape)
         routed_partial = self.experts(x, self.gate.weight)
         if self.shared_expert is not None:
             combined_partial = routed_partial + self.shared_expert(x)

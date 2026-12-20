@@ -1012,6 +1012,15 @@ class ModelConfig:
                 f"{self._model_info.architecture}."
             )
 
+        from vllm.transformers_utils.gguf_utils import is_gguf
+
+        if is_gguf(self.tokenizer) and self.is_multimodal_model:
+            raise ValueError(
+                "Loading a multimodal GGUF model needs to use original "
+                "tokenizer. Please specify the unquantized hf model's "
+                "repo name or path using the --tokenizer argument."
+            )
+
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
             # can be correctly capped to sliding window size

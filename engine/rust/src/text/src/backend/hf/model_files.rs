@@ -192,15 +192,32 @@ impl ResolvedModelFiles {
             )));
         }
 
+        let preprocessor_config_path = match model_files.get_optional("preprocessor_config.json").await? {
+            Some(path) => Some(path),
+            None if hf_config.is_some() => config_files.get_optional("preprocessor_config.json").await?,
+            None => None,
+        };
+        let video_preprocessor_config_path =
+            match model_files.get_optional("video_preprocessor_config.json").await? {
+                Some(path) => Some(path),
+                None if hf_config.is_some() => {
+                    config_files.get_optional("video_preprocessor_config.json").await?
+                }
+                None => None,
+            };
+        let processor_config_path = match model_files.get_optional("processor_config.json").await? {
+            Some(path) => Some(path),
+            None if hf_config.is_some() => config_files.get_optional("processor_config.json").await?,
+            None => None,
+        };
+
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
             generation_config_path: config_files.get_optional("generation_config.json").await?,
-            preprocessor_config_path: model_files.get_optional("preprocessor_config.json").await?,
-            video_preprocessor_config_path: model_files
-                .get_optional("video_preprocessor_config.json")
-                .await?,
-            processor_config_path: model_files.get_optional("processor_config.json").await?,
+            preprocessor_config_path,
+            video_preprocessor_config_path,
+            processor_config_path,
             chat_template_path,
             config_path,
             config_temp_path: None,
@@ -315,8 +332,16 @@ impl SourceFiles {
         hf_token: Option<&HfToken>,
     ) -> Result<Self> {
         let model_id = source.id.as_str();
-        if Path::new(model_id).is_dir() {
-            return Ok(Self::Dir(PathBuf::from(model_id)));
+        let path = Path::new(model_id);
+        if path.is_dir() {
+            return Ok(Self::Dir(path.to_path_buf()));
+        }
+        if path.is_file() {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return Ok(Self::Dir(parent.to_path_buf()));
         }
         let repo = Repo::with_revision(
             model_id.to_string(),

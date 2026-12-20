@@ -1028,9 +1028,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # indexer shares the q/k/v GEMM only if it uses the same quant method.
         fused_quant_config = model.without_modelopt_fp4(quant_config)
         projection_method = type(self.qkv_proj.quant_method)
-        self.fuse_indexer_projection = vllm_config.lora_config is None and (
-            fused_quant_config is None
-            or projection_method is type(self.indexer.index_qk_proj.quant_method)
+        is_gguf_quant = (
+            fused_quant_config is not None
+            and fused_quant_config.get_name() == "gguf"
+        )
+        self.fuse_indexer_projection = (
+            vllm_config.lora_config is None
+            and not is_gguf_quant
+            and (
+                fused_quant_config is None
+                or projection_method is type(self.indexer.index_qk_proj.quant_method)
+            )
         )
         if self.fuse_indexer_projection:
             self.index_qk_size = self.indexer.index_qk_proj.output_size

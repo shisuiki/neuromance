@@ -30,6 +30,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
+    Qwen4ExpPLEGGUFEmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
@@ -390,7 +391,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"{embedding_dim} % {self.ngram_heads} != 0"
             )
         self.head_dim = embedding_dim // self.ngram_heads
-        self.eos_token_id = int(config.eos_token_id)
+        self.eos_token_id = int(
+            getattr(config, "gguf_ple_eos_token_id", config.eos_token_id)
+        )
         self.unigram_vocab_size = int(config.vocab_size)
         self.split_ngram_parts = int(getattr(config, "split_ngram_parts", 512))
         if self.split_ngram_parts <= 0:
@@ -444,7 +447,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             and engram_config.dp_shared_memory
             and get_engram_dp_group() is not None
             else Qwen4ExpPLEPinnedHostEmbedding
-            if engram_config is not None and engram_config.cpu_offload
+            if (
+                (engram_config is not None and engram_config.cpu_offload)
+                or (
+                    isinstance(embedding_quant_method, Qwen4ExpPLEGGUFEmbeddingMethod)
+                    and is_uva_available()
+                )
+            )
             else Qwen4ExpPLEDeviceEmbedding
         )
         if (

@@ -625,6 +625,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         **_extra: Any,
     ) -> None:
         # Support both 1Cat-vLLM v1.6.1 (primary_kv_view) and vendored vLLM 0.35+ (parent_ctx).
+        self._v035_api: bool = parent_ctx is not None
         if parent_ctx is None and _ParentContext is not None and primary_kv_view is not None:
             parent_ctx = _ParentContext(lock=threading.Lock(), kv_view=primary_kv_view)
         if parent_ctx is not None:
@@ -1180,6 +1181,10 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             self._meta_unlock()
 
     def submit_store(self, job_metadata: _TransferJob) -> None:
+        if hasattr(job_metadata, "materialize"):
+            if not job_metadata.materialize():
+                self._pool.complete_immediately(job_metadata.job_id, True)
+                return
         tasks: list[Any] = []
         evicted_count = 0
         dedup_count = 0
@@ -1330,7 +1335,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     def drain_jobs(self) -> None:
         self._pool.wait_idle()
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_ring_stats(self) -> dict[str, Any]:
         with self._stats_lock:
             rb = self._stats_read_bytes
             wb = self._stats_write_bytes
@@ -1357,6 +1362,13 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 "write_mb_s": (wb / (1 << 20) / ws) if ws > 0 else 0.0,
             }
 
+    def get_stats(self) -> Any:
+        # Vendored vLLM 0.35+ TieringOffloadingManager expects OffloadingConnectorStats | None
+        # (and already records READ_BYTES/WRITE_BYTES/LOOKUP metrics via TieringOffloadingMetrics).
+        if getattr(self, "_v035_api", False):
+            return None
+        return self.get_ring_stats()
+
     def _maybe_log_stats(self) -> None:
         if self._log_interval_s <= 0:
             return
@@ -1364,7 +1376,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         if (now - self._last_log_t) < self._log_interval_s:
             return
         self._last_log_t = now
-        st = self.get_stats()
+        st = self.get_ring_stats()
         if st["stores"] == 0 and st["loads"] == 0 and st["hits"] == 0:
             return
         logger.info(

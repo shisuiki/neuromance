@@ -922,8 +922,10 @@ def maybe_override_with_speculators(
         Tuple of (resolved_model, resolved_tokenizer, speculative_config)
 
     """
-    # A single local file (e.g. a .gguf checkpoint) has no speculators config.
-    if os.path.isfile(model):
+    from .gguf_utils import is_gguf
+
+    # A single local file or GGUF checkpoint has no speculators config.
+    if os.path.isfile(model) or is_gguf(model):
         return model, tokenizer, vllm_speculative_config
 
     kwargs["local_files_only"] = huggingface_hub.constants.HF_HUB_OFFLINE
@@ -997,6 +999,46 @@ def get_config(
     hf_overrides_fn: Callable[[PreTrainedConfig], PreTrainedConfig] | None = None,
     **kwargs,
 ) -> PreTrainedConfig:
+    from .gguf_config import (
+        _ARCHITECTURES as _GGUF_ARCHITECTURES,
+        gguf_config_from_metadata,
+        read_gguf_metadata,
+    )
+    from .gguf_files import resolve_gguf_file
+    from .gguf_utils import (
+        check_gguf_file,
+        is_gguf,
+        is_remote_gguf,
+        split_remote_gguf,
+    )
+
+    _is_gguf = is_gguf(model)
+    if _is_gguf:
+        local_gguf = resolve_gguf_file(
+            model,
+            revision=revision,
+            cache_dir=kwargs.get("cache_dir"),
+            token=kwargs.get("token"),
+        )
+        metadata = read_gguf_metadata(local_gguf)
+        if metadata.get("general.architecture") in _GGUF_ARCHITECTURES:
+            config = gguf_config_from_metadata(metadata)
+            if hf_overrides_kw:
+                config.update(hf_overrides_kw)
+            if hf_overrides_fn:
+                config = hf_overrides_fn(config)
+            patch_rope_parameters(config)
+            patch_rope_parameters(config.get_text_config())
+            return config
+
+    _is_remote_gguf = is_remote_gguf(model)
+    if _is_gguf:
+        if check_gguf_file(model):
+            kwargs["gguf_file"] = Path(model).name
+            model = Path(model).parent
+        elif _is_remote_gguf:
+            model, _ = split_remote_gguf(model)
+
     if config_format == "auto":
         try:
             # First check for Mistral to avoid defaulting to
@@ -1007,7 +1049,9 @@ def get_config(
                 model=model, config_name=MISTRAL_CONFIG_NAME, revision=revision
             ):
                 config_format = "mistral"
-            elif file_or_path_exists(model, HF_CONFIG_NAME, revision=revision):
+            elif (_is_gguf and not _is_remote_gguf) or file_or_path_exists(
+                model, HF_CONFIG_NAME, revision=revision
+            ):
                 config_format = "hf"
             else:
                 raise ValueError(
@@ -1370,6 +1414,12 @@ def get_hf_image_processor_config(
     # ModelScope does not provide an interface for image_processor
     if envs.VLLM_USE_MODELSCOPE:
         return dict()
+    from .gguf_utils import check_gguf_file, is_remote_gguf, split_remote_gguf
+
+    if check_gguf_file(model):
+        model = Path(model).parent
+    elif is_remote_gguf(model):
+        model, _ = split_remote_gguf(model)
     return get_image_processor_config(
         model, token=hf_token, revision=revision, **kwargs
     )
@@ -1400,6 +1450,10 @@ def try_get_generation_config(
     config_format: str | ConfigFormat = "auto",
     hf_token: bool | str | None = None,
 ) -> GenerationConfig | None:
+    from .gguf_utils import is_gguf
+
+    if is_gguf(model):
+        return None
     try:
         return GenerationConfig.from_pretrained(
             model,

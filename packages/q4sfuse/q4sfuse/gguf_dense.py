@@ -699,7 +699,6 @@ def install() -> None:
 
     try:
         from vllm.config import get_current_vllm_config_or_none
-        from vllm.model_executor.layers.ple_offload_layer import is_offload_process
         from vllm.model_executor.layers.quantization.gguf import (
             GGUFEmbeddingMethod,
             GGUFLinearMethod,
@@ -708,6 +707,10 @@ def install() -> None:
     except Exception as exc:
         log.debug("q4sfuse.gguf_dense: vllm GGUF modules unavailable (%s)", exc)
         return
+    try:
+        from vllm.model_executor.layers.ple_offload_layer import is_offload_process
+    except ImportError:
+        is_offload_process = lambda: False  # noqa: E731
 
     _ensure_custom_ops()
 

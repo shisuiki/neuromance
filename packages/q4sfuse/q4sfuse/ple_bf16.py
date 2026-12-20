@@ -691,10 +691,6 @@ def install() -> None:
 
     try:
         import vllm.models.qwen4_exp.nvidia.ple_layer as ple_mod
-        from vllm.model_executor.layers.ple_offload_layer import (
-            is_offload_process,
-            ple_offload_enabled,
-        )
         from vllm.models.qwen4_exp.common.ple import (
             PLE_SHARD_PREFIX,
             ple_host_budget_bytes,
@@ -702,8 +698,16 @@ def install() -> None:
         )
         from vllm.utils.mem_utils import format_gib
     except Exception as exc:
-        log.debug("q4sfuse.ple_bf16: ple_layer unavailable (%s)", exc)
+        log.debug("q4sfuse.ple_bf16: 1Cat ple_layer unavailable (%s)", exc)
         return
+    try:
+        from vllm.model_executor.layers.ple_offload_layer import (
+            is_offload_process,
+            ple_offload_enabled,
+        )
+    except ImportError:
+        is_offload_process = lambda: False  # noqa: E731
+        ple_offload_enabled = lambda: False  # noqa: E731
 
     _register_custom_op()
 
@@ -943,9 +947,12 @@ def install() -> None:
                 if self._device_rows > 0:
                     self.ple_device_table.copy_(local[: self._device_rows])
                 if self._host_rows > 0:
-                    from vllm.model_executor.kernels.ple.gguf_pinned import (
-                        pinned_table_load_affinity,
-                    )
+                    try:
+                        from vllm.model_executor.kernels.ple.gguf_pinned import (
+                            pinned_table_load_affinity,
+                        )
+                    except ImportError:
+                        from contextlib import nullcontext as pinned_table_load_affinity
 
                     with pinned_table_load_affinity():
                         self.ple_host_storage.copy_(

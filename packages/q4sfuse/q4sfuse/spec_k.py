@@ -104,8 +104,11 @@ def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
         K = self.num_spec_tokens
         if K >= 1:
             k = k_for(len(scheduler_output.num_scheduled_tokens), K, cfg)
-            if len(self._spec_token_placeholders) != k:
-                self._spec_token_placeholders = (-1,) * k
+            if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
+                scheduler_output.num_spec_tokens_to_schedule = k
+            elif hasattr(self, "_spec_token_placeholders"):
+                if len(self._spec_token_placeholders) != k:
+                    self._spec_token_placeholders = (-1,) * k
         orig(self, scheduler_output)
 
     AsyncScheduler._update_after_schedule = _update_after_schedule
@@ -186,7 +189,7 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
         have = {
             d.num_tokens
             for d in descs
-            if d.uniform_token_count == q and d.attention_context_bucket is None
+            if d.uniform_token_count == q and getattr(d, "attention_context_bucket", None) is None
         }
         new = [
             CU.BatchExecutionDescriptor(
@@ -226,7 +229,28 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
             and isinstance(self, CU.ModelCudaGraphManager)
             and self.decode_query_len == K + 1
         )
-        if verifier:
+        # Vendored vLLM 0.35+ uses decode_max_reqs: dict[int, int] (query_len -> max_reqs),
+        # natively generating uniform decode CUDA graphs for every query_len in the dict.
+        if hasattr(self, "decode_max_reqs"):
+            if verifier:
+                added_q: list[tuple[int, int]] = []
+                for k, _, hi in rng:
+                    q = k + 1
+                    if 1 <= q <= self.decode_query_len:
+                        prev = self.decode_max_reqs.get(q, 0)
+                        if hi > prev:
+                            self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
+                            added_q.append((q, self.decode_max_reqs[q]))
+                if added_q:
+                    log.info(
+                        "q4sfuse.spec_k: %s registered v0.35 decode_max_reqs entries %s",
+                        type(self).__name__,
+                        added_q,
+                    )
+            orig(self)
+            return
+
+        if verifier and hasattr(self, "decode_query_lens"):
             for k, _, _ in rng:
                 if 1 < k + 1 < self.decode_query_len and (k + 1) not in self.decode_query_lens:
                     self.decode_query_lens = (*self.decode_query_lens, k + 1)

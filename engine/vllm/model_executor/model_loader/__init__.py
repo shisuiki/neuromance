@@ -14,6 +14,7 @@ from vllm.model_executor.model_loader.base_loader import (
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.gguf_loader import GGUFModelLoader
 from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
     IpcWeightCacheLoader,
 )
@@ -46,6 +47,7 @@ LoadFormats = Literal[
     "hf",
     "dummy",
     "fastsafetensors",
+    "gguf",
     "instanttensor",
     "ipc_cache",
     "mistral",
@@ -64,6 +66,7 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "hf": DefaultModelLoader,
     "dummy": DummyModelLoader,
     "fastsafetensors": DefaultModelLoader,
+    "gguf": GGUFModelLoader,
     "instanttensor": DefaultModelLoader,
     "ipc_cache": IpcWeightCacheLoader,
     "mistral": DefaultModelLoader,
@@ -174,6 +177,7 @@ __all__ = [
     "ModelExpressModelLoader",
     "DefaultModelLoader",
     "DummyModelLoader",
+    "GGUFModelLoader",
     "IpcModelLoader",
     "IpcWeightCacheLoader",
     "ModelShareLoader",

@@ -84,6 +84,9 @@ def direct_reload_refusal(config: VllmConfig) -> str | None:
     if model_config is not None and model_config.quantization == "torchao":
         # post-load processing swaps the weight for a tensor subclass parameter
         return "torchao quantization"
+    if model_config is not None and model_config.quantization == "gguf":
+        # GGUF materializes lazy uninitialized parameters dynamically during load
+        return "gguf quantization"
     spec = config.speculative_config
     if spec is not None and spec.draft_lm_head_quantization is not None:
         # after `begin` the draft's quantized lm_head is a view of the target
@@ -273,7 +276,11 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     # (a target lm_head in a draft) whose post-load processing re-laid it out
     model._ckpt_owner = object()  # tags owned tensors (ids of freed ones recur)
     for _, t in loadable_tensors(model):
-        if not t.is_meta and not hasattr(t, "_ckpt"):
+        if (
+            not isinstance(t, torch.nn.parameter.UninitializedParameter)
+            and not t.is_meta
+            and not hasattr(t, "_ckpt")
+        ):
             attrs = _loader_attrs(t)
             storage = t.untyped_storage().data_ptr()
             t._ckpt = (model._ckpt_owner, _layout(t), attrs, storage)

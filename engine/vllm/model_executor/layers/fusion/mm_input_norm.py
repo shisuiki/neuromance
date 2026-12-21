@@ -145,7 +145,10 @@ class NormParams(NamedTuple):
 def _load_norm_params(model_config: ModelConfig) -> NormParams:
     """Resolve the per-channel affine parameters `(image_mean, image_std,
     rescale_factor)` from the processor config."""
-    config = get_processor_config(model_config.model, revision=model_config.revision)
+    processor_source = (
+        model_config.hf_config_path or model_config.tokenizer or model_config.model
+    )
+    config = get_processor_config(processor_source, revision=model_config.revision)
     config = config.get("image_processor", config)
     if not any(
         key in config

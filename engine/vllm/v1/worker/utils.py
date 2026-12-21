@@ -1096,6 +1096,22 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+_KV_CACHE_BLOCK_COPY_HOOKS: list[Callable[..., None]] = []
+
+
+def register_kv_cache_block_copy_hook(
+    hook: Callable[..., None],
+) -> None:
+    """Register a post-copy hook invoked after `copy_kv_cache_blocks_inplace`.
+
+    Used by Host-UVA KV refinement plugins (e.g. `q4sfuse.qsa_nvfp4`,
+    `q27fuse.ts_qjl2`) to mirror sub-block partial-prefix CoW block copies into
+    sidecar pinned host slabs on the same CUDA stream.
+    """
+    if hook not in _KV_CACHE_BLOCK_COPY_HOOKS:
+        _KV_CACHE_BLOCK_COPY_HOOKS.append(hook)
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -1172,11 +1188,15 @@ def copy_kv_cache_blocks_inplace(
             WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
             BLOCK=block,
         )
-        return
+    else:
+        src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
+        for blocks in block_views:
+            blocks[dst] = blocks[src]
 
-    src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
-    for blocks in block_views:
-        blocks[dst] = blocks[src]
+    if _KV_CACHE_BLOCK_COPY_HOOKS:
+        storage_ptrs = frozenset(c.untyped_storage().data_ptr() for c in kv_caches)
+        for hook in _KV_CACHE_BLOCK_COPY_HOOKS:
+            hook(kv_cache_block_copies, num_blocks, storage_ptrs)
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

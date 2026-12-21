@@ -69,7 +69,10 @@ def apply():
         return
     _patch_scheduler(cfg)
     _patch_graphs(cfg)
-    _patch_greedy()
+    try:
+        _patch_greedy()
+    except (ImportError, AttributeError):
+        pass
     log.warning("q27fuse: adaptive draft length by requests per step %s (Q27_SPEC_K)",
                 ", ".join(f"{'K' if k == -1 else k} from {n}" for n, k in cfg))
 

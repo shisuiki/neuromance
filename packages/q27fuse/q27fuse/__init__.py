@@ -55,19 +55,31 @@ def register():
     from . import apc, gdn_sync, gdnv, head, patch, spec_k, tail
 
     has_dfly2 = bool(os.environ.get("Q27_DFLY2_CKPT", "").strip())
-    gdn_sync.apply()
-    apc.apply()
-    patch.apply()
-    spec_k.apply()
-    tail.apply()
-    head.apply()  # wraps tail's get_top_tokens
+    for _name, _fn in (
+        ("gdn_sync", gdn_sync.apply),
+        ("apc", apc.apply),
+        ("patch", patch.apply),
+        ("spec_k", spec_k.apply),
+        ("tail", tail.apply),
+        ("head", head.apply),
+    ):
+        try:
+            _fn()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse: skipped 1Cat-only hook %s on this vLLM version (%s)", _name, exc)
     if gdnv.CKPT_FIX and patch._on("Q27_GDNV"):
-        gdnv.install_ckpt_fix()
+        try:
+            gdnv.install_ckpt_fix()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse: skipped gdnv.install_ckpt_fix on this vLLM version (%s)", exc)
 
     if (os.environ.get("Q27_SPF", "1") or "1").strip() != "0":
-        from . import shortpf
+        try:
+            from . import shortpf
 
-        shortpf.apply()
+            shortpf.apply()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse: skipped 1Cat-only hook shortpf on this vLLM version (%s)", exc)
 
     if (os.environ.get("Q27_TS_QJL2", "0") or "0").strip() not in ("", "0", "false", "False"):
         from . import ts_qjl2

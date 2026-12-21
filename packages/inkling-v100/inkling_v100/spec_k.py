@@ -207,8 +207,17 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
     if os.environ.get("INKLING_SPEC_K_LOG_DISPATCH", "1") != "0":
         orig_dispatch = CU.CudaGraphManager.dispatch
 
-        def _dispatch(self, num_reqs: int, num_tokens: int, uniform_token_count: int | None):
-            desc = orig_dispatch(self, num_reqs, num_tokens, uniform_token_count)
+        def _dispatch(
+            self,
+            num_reqs: int,
+            num_tokens: int,
+            uniform_token_count: int | None,
+            *args,
+            **kwargs,
+        ):
+            desc = orig_dispatch(
+                self, num_reqs, num_tokens, uniform_token_count, *args, **kwargs
+            )
             if isinstance(self, CU.ModelCudaGraphManager) and uniform_token_count is not None:
                 seen = getattr(self, "_spec_k_seen_dispatch", None)
                 if seen is None:

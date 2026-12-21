@@ -716,6 +716,7 @@ class Inkling2FP32LogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         lm_head: ParallelLMHead,
         embedding_bias: torch.Tensor | None = None,
+        skip_gather: bool = False,
     ) -> torch.Tensor | None:
         if getattr(lm_head, "_fp8_ready", False):
             logits = fp8_qpn8_linear(
@@ -729,6 +730,8 @@ class Inkling2FP32LogitsProcessor(LogitsProcessor):
             )
             if embedding_bias is not None:
                 logits = logits + embedding_bias.float()
+            if skip_gather:
+                return logits
             logits = self._gather_logits(logits)
             if logits is not None:
                 logits = logits[..., : self.org_vocab_size]
@@ -737,11 +740,16 @@ class Inkling2FP32LogitsProcessor(LogitsProcessor):
             logits = torch.mm(hidden_states, lm_head.weight.t(), out_dtype=torch.float32)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.float()
+            if skip_gather:
+                return logits
             logits = self._gather_logits(logits)
             if logits is not None:
                 logits = logits[..., : self.org_vocab_size]
             return logits
-        return super()._get_logits(hidden_states, lm_head, embedding_bias)
+        try:
+            return super()._get_logits(hidden_states, lm_head, embedding_bias, skip_gather)
+        except TypeError:
+            return super()._get_logits(hidden_states, lm_head, embedding_bias)
 
 
 class Inkling2ForConditionalGeneration(nn.Module, SupportsEagle3):

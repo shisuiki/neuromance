@@ -12,6 +12,7 @@
 #include <cutlass/gemm/device/default_gemm_configuration.h>
 #include <cutlass/gemm/kernel/default_gemm.h>
 
+#include "flash_v100_volta.h"
 #include "default_fmha.h"
 #include "vsa_layout.h"
 
@@ -86,7 +87,7 @@ torch::Tensor sparse_forward_impl(torch::Tensor q, torch::Tensor k,
               "SM70 sparse attention block sizes must be int32 [N]");
   const c10::cuda::CUDAGuard guard(q.device());
   auto* properties = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK((properties->major == 7 && (properties->minor == 0 || (properties->minor == 5 && (strstr(properties->name, "V100") || strstr(properties->name, "GV100") || strstr(properties->name, "TITAN V"))))),
+  TORCH_CHECK(flash_v100_is_volta(properties, q.get_device()),
               "SM70 sparse attention requires SM70");
   if (validate_values) {
     TORCH_CHECK(block_sizes.min().item<int>() > 0 &&

@@ -39,6 +39,13 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
+try:
+    from vllm.v1.worker.gpu.spec_decode.speculator import (
+        DraftModelSpeculator as _SpeculatorBase,
+    )
+except ImportError:
+    _SpeculatorBase = BaseSpeculator  # type: ignore[assignment,misc]
+
 from .ops.attn_rel_k8v4_cuda import (
     dfly2_k8v4_ctx_attn_cuda,
     ensure_exact_pool as ensure_k8v4_exact_pool,
@@ -425,13 +432,13 @@ def _resolve_ckpt_path(vllm_config: VllmConfig) -> str:
     return str(sc.draft_model_config.model)
 
 
-class Inkling2DFly2Speculator(BaseSpeculator):
-    """1Cat-vLLM V2 BaseSpeculator driving Inkling2DFly2DraftModel V2 with shared target KV."""
+class Inkling2DFly2Speculator(_SpeculatorBase):
+    """vLLM BaseSpeculator/DraftModelSpeculator driving Inkling2DFly2DraftModel V2 with shared target KV."""
 
     samples_plain_steps = True
     skips_unused_draft_copy = True
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+    def __init__(self, vllm_config: VllmConfig, device: torch.device, req_states: Any = None) -> None:
         self.vllm_config = vllm_config
         self.device = device
         sc = vllm_config.speculative_config
@@ -444,13 +451,26 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         )
 
         self.max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
-        self.max_model_len = int(vllm_config.model_config.max_model_len)
+        self._max_model_len = int(vllm_config.model_config.max_model_len)
         self.vocab_size = int(vllm_config.model_config.get_vocab_size())
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = bool(getattr(vllm_config.model_config, "use_fp64_gumbel", False))
         self.supports_mm_inputs = False
         self.draft_step_listener = None
         self.query_cudagraph_manager = None
+        # vLLM 0.35.0 DraftModelSpeculator compatibility attributes (zero draft KV groups).
+        self.draft_attn_layer_names: set[str] = set()
+        self.dcp_size: int = 1
+        self.dp_size: int = int(getattr(vllm_config.parallel_config, "data_parallel_size", 1))
+        self.dp_rank: int = int(getattr(vllm_config.parallel_config, "data_parallel_rank", 0))
+        self.eplb_state = None
+        self.early_exit = None
+        self.acceptance_estimator = None
+        self.enable_adaptive_verification = False
+        self.can_reuse_target_attn_metadata = True
+        self.num_query_per_req = 1
+        self.pcp_manager = None
+        self.use_local_argmax_reduction = False
 
         self._spec_k_cfg = spec_k_config()
         self._last_k = self.num_speculative_steps
@@ -475,7 +495,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self.block_tables = None
         self.kv_cache_config = None
         self.model_state = None
-        self.req_states = None
+        self.req_states = req_states
         self.tp_rank = 0
         self.tp_size = 4
         self._sampler: Any = None
@@ -500,6 +520,9 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self.draft_tokens = torch.zeros(
             self.max_num_reqs, self.num_speculative_steps, dtype=torch.int64, device=device
         )
+        self.draft_token_confidence_probs = torch.empty_like(
+            self.draft_tokens, dtype=torch.float32
+        )
         self.temperature = torch.zeros(self.max_num_reqs, dtype=torch.float32, device=device)
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self._probabilistic = sc.draft_sample_method == "probabilistic"
@@ -516,6 +539,10 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         self._cudagraph_mode = CUDAGraphMode.NONE
         self._capture_context = None
         self._kv_ready = False
+
+    @property
+    def max_model_len(self) -> int:
+        return self._max_model_len
 
     def set_req_states(self, req_states) -> None:
         self.req_states = req_states
@@ -557,6 +584,20 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                 is_lm_head=True,
             )
         return torch.mm(hidden_states, lm_head.weight.t(), out_dtype=torch.float32)
+
+    def free_unused_weights(self, target_model: nn.Module) -> None:
+        del target_model
+
+    def load_draft_model(
+        self,
+        target_model: nn.Module,
+        target_attn_layer_names: set[str] | None = None,
+    ) -> nn.Module:
+        del target_attn_layer_names
+        if self.model is None:
+            self.load_model(target_model)
+        assert self.model is not None
+        return self.model
 
     def load_model(self, target_model: nn.Module) -> None:
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -865,6 +906,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
     def set_attn(self, model_state, kv_cache_config, block_tables, *extra) -> None:
         del extra
         self._clear_graphs()
+        self._kv_ready = False
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.block_tables = block_tables
@@ -1504,14 +1546,19 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         num_sampled_tokens_cpu=None,
         all_token_ids_cpu=None,
         active_spec_steps: int | None = None,
+        dp_sync_state=None,
+        num_speculative_tokens: int | None = None,
+        **_extra_kwargs,
     ) -> torch.Tensor:
-        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp
+        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp, dp_sync_state
         del mm_inputs, output_copy_event, sampled_token_ids_cpu, num_sampled_tokens_cpu, all_token_ids_cpu
 
         num_reqs = int(input_batch.num_reqs)
         k = self._k_for(num_reqs)
         if active_spec_steps is not None:
             k = min(k, int(active_spec_steps))
+        if num_speculative_tokens is not None:
+            k = min(k, int(num_speculative_tokens))
         self._last_k = k
 
         if num_reqs <= 0 or k <= 0:
@@ -1538,16 +1585,22 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         b_pad = b_graph if b_graph is not None else num_reqs
 
         ext = load_dfly2_ops_ext()
+        qsl_i32 = input_batch.query_start_loc if input_batch.query_start_loc.dtype == torch.int32 else input_batch.query_start_loc.to(torch.int32)
+        sl_i32 = input_batch.seq_lens if input_batch.seq_lens.dtype == torch.int32 else input_batch.seq_lens.to(torch.int32)
+        idx_i32 = input_batch.idx_mapping if input_batch.idx_mapping.dtype == torch.int32 else input_batch.idx_mapping.to(torch.int32)
+        ns_i32 = num_sampled if num_sampled.dtype == torch.int32 else num_sampled.to(torch.int32)
+        nr_i32 = num_rejected if num_rejected.dtype == torch.int32 else num_rejected.to(torch.int32)
+        np_1d = next_prefill_tokens[0] if next_prefill_tokens.ndim >= 2 else next_prefill_tokens
         ext.extract_inputs(
-            input_batch.query_start_loc,
-            input_batch.seq_lens,
-            input_batch.idx_mapping,
+            qsl_i32,
+            sl_i32,
+            idx_i32,
             input_batch.positions,
             last_hidden_states,
-            num_sampled,
-            num_rejected,
+            ns_i32,
+            nr_i32,
             last_sampled,
-            next_prefill_tokens,
+            np_1d,
             self._bufs["anchor_tok"],
             self._bufs["ctx_len"],
             self._bufs["anchor_pos"],
@@ -1580,6 +1633,65 @@ class Inkling2DFly2Speculator(BaseSpeculator):
         return self.draft_tokens[:num_reqs]
 
     # ------------------------------------------------- Shard-local target verification
+    @staticmethod
+    def _no_logits_processors(sampler: Any, idx: np.ndarray) -> bool:
+        if hasattr(sampler, "logit_bias_state") and np.any(
+            sampler.logit_bias_state.use_logit_bias[idx]
+        ):
+            return False
+        if hasattr(sampler, "penalties_state") and hasattr(
+            sampler.penalties_state, "use_penalty"
+        ):
+            if np.any(sampler.penalties_state.use_penalty[idx]):
+                return False
+        if hasattr(sampler, "bad_words_state") and np.any(
+            sampler.bad_words_state.num_bad_words.np[idx]
+        ):
+            return False
+        if hasattr(sampler, "may_mask_logits") and np.any(sampler.may_mask_logits[idx]):
+            return False
+        if hasattr(sampler, "logits_processors"):
+            for lp in sampler.logits_processors:
+                if hasattr(lp, "use_logit_bias") and np.any(lp.use_logit_bias[idx]):
+                    return False
+                if hasattr(lp, "use_penalty") and np.any(lp.use_penalty[idx]):
+                    return False
+                if hasattr(lp, "num_bad_words") and np.any(lp.num_bad_words.np[idx]):
+                    return False
+        return True
+
+    @staticmethod
+    def _make_sampler_output(
+        sampled: torch.Tensor,
+        num_sampled: torch.Tensor,
+        input_batch: InputBatch,
+        rejection_sampler: Any,
+    ) -> SamplerOutput:
+        try:
+            from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+
+            num_sampled_v, num_rejected = get_num_sampled_and_rejected(
+                num_sampled,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                rejection_sampler.sampler.req_states.prefill_len.gpu,
+            )
+            return SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled_v,
+                num_rejected=num_rejected,
+            )
+        except (ImportError, TypeError, AttributeError):
+            return SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+            )
+
     def _all_greedy(self, input_batch: InputBatch) -> bool:
         sampler = self._sampler
         idx = input_batch.idx_mapping_np
@@ -1590,9 +1702,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             np.all(states.temperature.np[idx] == 0.0)
             and states.max_num_logprobs(idx) == NO_LOGPROBS
             and sampler.logprob_token_ids_state.max_num_token_ids(idx) == 0
-            and not np.any(sampler.logit_bias_state.use_logit_bias[idx])
-            and not np.any(sampler.penalties_state.use_penalty[idx])
-            and not np.any(sampler.bad_words_state.num_bad_words.np[idx])
+            and self._no_logits_processors(sampler, idx)
         )
 
     def _local_verify_ok(self, input_batch: InputBatch) -> bool:
@@ -1607,9 +1717,7 @@ class Inkling2DFly2Speculator(BaseSpeculator):
             and np.all(states.min_p.np[idx] == 0.0)
             and states.max_num_logprobs(idx) == NO_LOGPROBS
             and sampler.logprob_token_ids_state.max_num_token_ids(idx) == 0
-            and not np.any(sampler.logit_bias_state.use_logit_bias[idx])
-            and not np.any(sampler.penalties_state.use_penalty[idx])
-            and not np.any(sampler.bad_words_state.num_bad_words.np[idx])
+            and self._no_logits_processors(sampler, idx)
         )
 
     def _samples(self, input_batch: InputBatch) -> bool:
@@ -1694,11 +1802,8 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                     else:
                         sampled = target_ids.view(-1, 1)
                         num_sampled = input_batch.seq_lens.new_ones(input_batch.num_reqs)
-                    output = SamplerOutput(
-                        sampled_token_ids=sampled,
-                        logprobs_tensors=None,
-                        num_nans=None,
-                        num_sampled=num_sampled,
+                    output = self._make_sampler_output(
+                        sampled, num_sampled, input_batch, rejection_sampler
                     )
                 elif self._local_verify_ok(input_batch) and (
                     input_batch.num_draft_tokens == 0
@@ -1732,11 +1837,8 @@ class Inkling2DFly2Speculator(BaseSpeculator):
                         log.info(
                             "inkling_v100.dfly2: shard-local probabilistic rejection sampling active."
                         )
-                    output = SamplerOutput(
-                        sampled_token_ids=sampled,
-                        logprobs_tensors=None,
-                        num_nans=None,
-                        num_sampled=num_sampled,
+                    output = self._make_sampler_output(
+                        sampled, num_sampled, input_batch, rejection_sampler
                     )
 
         if (

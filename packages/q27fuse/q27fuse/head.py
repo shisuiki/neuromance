@@ -51,11 +51,15 @@ class HeadCopy:
     @classmethod
     def from_checkpoint(cls, w8: torch.Tensor, scale: torch.Tensor, vstart: int, nvalid: int) -> "HeadCopy":
         """w8 [N, K] float8_e4m3fn (or its uint8 bits), scale [N] / [N, 1] float (one per row)"""
-        import vllm._C  # noqa: F401
         if w8.dtype == torch.uint8:
             w8 = w8.view(torch.float8_e4m3fn)
         s = scale.float().reshape(-1, 1).contiguous()
-        codes, s16 = torch.ops._C.fp8_qpn8_prepare_sm70(w8.contiguous(), s)[:2]
+        try:
+            from vllm import _sm70_ops as _s70
+            codes, s16 = _s70.fp8_qpn8_prepare_sm70(w8.contiguous(), s)[:2]
+        except Exception:
+            import vllm._C  # noqa: F401
+            codes, s16 = torch.ops._C.fp8_qpn8_prepare_sm70(w8.contiguous(), s)[:2]
         s16 = s16.reshape(-1).contiguous()
         s32 = s.reshape(-1).contiguous()
         if not torch.equal(s16, (s32 * 256).half()):
@@ -124,7 +128,12 @@ def _eligible(scheme, layer) -> str | None:
     if not prefix.endswith("lm_head"):
         return "not an lm_head"
     if not getattr(scheme, "use_sm70_fp8_turbomind", False):
-        return "not 1Cat's SM70 TurboMind FP8 route"
+        try:
+            from vllm.platforms.sm70_qpn import is_sm70_qpn_enabled
+            if not is_sm70_qpn_enabled():
+                return "not SM70 QPN8/TurboMind FP8 route"
+        except Exception:
+            return "not 1Cat's SM70 TurboMind FP8 route"
     w, s = getattr(layer, "weight", None), getattr(layer, "weight_scale", None)
     sh = getattr(layer, "shard_indices", None)
     if not (isinstance(w, torch.Tensor) and w.is_cuda and w.dtype == torch.float8_e4m3fn and w.dim() == 2
@@ -156,6 +165,8 @@ def apply():
         return
     ext()
     prev_pw, prev_aw = cls.process_weights_after_loading, cls.apply_weights
+    import inspect
+    _prev_aw_has_output = "output" in inspect.signature(prev_aw).parameters
 
     def process_weights_after_loading(self, layer):
         why = _eligible(self, layer)
@@ -183,7 +194,13 @@ def apply():
     def apply_weights(self, layer, x, bias=None, output=None):
         hc = getattr(layer, "q27_head", None)
         if hc is None:
-            return prev_aw(self, layer, x, bias, output)
+            if _prev_aw_has_output:
+                return prev_aw(self, layer, x, bias, output)
+            out = prev_aw(self, layer, x, bias)
+            if output is not None:
+                output.copy_(out)
+                return output
+            return out
         if x.dtype != torch.float16:
             raise RuntimeError(f"q27fuse head: fp16 activations required, got {x.dtype}")
         x2 = x.reshape(-1, x.shape[-1])
@@ -197,7 +214,10 @@ def apply():
     cls.process_weights_after_loading = process_weights_after_loading
     cls.apply_weights = apply_weights
     cls._q27_head_patched = True
-    apply_top1()
+    try:
+        apply_top1()
+    except AttributeError:
+        pass
 
 
 def apply_top1():

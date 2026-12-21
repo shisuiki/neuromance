@@ -698,7 +698,8 @@ def install() -> None:
         )
         from vllm.utils.mem_utils import format_gib
     except Exception as exc:
-        log.debug("q4sfuse.ple_bf16: 1Cat ple_layer unavailable (%s)", exc)
+        log.debug("q4sfuse.ple_bf16: 1Cat ple_layer unavailable (%s); trying vLLM 0.35+ hook", exc)
+        _install_v035()
         return
     try:
         from vllm.model_executor.layers.ple_offload_layer import (
@@ -1253,6 +1254,255 @@ def install() -> None:
 
     log.info(
         "q4sfuse.ple_bf16: installed SM70 UVA PLE hook (setting=%s, nvfp4=%s, gguf=%s, bf16_dir=%s)",
+        ple_prec_setting(),
+        active_label(is_gguf=False),
+        active_label(is_gguf=True),
+        bf16_ple_dir(),
+    )
+
+
+def _install_v035() -> None:
+    """Install SM70 pinned-host UVA PLE hook for vendored vLLM 0.35.0+ (NVFP4/FP8 checkpoints).
+
+    GGUF checkpoints already use `Qwen4ExpPLEGGUFEmbeddingMethod` + `Qwen4ExpPLEPinnedHostEmbedding`
+    directly via `ple_uva_gather_ex`. For non-GGUF Q4S checkpoints (e.g. `Qwen4-35B-A3B-NVFP4`),
+    this replaces the GPU-resident single-scale FP8 PLE table (`5.0 GiB` VRAM) with a pinned-host
+    `FP8-g32` (`5.07 GiB` RAM, `0 B` VRAM) or lossless `BF16` (`9.54 GiB` RAM) UVA table loaded
+    from `Q4S_BF16_PLE_DIR` with full async prefetch via `Qwen4ExpPLEPinnedHostEmbedding`.
+    """
+    try:
+        from vllm.models.qwen4_exp.common.ngram_embedding import (
+            Qwen4ExpPLEEmbedding,
+            Qwen4ExpPLEEmbeddingMethod,
+            Qwen4ExpPLEGGUFEmbeddingMethod,
+            Qwen4ExpPLEPinnedHostEmbedding,
+        )
+        from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding
+        from vllm.platforms import current_platform
+        from vllm.utils.platform_utils import is_uva_available
+    except Exception as exc:
+        log.debug("q4sfuse.ple_bf16: vLLM 0.35+ PLE modules unavailable (%s)", exc)
+        return
+
+    if getattr(Qwen4ExpPLEEmbeddingMethod.from_quant_config, "_q4s_v035_ple_patched", False):
+        return
+
+    class _Q4SV035PinnedPLEMethod(Qwen4ExpPLEEmbeddingMethod):
+        supports_pre_processed_weights: bool = False
+        prefer_pinned_host: bool = True
+
+        def __init__(self, mode: int) -> None:
+            super().__init__()
+            self._mode = int(mode)
+            self._row_bytes = int(_MODE_ROW_BYTES[self._mode])
+            self._embedding_dim = _Q4S_PLE_HEAD_DIM
+            self._loaded = False
+
+        def create_weights(
+            self,
+            layer: Qwen4ExpPLEEmbedding,
+            input_size_per_partition: int,
+            output_partition_sizes: list[int],
+            input_size: int,
+            output_size: int,
+            params_dtype: torch.dtype,
+            **extra_weight_attrs: Any,
+        ) -> None:
+            del input_size, output_size, extra_weight_attrs
+            self._embedding_dim = int(input_size_per_partition)
+            local_rows = sum(output_partition_sizes)
+            table = layer.allocate_embedding_weight(local_rows, self._row_bytes, torch.uint8)
+            layer.register_buffer("weight", table, persistent=False)
+            scale_param = torch.nn.Parameter(
+                torch.ones(1, dtype=torch.float32, device="cpu"),
+                requires_grad=False,
+            )
+            layer.register_parameter("weight_scale", scale_param)
+
+        def lookup_dtype(self, layer: torch.nn.Module) -> torch.dtype:
+            return layer.params_dtype
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
+                if getattr(layer, "_uva_weight", None) is None and layer.weight.numel() > 0:
+                    layer._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                        layer.weight
+                    )
+            super().process_weights_after_loading(layer)
+
+        def lookup_from_pinned(
+            self,
+            layer: Qwen4ExpPLEPinnedHostEmbedding,
+            ids: torch.Tensor,
+            output: torch.Tensor,
+        ) -> None:
+            if ids.numel() == 0:
+                return
+            start = layer.shard_indices.org_vocab_start_index
+            end = layer.shard_indices.org_vocab_end_index
+            out_flat = output.reshape(-1, self._embedding_dim)
+            ext = load_ple_uva_ext()
+            owned = (ids >= start) & (ids < end)
+            local_ids = torch.where(owned, ids - start, 0).contiguous()
+            out_of_range_mask = (~owned).contiguous()
+            ext.ple_uva_gather_ex(
+                int(layer._uva_weight.data_ptr()),
+                local_ids,
+                out_flat,
+                self._mode,
+                out_of_range_mask,
+                ple_aux_sms(),
+                uva_aux_smem_bytes(),
+            )
+
+        def dequantize(
+            self,
+            layer: torch.nn.Module,
+            embeddings: torch.Tensor,
+            output_dtype: torch.dtype,
+        ) -> torch.Tensor:
+            del layer
+            return embeddings.to(output_dtype)
+
+    def _load_bf16_shards_v035(
+        embedding: Qwen4ExpPLEPinnedHostEmbedding,
+        split_ngram_parts: int,
+        mode: int,
+    ) -> int:
+        from safetensors import safe_open
+
+        directory = bf16_ple_dir()
+        shard_map = _load_bf16_shard_map(directory)
+        if shard_map is None:
+            raise RuntimeError(f"Q4S BF16 PLE shards not found or incomplete in {directory}")
+
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        tp_start = int(embedding.shard_indices.org_vocab_start_index)
+        tp_end = int(embedding.shard_indices.org_vocab_end_index)
+        org_vocab_size = _Q4S_PLE_ORG_VOCAB_SIZE
+        shard_size = (org_vocab_size + split_ngram_parts - 1) // split_ngram_parts
+
+        by_file: dict[str, list[tuple[int, str, int, int]]] = defaultdict(list)
+        for shard_index in range(split_ngram_parts):
+            c_start = shard_index * shard_size
+            c_rows = max(0, min(shard_size, org_vocab_size - c_start))
+            if c_rows <= 0:
+                continue
+            ov_start = max(c_start, tp_start)
+            ov_end = min(c_start + c_rows, tp_end)
+            if ov_start >= ov_end:
+                continue
+            file_path, key = shard_map[shard_index]
+            by_file[file_path].append((shard_index, key, c_start, c_rows))
+
+        row_bytes = _MODE_ROW_BYTES[mode]
+        dst_table = embedding.weight
+        t0 = time.perf_counter()
+        copied_rows = 0
+        shard_count = 0
+        for file_path in sorted(by_file):
+            with safe_open(file_path, framework="pt", device="cpu") as sf:
+                for shard_index, key, c_start, c_rows in by_file[file_path]:
+                    tensor = sf.get_tensor(key)
+                    if tensor.dtype != torch.bfloat16:
+                        raise ValueError(
+                            f"Expected bfloat16 for {key} in {file_path}, got {tensor.dtype}"
+                        )
+                    ov_start = max(c_start, tp_start)
+                    ov_end = min(c_start + c_rows, tp_end)
+                    src_start = ov_start - c_start
+                    src_end = ov_end - c_start
+                    dst_start = ov_start - tp_start
+                    dst_end = ov_end - tp_start
+                    sub_i16 = tensor[src_start:src_end].contiguous().view(torch.int16)
+                    encoded_u8 = _encode_bf16_rows_to_mode(sub_i16, mode, device)
+                    dst_table[dst_start:dst_end].copy_(encoded_u8)
+                    copied_rows += int(dst_end - dst_start)
+                    shard_count += 1
+
+        if mode != MODE_BF16:
+            torch.cuda.empty_cache()
+
+        if dst_table.numel() > 0:
+            embedding._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                dst_table
+            )
+        elapsed = time.perf_counter() - t0
+        log.info(
+            "q4sfuse.ple_bf16[v0.35]: loaded %d %s PLE rows (%d shards, %.2f GiB, %d B/row) "
+            "from %s in %.2fs [tp_range=%d..%d, pinned=%s, 0B VRAM]",
+            copied_rows,
+            _MODE_NAMES[mode].upper(),
+            shard_count,
+            (copied_rows * row_bytes) / (1 << 30),
+            row_bytes,
+            directory,
+            elapsed,
+            tp_start,
+            tp_end,
+            dst_table.is_pinned(),
+        )
+        return copied_rows
+
+    orig_from_qc = Qwen4ExpPLEEmbeddingMethod.from_quant_config
+    orig_ngram_load = Qwen4ExpNGramEmbedding.load_weights
+
+    @staticmethod
+    def _patched_from_quant_config(
+        quant_config: Any,
+        prefix: str,
+        embedding_dtype: str | None = None,
+    ) -> Qwen4ExpPLEEmbeddingMethod:
+        method = orig_from_qc(quant_config, prefix, embedding_dtype)
+        if (
+            not isinstance(method, Qwen4ExpPLEGGUFEmbeddingMethod)
+            and is_uva_available()
+        ):
+            mode = resolved_mode_for_nvfp4()
+            if mode is not None:
+                load_ple_uva_ext()
+                return _Q4SV035PinnedPLEMethod(mode)
+        return method
+
+    def _patched_ngram_load_v035(
+        self: Any, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str]:
+        embedding = getattr(self, "ngram_embedding", None)
+        method = getattr(embedding, "embedding_method", None)
+        if not isinstance(method, _Q4SV035PinnedPLEMethod):
+            return orig_ngram_load(self, weights)
+
+        loaded: set[str] = set()
+        saw_any_shard = False
+        filtered: list[tuple[str, torch.Tensor]] = []
+        shard_prefix = "ngram_embedding.shard_"
+        for name, loaded_weight in weights:
+            if name.startswith(shard_prefix) and name.endswith(".weight"):
+                shard_text = name[len(shard_prefix) : -len(".weight")]
+                if shard_text.isdigit():
+                    saw_any_shard = True
+                    loaded.add("ngram_embedding.weight")
+                    continue
+            if name == "ngram_embedding.weight_scale":
+                loaded.add(name)
+                continue
+            filtered.append((name, loaded_weight))
+
+        if filtered:
+            loaded.update(orig_ngram_load(self, filtered))
+
+        if saw_any_shard and not method._loaded:
+            _load_bf16_shards_v035(embedding, self.split_ngram_parts, method._mode)
+            method._loaded = True
+            loaded.add("ngram_embedding.weight")
+        return loaded
+
+    _patched_from_quant_config._q4s_v035_ple_patched = True  # type: ignore[attr-defined]
+    Qwen4ExpPLEEmbeddingMethod.from_quant_config = _patched_from_quant_config  # type: ignore[assignment]
+    Qwen4ExpNGramEmbedding.load_weights = _patched_ngram_load_v035  # type: ignore[method-assign]
+    log.info(
+        "q4sfuse.ple_bf16: installed vLLM 0.35+ SM70 pinned-host UVA PLE hook "
+        "(setting=%s, nvfp4=%s, gguf=%s, bf16_dir=%s)",
         ple_prec_setting(),
         active_label(is_gguf=False),
         active_label(is_gguf=True),

@@ -238,7 +238,9 @@ async def _run_one(
                 choices = obj.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
-                    piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                    piece = (delta.get("content") or "") + (
+                        delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    )
                     if piece:
                         now = time.perf_counter()
                         if first_tok_t is None:

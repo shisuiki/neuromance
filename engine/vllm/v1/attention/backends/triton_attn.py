@@ -413,6 +413,7 @@ class TritonAttentionBackend(AttentionBackend):
 
 
 class TritonAttentionImpl(AttentionImpl):
+    _allow_sm70_fp8_kv: ClassVar[bool] = False
     # Per-token-head quant: scale views carved from inline head padding.
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
@@ -520,8 +521,10 @@ class TritonAttentionImpl(AttentionImpl):
             cap = current_platform.get_device_capability()
             cap_str = cap.as_version_str() if cap is not None else "unknown"
             dev = current_platform.get_device_name()
-            if self.kv_cache_dtype.startswith("fp8") and not (
-                current_platform.has_device_capability(89)
+            if (
+                self.kv_cache_dtype.startswith("fp8")
+                and not self._allow_sm70_fp8_kv
+                and not current_platform.has_device_capability(89)
             ):
                 suggested = (
                     "float16" if (cap is None or cap.to_int() < 80) else "bfloat16"

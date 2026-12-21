@@ -166,12 +166,13 @@ def _install_dfly2_speculator_hook() -> None:
         return
     orig_init = sd.init_speculator
 
-    def _wrapped_init_speculator(vllm_config, device):
+    def _wrapped_init_speculator(vllm_config, device, *args, **kwargs):
         if _is_inkling2_dfly2(vllm_config):
             from .dfly2 import Inkling2DFly2Speculator
 
-            return Inkling2DFly2Speculator(vllm_config, device)
-        return orig_init(vllm_config, device)
+            req_states = kwargs.get("req_states", args[0] if args else None)
+            return Inkling2DFly2Speculator(vllm_config, device, req_states=req_states)
+        return orig_init(vllm_config, device, *args, **kwargs)
 
     _wrapped_init_speculator._inkling_v100_wrapped = True  # type: ignore[attr-defined]
     sd.init_speculator = _wrapped_init_speculator

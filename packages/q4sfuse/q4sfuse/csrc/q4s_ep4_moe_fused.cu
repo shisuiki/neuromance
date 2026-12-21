@@ -931,12 +931,12 @@ void ensure_device_ready(int dev) {
   if (g_dev_ready[dev]) return;
 
   const at::cuda::CUDAGuard guard(dev);
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+  int sm_count = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
   TORCH_CHECK(
-      prop.multiProcessorCount >= kGrid,
+      sm_count >= kGrid,
       "q4s_ep4_moe_fused requires >= ", kGrid, " SMs for persistent grid barriers, got ",
-      prop.multiProcessorCount);
+      sm_count);
 
   CUDA_CHECK(cudaFuncSetAttribute(
       q4s_ep4_moe_fused_kernel<false>,
@@ -959,8 +959,8 @@ void ensure_device_ready(int dev) {
       " (< 1 CTA/SM with ", kThreads, " threads and ", kMaxStage,
       " B dynamic SMEM); persistent grid barrier requires >= 1 CTA/SM.");
   TORCH_CHECK(
-      occ * prop.multiProcessorCount >= kGrid,
-      "q4s_ep4_moe_fused_kernel max active blocks ", occ * prop.multiProcessorCount,
+      occ * sm_count >= kGrid,
+      "q4s_ep4_moe_fused_kernel max active blocks ", occ * sm_count,
       " < required grid ", kGrid);
 
   g_dev_ready[dev] = true;

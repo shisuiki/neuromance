@@ -33,7 +33,8 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        # Volta (sm_70) supported via SM70 QPN2/QPN4 & SM70 Marlin fallback.
+        return 70
 
     def create_weights(
         self,

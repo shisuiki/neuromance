@@ -12,6 +12,7 @@
 #include <cutlass/gemm/device/default_gemm_configuration.h>
 #include <cutlass/gemm/kernel/default_gemm.h>
 
+#include "flash_v100_volta.h"
 #include "default_fmha.h"
 
 namespace {
@@ -117,7 +118,7 @@ at::Tensor h3_flash_attention_forward(at::Tensor q, at::Tensor k, at::Tensor v,
               "H3 attention query tile must be 64 or 128");
   const c10::cuda::CUDAGuard guard(q.device());
   auto* properties = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK((properties->major == 7 && (properties->minor == 0 || (properties->minor == 5 && (strstr(properties->name, "V100") || strstr(properties->name, "GV100") || strstr(properties->name, "TITAN V"))))),
+  TORCH_CHECK(flash_v100_is_volta(properties, q.get_device()),
               "H3 FlashAttention-V100 requires SM70");
   int64_t groups64 = q.size(0) * q.size(2);
   int64_t blocks64 = ((q.size(1) + query_tile - 1) / query_tile) * groups64;

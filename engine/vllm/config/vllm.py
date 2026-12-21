@@ -1544,6 +1544,10 @@ class VllmConfig:
             "PYTORCH_CUDA_ALLOC_CONF", ""
         ):
             return
+        if self.kv_transfer_config.kv_connector == "OffloadingConnector":
+            # OffloadingConnector uses host-local CUDA copies on virtual addresses
+            # rather than RDMA/IB physical-page memory registrations.
+            return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
 

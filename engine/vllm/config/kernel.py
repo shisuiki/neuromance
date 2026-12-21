@@ -471,6 +471,14 @@ class KernelConfig:
     kernels at startup instead of stalling the first requests that hit each
     bucket. Costs one dummy forward per bucket (164 at 8192 tokens)."""
 
+    sm70_sparse_target_sampling: bool | None = None
+    """Enable Volta SM70 compact top-k target rejection sampling for greedy drafts.
+    Defaults to True on Volta GPUs (including under volta-forever)."""
+
+    sm70_sparse_target_reference_check: bool | None = None
+    """Guard Volta SM70 compact top-k target rejection against boundary ties/cutoffs
+    with exact dense fallback (default True)."""
+
     # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
     # to the shared JIT warmup infrastructure.
     # https://github.com/vllm-project/vllm/pull/47451
@@ -733,6 +741,12 @@ class KernelConfig:
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
         from vllm.platforms import current_platform
+        from vllm.platforms.volta import is_volta_gpu
+
+        if self.sm70_sparse_target_sampling is None:
+            self.sm70_sparse_target_sampling = bool(is_volta_gpu())
+        if self.sm70_sparse_target_reference_check is None:
+            self.sm70_sparse_target_reference_check = True
 
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)

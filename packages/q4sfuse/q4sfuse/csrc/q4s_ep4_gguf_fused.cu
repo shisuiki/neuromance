@@ -1225,24 +1225,24 @@ void ensure_device_ready(int dev) {
   if (g_dev_ready[dev]) return;
 
   const at::cuda::CUDAGuard guard(dev);
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+  int sm_count = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
   TORCH_CHECK(
-      prop.multiProcessorCount >= kGrid,
-      "q4s_ep4_gguf_fused requires >= ", kGrid, " SMs, got ", prop.multiProcessorCount);
+      sm_count >= kGrid,
+      "q4s_ep4_gguf_fused requires >= ", kGrid, " SMs, got ", sm_count);
 
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShNone>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShFp16>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShQ8_0>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShNone>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShFp16>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShQ8_0>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShNone>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShFp16>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShQ8_0>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShNone>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShFp16>(prop.multiProcessorCount);
-  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShQ8_0>(prop.multiProcessorCount);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShNone>(sm_count);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ8_0, kShQ8_0>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShNone>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ6_K, kShQ8_0>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShNone>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeQ6_K, kQTypeQ8_0, kShQ8_0>(sm_count);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShNone>(sm_count);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShQ8_0>(sm_count);
 
   g_dev_ready[dev] = true;
 }

@@ -1850,7 +1850,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            sparse_out: Any = None
+            if (
+                input_batch.num_reqs > 0
+                and input_batch.num_draft_tokens > 0
+                and self.rejection_sampler is not None
+                and self.speculator is not None
+                and self.masked_token_ids is None
+                and grammar_output is None
+                and self.draft_early_exit is None
+                and hasattr(self.speculator, "try_sample_target")
+            ):
+                sparse_out = self.speculator.try_sample_target(
+                    self.model,
+                    self.rejection_sampler,
+                    sample_hidden_states,
+                    input_batch,
+                    grammar_output,
+                    allow_graph=True,
+                )
+            if isinstance(sparse_out, SamplerOutput):
+                return sparse_out, sparse_out.num_sampled, sparse_out.num_rejected
+            if sparse_out is not None and hasattr(sparse_out, "logits"):
+                logits = sparse_out.logits
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

@@ -124,7 +124,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             )
 
     owner = owners.get(False)
-    if owner is None:
+    if owner is None or getattr(owner, "_q4s_nvfp4", None) is not None:
         return
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (

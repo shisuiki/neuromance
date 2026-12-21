@@ -1,4 +1,5 @@
 #include "sm70_policy.h"
+#include "../sm70_volta_check.h"
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
@@ -1743,7 +1744,7 @@ void launch_qpn2_coop_batch(const uint8_t* codes, const uint8_t* scales,
                             int k, int m, float global_scale,
                             cudaStream_t stream) {
   const int row_blocks = (m + RowTiles * 8 - 1) / (RowTiles * 8);
-  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int sms = vllm::sm70::sm_count();
   const bool rebias =
       global_scale > 0.0f && global_scale <= 65504.0f / (16384.0f * 480.0f);
   const int pairs = (n + 63) / 64;
@@ -1853,7 +1854,7 @@ void launch_qpn2_paired_gated_batch(const uint8_t* codes, const uint8_t* scales,
                                     half* k16_output, int hidden, int k, int m,
                                     float global_scale, cudaStream_t stream) {
   const int row_blocks = (m + RowTiles * 8 - 1) / (RowTiles * 8);
-  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int sms = vllm::sm70::sm_count();
   const bool rebias =
       global_scale > 0.0f && global_scale <= 65504.0f / (16384.0f * 480.0f);
   if ((hidden / 32) * row_blocks < sms) {
@@ -1954,8 +1955,7 @@ void launch_qpn2(const uint8_t* codes, const uint8_t* scales, const half* input,
     // including the reserved E4M3 code interpreted as 480 by this decoder.
     if (m <= 2 * kQpn2RowsPerCta && global_scale > 0 &&
         global_scale <= 65504.0f / (16384.0f * 480.0f)) {
-      const int sms =
-          at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+      const int sms = vllm::sm70::sm_count();
       if constexpr (SplitK == 8) {
         if (k == 5120 && row_blocks == 1 && n / 32 >= sms) {
           nvfp4_qpn2_projection_sm70_kernel<5120, 32, 8, TurboMindLayout,
@@ -2087,8 +2087,7 @@ void launch_qpn2_gated(const uint8_t* codes, const uint8_t* scales,
       // 480 bounds the decoder even for the reserved E4M3 code. Larger
       // global scales retain the general path to avoid intermediate overflow.
       if (global_scale > 0 && global_scale <= 65504.0f / (16384.0f * 480.0f)) {
-        const int sms =
-            at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        const int sms = vllm::sm70::sm_count();
         if (hidden / 32 < sms) {
           const dim3 grid16 = TurboMindLayout ? dim3(row_blocks, hidden / 16)
                                               : dim3(hidden / 16, row_blocks);
@@ -2427,8 +2426,7 @@ void nvfp4_qpn2_gated_sm70_impl(torch::Tensor out, torch::Tensor input,
       const auto gscale = static_cast<float>(global_scale);
       const bool rebias =
           gscale > 0.0f && gscale <= 65504.0f / (16384.0f * 480.0f);
-      const int sms =
-          at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+      const int sms = vllm::sm70::sm_count();
       if (hidden / 32 < sms) {
         if (accumulator_chains == 1) {
           auto kernel =
@@ -2937,7 +2935,7 @@ void nvfp4_qpn2_gdn_in_conv1d_sm70_out(
   const long long idx_stride = state_indices.stride(0);
   if (batch == 1 && m <= 8) {
     vllm::sm70::k16_clear();
-    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int sms = vllm::sm70::sm_count();
     const bool use_split8 = (n / 32) > 2 * sms;
     if (use_split8) {
       nvfp4_qpn2_gdn_in_conv1d_sm70_kernel<8><<<n / 32, 256, 0, stream>>>(

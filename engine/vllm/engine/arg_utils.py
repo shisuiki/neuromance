@@ -831,6 +831,7 @@ class EngineArgs:
     mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
+    partial_prefix_cache: bool = CacheConfig.partial_prefix_cache
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
@@ -1490,6 +1491,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-match-unit", **cache_kwargs["prefix_match_unit"]
+        )
+        cache_group.add_argument(
+            "--partial-prefix-cache", **cache_kwargs["partial_prefix_cache"]
         )
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
@@ -2459,6 +2463,7 @@ class EngineArgs:
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,
             prefix_match_unit=self.prefix_match_unit,
+            partial_prefix_cache=self.partial_prefix_cache,
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),

@@ -4477,8 +4477,8 @@ at::Tensor flash_attention_grouped_sparse_page4_plan(
               "grouped sparse page4 planner tensors must share one device");
 
   c10::cuda::CUDAGuard device_guard(logical_indices.device());
-  const auto* properties = at::cuda::getCurrentDeviceProperties();
-  const size_t opt_in_shared_memory = properties->sharedMemPerBlockOptin;
+  const size_t opt_in_shared_memory =
+      flash_v100_optin_smem_bytes(logical_indices.get_device());
   constexpr size_t small_table_bytes =
       GroupedSparsePlanner<kGroupedSparseSmallHashCapacity>::kSharedMemory;
   TORCH_CHECK(opt_in_shared_memory >= small_table_bytes,
@@ -4962,12 +4962,13 @@ at::Tensor flash_attention_grouped_sparse_page4(
               "all grouped sparse page4 tensors must be on the same device");
 
   c10::cuda::CUDAGuard device_guard(q.device());
-  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  const size_t opt_in_shared_memory =
+      flash_v100_optin_smem_bytes(q.get_device());
   const size_t shared_mem = sizeof(GroupedVerifySmem);
-  TORCH_CHECK(properties->sharedMemPerBlockOptin >= shared_mem,
+  TORCH_CHECK(opt_in_shared_memory >= shared_mem,
               "grouped sparse page4 needs ", shared_mem,
               " bytes of opt-in shared memory per block; the device has ",
-              properties->sharedMemPerBlockOptin);
+              opt_in_shared_memory);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const dim3 grid(1, 1, static_cast<unsigned>(num_groups));
 #define LAUNCH_GROUPED_SPARSE_PAGE4(KV_DTYPE_CODE)                             \
@@ -5019,8 +5020,7 @@ bool flash_attention_grouped_sparse_page4_device_supported(
     cudaGetLastError();
     return false;
   }
-  const auto* properties = at::cuda::getDeviceProperties(device_index);
-  return properties->sharedMemPerBlockOptin >=
+  return flash_v100_optin_smem_bytes(static_cast<int>(device_index)) >=
          std::max(sizeof(GroupedVerifySmem),
                   GroupedSparsePlanner<
                       kGroupedSparseSmallHashCapacity>::kSharedMemory);
@@ -5699,11 +5699,7 @@ at::Tensor flash_attention_decode_paged_xqa(
   const int g6_qk_pipeline_warps =
       use_g6_qk_pipeline ? xqa_g6_qk_pipeline_warps() : 0;
   const int g6_p1024_route_seq_len =
-      use_g6_p1024_auto ? (at::cuda::getDeviceProperties(q.get_device())
-                               ->multiProcessorCount +
-                           1) *
-                              1024
-                        : 0;
+      use_g6_p1024_auto ? (flash_v100_sm_count(q.get_device()) + 1) * 1024 : 0;
   const int g6_p1024_sawtooth_p1024_mid_seq_len =
       use_g6_p1024_sawtooth ? xqa_g6_p1024_sawtooth_p1024_mid_seq_len() : 0;
   const int g6_p1024_sawtooth_p256_long_seq_len =
@@ -5747,9 +5743,7 @@ at::Tensor flash_attention_decode_paged_xqa(
           : XQABatchContextRoute::kDisabled;
   const int e5m2_g6_dual_cta_seq_len =
       use_e5m2_g6_dual_cta
-          ? at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount *
-                    1024 +
-                1
+          ? flash_v100_sm_count(q.get_device()) * 1024 + 1
           : 0;
   const int e5m2_p1024_begin =
       use_e5m2_g6_dual_cta ? xqa_e5m2_p1024_begin() : 0;
@@ -5765,8 +5759,7 @@ at::Tensor flash_attention_decode_paged_xqa(
   const int e5m2_p1024_one_cta_launch_num_partitions =
       use_e5m2_g6_dual_cta
           ? std::min(e5m2_p1024_launch_num_partitions,
-                     at::cuda::getDeviceProperties(q.get_device())
-                         ->multiProcessorCount)
+                     flash_v100_sm_count(q.get_device()))
           : 0;
   const bool use_e5m2_partition_page_ids =
       use_e5m2_g6_dual_cta && xqa_e5m2_partition_page_ids_enabled();

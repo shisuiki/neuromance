@@ -11,7 +11,7 @@ paths to native `HMMA.884` `flash_attn_v100` kernels (`flash_attn_decode_paged`,
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -61,6 +61,8 @@ def _get_flash_v100():
 
 class FlashAttnV100Impl(TritonAttentionImpl):
     """Native Volta (sm_70) Flash-V100 attention with Triton fallback."""
+
+    _allow_sm70_fp8_kv: ClassVar[bool] = True
 
     def forward(
         self,

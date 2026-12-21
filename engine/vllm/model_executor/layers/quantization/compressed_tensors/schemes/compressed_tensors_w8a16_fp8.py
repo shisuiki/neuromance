@@ -51,8 +51,8 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # turing and up
-        return 75
+        # Volta (sm_70) supported via SM70 QPN8 & SM70 Marlin fallback.
+        return 70
 
     def create_weights(
         self,

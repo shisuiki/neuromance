@@ -573,15 +573,137 @@ def _gvr2_topk(
     )
 
 
+@triton.jit
+def _qsa_gather_single_request_keys_kernel(
+    cache_ptr,
+    page_table_ptr,
+    keys_ptr,
+    valid_ptr,
+    stride_cache_page,
+    stride_cache_token,
+    stride_cache_dim,
+    stride_table_page,
+    stride_keys_row,
+    columns,
+    num_pages,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    column = tl.program_id(0)
+    dims = tl.arange(0, BLOCK_D)
+    logical_page = column // PAGE_SIZE
+    page_offset = column % PAGE_SIZE
+    physical_page = tl.load(
+        page_table_ptr + logical_page * stride_table_page,
+        mask=(column < columns) & (logical_page < PAGE_TABLE_WIDTH),
+        other=-1,
+    )
+    valid = (column < columns) & (physical_page >= 0) & (physical_page < num_pages)
+    safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+    key = tl.load(
+        cache_ptr
+        + safe_page * stride_cache_page
+        + page_offset * stride_cache_token
+        + dims * stride_cache_dim,
+        mask=valid & (dims < HEAD_DIM),
+        other=0.0,
+    )
+    tl.store(
+        keys_ptr + column * stride_keys_row + dims,
+        key,
+        mask=(column < columns) & (dims < HEAD_DIM),
+    )
+    tl.store(valid_ptr + column, valid, mask=column < columns)
+
+
+@triton.jit
+def _qsa_relu_headsum_visible_kernel(
+    score_ptr,
+    visible_ptr,
+    key_valid_ptr,
+    logits_ptr,
+    stride_score_row,
+    stride_score_column,
+    stride_logits_row,
+    width,
+    column_start,
+    NUM_HEADS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    absolute_columns = column_start + columns
+    visible = tl.load(visible_ptr + row)
+    key_valid = tl.load(
+        key_valid_ptr + absolute_columns,
+        mask=columns < width,
+        other=0,
+    ).to(tl.int1)
+    live = (columns < width) & (absolute_columns < visible) & key_valid
+    score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for head in range(NUM_HEADS):
+        values = tl.load(
+            score_ptr
+            + (row * NUM_HEADS + head) * stride_score_row
+            + columns * stride_score_column,
+            mask=columns < width,
+            other=0.0,
+        ).to(tl.float32)
+        score += tl.maximum(values, 0.0)
+    tl.store(
+        logits_ptr + row * stride_logits_row + absolute_columns,
+        tl.where(live, score, -float("inf")),
+        mask=columns < width,
+    )
+
+
+def _load_sm70_lex_topk() -> bool:
+    try:
+        from vllm.platforms.sm70_qsa import (
+            ensure_sm70_qsa_loaded,
+            is_sm70_qsa_enabled,
+        )
+
+        if not is_sm70_qsa_enabled():
+            return False
+        ensure_sm70_qsa_loaded()
+        return hasattr(torch.ops, "_C") and hasattr(
+            torch.ops._C, "qsa_lexicographic_topk"
+        )
+    except Exception:
+        return False
+
+
 def _volta_topk(
     logits: torch.Tensor,
     visible_blocks: torch.Tensor,
     block_topk: int,
     block_indices: torch.Tensor,
+    *,
+    prefill: bool = True,
 ) -> None:
-    """CUDA-graph-safe Volta top-k selection avoiding SM80+ persistent_topk."""
+    """Volta top-k selection using native SM70 lexicographic Top-512 when available."""
     num_rows, width = logits.shape
     if num_rows == 0:
+        return
+    if (
+        block_topk == 512
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and block_indices.dtype == torch.int32
+        and block_indices.is_contiguous()
+        and _load_sm70_lex_topk()
+    ):
+        vis_i32 = (
+            visible_blocks[:num_rows]
+            if visible_blocks.dtype == torch.int32 and visible_blocks.is_contiguous()
+            else visible_blocks[:num_rows].to(torch.int32).contiguous()
+        )
+        torch.ops._C.qsa_lexicographic_topk(
+            logits, vis_i32, block_indices[:num_rows], 512, not prefill
+        )
         return
     vis = visible_blocks[:num_rows].to(torch.int32).unsqueeze(1)
     if width <= block_topk:
@@ -616,7 +738,9 @@ def _topk(
     from vllm.platforms.volta import is_volta_gpu
 
     if is_volta_gpu():
-        _volta_topk(logits, visible_blocks, block_topk, block_indices)
+        _volta_topk(
+            logits, visible_blocks, block_topk, block_indices, prefill=prefill
+        )
         return
     cooperative_supported = (
         logits.shape[0] <= 64
@@ -724,6 +848,242 @@ def qsa_select_paged_decode(
     )
 
 
+def _qsa_prefill_cublas_request_sm70(
+    q_req: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table_row: torch.Tensor,
+    visible_req: torch.Tensor,
+    out_req: torch.Tensor,
+    columns: int,
+) -> None:
+    """Score and select Top-512 blocks for one prefill request via Volta cuBLAS + SM70 Top-K."""
+    rows, num_heads, head_dim = q_req.shape
+    if rows == 0:
+        return
+    block_topk = 512
+    if columns <= block_topk:
+        vis = visible_req.to(torch.int32).unsqueeze(1)
+        cols_idx = torch.arange(
+            block_topk, device=q_req.device, dtype=torch.int32
+        ).unsqueeze(0)
+        out_req.copy_(torch.where(cols_idx < vis, cols_idx, -1))
+        return
+
+    # Gather this request's compressed keys once into contiguous [columns, head_dim] FP16.
+    keys = torch.empty((columns, head_dim), dtype=k_cache.dtype, device=q_req.device)
+    key_valid = torch.empty(columns, dtype=torch.uint8, device=q_req.device)
+    _qsa_gather_single_request_keys_kernel[(columns,)](
+        k_cache,
+        page_table_row,
+        keys,
+        key_valid,
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(3),
+        page_table_row.stride(0),
+        keys.stride(0),
+        columns,
+        k_cache.shape[0],
+        PAGE_SIZE=k_cache.shape[1],
+        PAGE_TABLE_WIDTH=page_table_row.shape[0],
+        HEAD_DIM=head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=4,
+    )
+
+    # Optional TP2/TP4 row partitioning (QSA indexer is replicated across TP ranks).
+    tp_group = None
+    tp_world = 1
+    try:
+        from vllm.distributed import get_tp_group
+
+        tp_group = get_tp_group()
+        tp_world = int(tp_group.world_size)
+    except Exception:
+        tp_group = None
+        tp_world = 1
+
+    use_tp_partition = tp_group is not None and tp_world in (2, 4) and rows >= 320
+    tp_folded8 = False
+    tp_folded4 = False
+    tp_step = 0
+    if use_tp_partition:
+        assert tp_group is not None
+        rk = int(tp_group.rank_in_group)
+        if tp_world == 4 and (rows & 7) == 0 and rows >= 2048:
+            tp_folded8 = True
+            h_step = rows >> 3
+            s0 = slice(rk * h_step, (rk + 1) * h_step)
+            s1 = slice((7 - rk) * h_step, (8 - rk) * h_step)
+            q_work = torch.cat((q_req[s0], q_req[s1]), dim=0)
+            vis_work = torch.cat((visible_req[s0], visible_req[s1]), dim=0)
+            tp_step = 2 * h_step
+            work_out = torch.empty(
+                (tp_step, block_topk), dtype=torch.int32, device=q_req.device
+            )
+            valid_work_rows = tp_step
+        elif tp_world == 2 and (rows & 3) == 0 and rows >= 2048:
+            tp_folded4 = True
+            h_step = rows >> 2
+            s0 = slice(rk * h_step, (rk + 1) * h_step)
+            s1 = slice((3 - rk) * h_step, (4 - rk) * h_step)
+            q_work = torch.cat((q_req[s0], q_req[s1]), dim=0)
+            vis_work = torch.cat((visible_req[s0], visible_req[s1]), dim=0)
+            tp_step = 2 * h_step
+            work_out = torch.empty(
+                (tp_step, block_topk), dtype=torch.int32, device=q_req.device
+            )
+            valid_work_rows = tp_step
+        else:
+            tp_step = triton.cdiv(rows, tp_world)
+            r_start = min(rk * tp_step, rows)
+            r_end = min(r_start + tp_step, rows)
+            q_work = q_req[r_start:r_end]
+            vis_work = visible_req[r_start:r_end]
+            work_out = torch.empty(
+                (tp_step, block_topk), dtype=torch.int32, device=q_req.device
+            )
+            valid_work_rows = r_end - r_start
+    else:
+        q_work = q_req
+        vis_work = visible_req
+        work_out = out_req
+        valid_work_rows = rows
+
+    # Bound both logits buffer (<= 32 MiB) and cuBLAS score tile (<= 32 MiB)
+    # so 16 GiB V100 GPUs never trigger CUDACachingAllocator OOM retries.
+    tile_budget_bytes = 32 * 1024 * 1024
+    rows_per_chunk = max(1, tile_budget_bytes // max(columns * 4, 1))
+    chunk_cap = min(valid_work_rows, rows_per_chunk)
+    logits_buf = (
+        torch.empty((chunk_cap, columns), dtype=torch.float32, device=q_req.device)
+        if chunk_cap > 0
+        else None
+    )
+
+    vis_i32 = (
+        vis_work
+        if vis_work.dtype == torch.int32 and vis_work.is_contiguous()
+        else vis_work.to(torch.int32).contiguous()
+    )
+
+    for q0 in range(0, valid_work_rows, rows_per_chunk):
+        q1 = min(q0 + rows_per_chunk, valid_work_rows)
+        n_cur = q1 - q0
+        assert logits_buf is not None
+        logits = logits_buf[:n_cur]
+        q2 = q_work[q0:q1].contiguous().reshape(n_cur * num_heads, head_dim)
+        vis_chunk = vis_i32[q0:q1]
+        bytes_per_col = max(1, n_cur * num_heads * 4)
+        tile_cols = max(256, min(columns, tile_budget_bytes // bytes_per_col))
+        tile_cols = max(256, (tile_cols // 256) * 256)
+        for c0 in range(0, columns, tile_cols):
+            c1 = min(c0 + tile_cols, columns)
+            width = c1 - c0
+            scores = torch.mm(q2, keys[c0:c1].t(), out_dtype=torch.float32)
+            _qsa_relu_headsum_visible_kernel[(n_cur, triton.cdiv(width, 256))](
+                scores,
+                vis_chunk,
+                key_valid,
+                logits,
+                scores.stride(0),
+                scores.stride(1),
+                logits.stride(0),
+                width,
+                c0,
+                NUM_HEADS=num_heads,
+                BLOCK_N=256,
+                num_warps=4,
+            )
+            del scores
+        torch.ops._C.qsa_lexicographic_topk(
+            logits, vis_chunk, work_out[q0:q1], block_topk, False
+        )
+
+    del logits_buf, keys, key_valid
+
+    if use_tp_partition:
+        assert tp_group is not None
+        gathered = tp_group.all_gather(work_out, dim=0)
+        if tp_folded8:
+            h_step = rows >> 3
+            for k in range(4):
+                out_req[k * h_step : (k + 1) * h_step].copy_(
+                    gathered[2 * k * h_step : (2 * k + 1) * h_step]
+                )
+                out_req[(7 - k) * h_step : (8 - k) * h_step].copy_(
+                    gathered[(2 * k + 1) * h_step : (2 * k + 2) * h_step]
+                )
+        elif tp_folded4:
+            h_step = rows >> 2
+            for k in range(2):
+                out_req[k * h_step : (k + 1) * h_step].copy_(
+                    gathered[2 * k * h_step : (2 * k + 1) * h_step]
+                )
+                out_req[(3 - k) * h_step : (4 - k) * h_step].copy_(
+                    gathered[(2 * k + 1) * h_step : (2 * k + 2) * h_step]
+                )
+        else:
+            out_req.copy_(gathered[:rows])
+
+
+def _maybe_qsa_prefill_cublas_sm70(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    block_topk: int,
+    block_indices: torch.Tensor,
+    logits_width: int,
+) -> bool:
+    from vllm.platforms.volta import is_volta_gpu
+
+    if (
+        not is_volta_gpu(q.device.index)
+        or torch.cuda.is_current_stream_capturing()
+        or block_topk != 512
+        or q.dtype != torch.float16
+        or k_cache.dtype != torch.float16
+        or q.shape[1:] != (4, 128)
+        or k_cache.ndim != 4
+        or k_cache.shape[2] != 1
+        or k_cache.shape[3] != 128
+        or block_indices.dtype != torch.int32
+        or not block_indices.is_contiguous()
+        or not _load_sm70_lex_topk()
+    ):
+        return False
+
+    num_reqs = int(page_table.shape[0])
+    rows = int(q.shape[0])
+    if num_reqs == 0 or rows == 0:
+        return True
+
+    if num_reqs == 1:
+        _qsa_prefill_cublas_request_sm70(
+            q, k_cache, page_table[0], visible_blocks, block_indices, logits_width
+        )
+        return True
+
+    qsl = query_start_loc.tolist()
+    base = int(qsl[0])
+    for r in range(num_reqs):
+        r0 = int(qsl[r]) - base
+        r1 = int(qsl[r + 1]) - base
+        if r1 <= r0:
+            continue
+        _qsa_prefill_cublas_request_sm70(
+            q[r0:r1],
+            k_cache,
+            page_table[r],
+            visible_blocks[r0:r1],
+            block_indices[r0:r1],
+            logits_width,
+        )
+    return True
+
+
 def qsa_select_paged_prefill(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -763,12 +1123,38 @@ def qsa_select_paged_prefill(
         max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
     )
 
+    if _maybe_qsa_prefill_cublas_sm70(
+        q,
+        k_cache,
+        page_table,
+        query_start_loc,
+        visible_blocks,
+        token_topk // compress_ratio,
+        block_indices,
+        logits_width,
+    ):
+        return
+
     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
-    # always allocate the worst case to avoid memory fragmentation.
-    max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    # On 16 GB Volta GPUs, cap the default logits workspace to 64 MiB (unless the
+    # user explicitly overrides VLLM_SPARSE_INDEXER_MAX_LOGITS_MB) so long-context
+    # prefill does not spike 512 MiB past KV cache headroom.
+    max_logits_mb = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    import os
+
+    if "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB" not in os.environ:
+        from vllm.platforms.volta import is_volta_gpu
+
+        if is_volta_gpu():
+            max_logits_mb = min(max_logits_mb, 64)
+    max_logits_bytes = max_logits_mb * 1024 * 1024
     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
 
-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
+    needed_bytes = min(rows, rows_per_chunk) * logits_width * 4
+    budget_bytes = max(
+        min(max_logits_bytes, needed_bytes),
+        logits_width * 4,
+    )
     logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
 
     topk_workspace = torch.empty(

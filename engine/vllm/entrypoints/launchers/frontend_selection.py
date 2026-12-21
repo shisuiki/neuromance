@@ -36,7 +36,18 @@ DRY_RUN_TIMEOUT_S = 120
 # entry point). `amd-quark` (in the ROCm requirements) only turns an
 # `online_quant_config` in `--additional-config` into the quantization method and
 # HF config overrides before the model config is built.
-_FRONTEND_NEUTRAL_GENERAL_PLUGINS = frozenset({("amd-quark", "quark_online_quant")})
+_FRONTEND_NEUTRAL_GENERAL_PLUGINS = frozenset(
+    {
+        ("amd-quark", "quark_online_quant"),
+        # NEUROMANCE worker/engine-only Volta plugins (never touch HTTP frontend).
+        ("q4sfuse", "q4sfuse"),
+        ("q27fuse", "q27fuse"),
+        ("inkling-v100", "inkling_v100"),
+        ("neuromance-kv", "neuromance_kv"),
+        ("neuromance-kv", "honeycomb_kv"),
+        ("honeycomb-kv", "honeycomb_kv"),
+    }
+)
 
 # `Platform` hooks that only the Python frontend calls.
 _PYTHON_ONLY_PLATFORM_HOOKS = ("validate_request", "get_max_output_tokens")

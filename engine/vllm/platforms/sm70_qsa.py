@@ -45,8 +45,13 @@ def ensure_sm70_qsa_loaded() -> Any:
             qsa_dir / "qsa_dense_sm70.cu",
             qsa_dir / "qsa_indexer_sm70.cu",
             qsa_dir / "qsa_device_history_sm70.cu",
+            qsa_dir / "qsa_lexicographic_topk_sm70.cu",
+            qsa_dir / "gdn_verify_sm70.cu",
         ]
-        watch_headers = [csrc / "sm70_volta_check.h"]
+        watch_headers = [
+            csrc / "sm70_volta_check.h",
+            qsa_dir / "qsa_lexicographic_topk.cuh",
+        ]
         logger.info_once(
             "Loading NEUROMANCE native sm_70 QSA extension (%s)",
             _EXT_NAME,

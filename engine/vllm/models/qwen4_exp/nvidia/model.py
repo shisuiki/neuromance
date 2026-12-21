@@ -1190,6 +1190,27 @@ class Qwen4ExpForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_topk_tokens_and_logits(
+        self, hidden_states: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.logits_processor.get_topk_tokens_and_logits(
+            self.lm_head, hidden_states, top_k
+        )
+
+    def get_topk_tokens_and_logits_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        return self.logits_processor.get_topk_tokens_and_logits_with_fallback(
+            self.lm_head, hidden_states, top_k
+        )
+
+    def get_compact_target_probe_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        return self.logits_processor.get_compact_target_probe_with_fallback(
+            self.lm_head, hidden_states, top_k
+        )
+
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.model._mtp_hidden_buffer
 
@@ -1451,6 +1472,25 @@ class Qwen4ExpForConditionalGeneration(
         cls, vllm_config: VllmConfig
     ) -> tuple[MambaSpec, ...]:
         return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)
+
+    def get_topk_tokens_and_logits(
+        self, hidden_states: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_topk_tokens_and_logits(hidden_states, top_k)
+
+    def get_topk_tokens_and_logits_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        return self.language_model.get_topk_tokens_and_logits_with_fallback(
+            hidden_states, top_k
+        )
+
+    def get_compact_target_probe_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        return self.language_model.get_compact_target_probe_with_fallback(
+            hidden_states, top_k
+        )
 
 
 __all__ = [

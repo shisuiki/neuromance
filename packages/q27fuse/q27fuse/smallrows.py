@@ -237,9 +237,13 @@ def apply():
     global _REG
     from . import ops
     if not _REG:
-        from vllm._sm70.policy import register_policy_op
-        register_policy_op("q27_fp8_gated", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
-                           "int nacc, bool prefetch, str[]? native_policy=None) -> ()", gated_impl, gated_fake)
+        ops._register_policy_op(
+            "q27_fp8_gated",
+            "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
+            "int nacc, bool prefetch, str[]? native_policy=None) -> ()",
+            gated_impl,
+            gated_fake,
+        )
         _REG = True
         if not getattr(ops, "_sr_wrapped", False):
             m_ext = ops.mlp_ext

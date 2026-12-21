@@ -397,6 +397,157 @@ def discover_refine_plan(
     return RefinePlan(backend="none", groups={}, signature="refine=none")
 
 
+def discover_refine_plan_v035(
+    config: Any,
+    include_host_refine: bool = True,
+) -> RefinePlan:
+    """Deterministically compute Host-UVA refinement layout from vLLM 0.35+ OffloadingConfig.
+
+    NOTE: `RefinePlan.groups` is keyed by the *positional* index (`0..len(config.groups)-1`)
+    matching `CanonicalKVCaches.group_data_refs` and `DevicePointerGroupInfo.group_idx`.
+    """
+    if not include_host_refine or not _env_truthy("HONEYCOMB_KV_REFINE", "1"):
+        return RefinePlan(backend="none", groups={}, signature="refine=disabled")
+
+    model_name = str(getattr(getattr(config, "model", None), "name", "") or "").lower()
+    cfg_groups = tuple(getattr(config, "groups", ()) or ())
+    blocks_per_chunk = int(
+        getattr(getattr(config, "cache", None), "blocks_per_chunk", 1) or 1
+    )
+
+    is_q4s = (
+        "qwen4" in model_name
+        or "qwen38_flash" in model_name
+        or any(
+            "indexer.compressed_key_cache" in ln
+            for g in cfg_groups
+            for ln in getattr(g, "layer_names", ())
+        )
+    )
+    is_q27 = (
+        ("qwen3_next" in model_name)
+        or ("qwen3-next" in model_name)
+        or ("qwen3.8-27b" in model_name)
+        or ("qwen3_5" in model_name)
+        or ("qwen3.5" in model_name)
+    )
+    is_inkling = "inkling" in model_name
+
+    # 1. Q4S NVFP4 QSA Host-UVA refinement slab
+    if is_q4s:
+        slot_b, desc = _q4s_host_slot_bytes()
+        if slot_b > 0:
+            groups: dict[int, RefineGroupSpec] = {}
+            for pos, g in enumerate(cfg_groups):
+                # Full-attention groups have sliding_window_size_in_chunks is None
+                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
+                    continue
+                qsa_layers = tuple(
+                    ln
+                    for ln in getattr(g, "layer_names", ())
+                    if "indexer" not in ln
+                    and "compressed_key_cache" not in ln
+                    and "raw_key_cache" not in ln
+                    and "linear_attn" not in ln
+                    and ".ple" not in ln
+                )
+                if not qsa_layers:
+                    continue
+                bs = int(getattr(g, "tokens_per_block", 0) or 0)
+                if bs <= 0:
+                    continue
+                per_layer_gpu = bs * slot_b
+                extra_cpu = len(qsa_layers) * per_layer_gpu * blocks_per_chunk
+                groups[pos] = RefineGroupSpec(
+                    group_idx=pos,
+                    layer_names=qsa_layers,
+                    per_layer_gpu_block_bytes=per_layer_gpu,
+                    vllm_block_size=bs,
+                    extra_cpu_bytes_per_block=extra_cpu,
+                )
+            if groups:
+                sig = (
+                    f"q4s:{desc}:"
+                    + ",".join(
+                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
+                        for p, s in sorted(groups.items())
+                    )
+                )
+                return RefinePlan(backend="q4s", groups=groups, signature=sig)
+
+    # 2. Q27 TS-QJL2 Host-UVA slab
+    if is_q27 or _env_truthy("Q27_TS_QJL2", "0"):
+        sub_b, mtp_on, desc = _q27_host_sub_bytes()
+        if sub_b > 0:
+            groups = {}
+            for pos, g in enumerate(cfg_groups):
+                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
+                    continue
+                bs = int(getattr(g, "tokens_per_block", 0) or 0)
+                if bs <= 0 or (bs % 16) != 0:
+                    continue
+                attn_layers = tuple(
+                    ln
+                    for ln in getattr(g, "layer_names", ())
+                    if "linear_attn" not in ln and (("mtp" not in ln.lower()) or mtp_on)
+                )
+                if not attn_layers:
+                    continue
+                per_layer_gpu = (bs // 16) * sub_b
+                extra_cpu = len(attn_layers) * per_layer_gpu * blocks_per_chunk
+                groups[pos] = RefineGroupSpec(
+                    group_idx=pos,
+                    layer_names=attn_layers,
+                    per_layer_gpu_block_bytes=per_layer_gpu,
+                    vllm_block_size=bs,
+                    extra_cpu_bytes_per_block=extra_cpu,
+                )
+            if groups:
+                sig = (
+                    f"q27:{desc}:"
+                    + ",".join(
+                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
+                        for p, s in sorted(groups.items())
+                    )
+                )
+                return RefinePlan(backend="q27", groups=groups, signature=sig)
+
+    # 3. Inkling TS-QJL2 Host-UVA slab
+    if is_inkling or _env_truthy("INKLING_TS_QJL2", "0"):
+        sub_b, desc = _inkling_host_sub_bytes()
+        if sub_b > 0:
+            groups = {}
+            for pos, g in enumerate(cfg_groups):
+                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
+                    continue
+                bs = int(getattr(g, "tokens_per_block", 0) or 0)
+                if bs <= 0 or (bs % 16) != 0:
+                    continue
+                attn_layers = tuple(getattr(g, "layer_names", ()))
+                if not attn_layers:
+                    continue
+                per_layer_gpu = (bs // 16) * 2 * sub_b
+                extra_cpu = len(attn_layers) * per_layer_gpu * blocks_per_chunk
+                groups[pos] = RefineGroupSpec(
+                    group_idx=pos,
+                    layer_names=attn_layers,
+                    per_layer_gpu_block_bytes=per_layer_gpu,
+                    vllm_block_size=bs,
+                    extra_cpu_bytes_per_block=extra_cpu,
+                )
+            if groups:
+                sig = (
+                    f"inkling:{desc}:"
+                    + ",".join(
+                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
+                        for p, s in sorted(groups.items())
+                    )
+                )
+                return RefinePlan(backend="inkling", groups=groups, signature=sig)
+
+    return RefinePlan(backend="none", groups={}, signature="refine=none")
+
+
 def resolve_refine_group(
     plan: RefinePlan,
     group_idx: int,
@@ -556,7 +707,13 @@ def _get_cudart_memcpy_async():
     if _CUDART_MEMCPY_ASYNC is not None:
         return _CUDART_MEMCPY_ASYNC
     lib = None
-    for cand in ("libcudart.so", "libcudart.so.12", "libcudart.so.12.8", "libcudart.so.12.9"):
+    for cand in (
+        "libcudart.so",
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so.12.8",
+        "libcudart.so.12.9",
+    ):
         try:
             lib = ctypes.CDLL(cand)
             break

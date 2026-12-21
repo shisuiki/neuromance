@@ -45,98 +45,131 @@ def apply():
     from . import ops
 
     ops.register_op()
-    apply_mlp()
-    apply_fp8()
-    apply_qkprep()
-    apply_attn()
+    for _name, _fn in (
+        ("apply_mlp", apply_mlp),
+        ("apply_fp8", apply_fp8),
+        ("apply_qkprep", apply_qkprep),
+        ("apply_attn", apply_attn),
+    ):
+        try:
+            _fn()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse.patch: skipped 1Cat-only %s (%s)", _name, exc)
     if _on("Q27_ATTNV"):         # [merge] opt-out knob Q27_ATTNV=0 (p14's attention routing)
-        from . import attnv      # [attnv] verify rows / drafter first pass / B = 1 decode -> csrc/attn_mq.cu
-        attnv.apply()            # [attnv]
+        try:
+            from . import attnv      # [attnv] verify rows / drafter first pass / B = 1 decode -> csrc/attn_mq.cu
+            attnv.apply()            # [attnv]
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse.patch: skipped 1Cat-only attnv (%s)", exc)
     # q27_gdn_core reads each batch's GDN metadata, so it must split the compiled graph like 1Cat's GDN core ops (the
     # plugin loads before the engine config is built, so the default splitting list picks it up)
     from vllm.config.compilation import CompilationConfig
-    if "vllm::q27_gdn_core" not in CompilationConfig._attention_ops:
+    if hasattr(CompilationConfig, "_attention_ops") and "vllm::q27_gdn_core" not in CompilationConfig._attention_ops:
         CompilationConfig._attention_ops.append("vllm::q27_gdn_core")
-    apply_gdn()
+    try:
+        apply_gdn()
+    except (ImportError, AttributeError) as exc:
+        log.info("q27fuse.patch: skipped 1Cat-only apply_gdn (%s)", exc)
     # >>> q27 gdnv: MTP GDN verify/decode core with our own replay records (gdnv.py, csrc/gdn_verify.cu); wraps the
     # GDN layer patched by apply_gdn
     if _on("Q27_GDNV"):          # [merge] opt-out knob Q27_GDNV=0 (1Cat's GDN verify op and replay records)
-        from . import gdnv
-        gdnv.apply()
+        try:
+            from . import gdnv
+            gdnv.apply()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse.patch: skipped 1Cat-only gdnv (%s)", exc)
     # <<< q27 gdnv
-    from . import smallrows      # smallrows: MLP variants, GDN in-projection, FP8 9..64-row table + gated gate_up
-    smallrows.apply()
-    from . import pf2            # [prefill2] prefill paths above the graph range (pf2.py; opt-out knobs Q27_PF_*)
-    pf2.apply()                  # [prefill2]
-    L = qwen3_5.Qwen3_5DecoderLayer
-    if getattr(L, "_q27_patched", False):
-        return
-    orig_init = L.__init__
+    try:
+        from . import smallrows      # smallrows: MLP variants, GDN in-projection, FP8 9..64-row table + gated gate_up
+        smallrows.apply()
+    except (ImportError, AttributeError) as exc:
+        log.info("q27fuse.patch: skipped 1Cat-only smallrows (%s)", exc)
+    try:
+        from . import pf2            # [prefill2] prefill paths above the graph range (pf2.py; opt-out knobs Q27_PF_*)
+        pf2.apply()                  # [prefill2]
+    except (ImportError, AttributeError) as exc:
+        log.info("q27fuse.patch: skipped 1Cat-only pf2 (%s)", exc)
+    def _patch_decoder_layer(L):
+        if getattr(L, "_q27_patched", False):
+            return
+        orig_init = L.__init__
+        orig_forward = L.forward
 
-    def __init__(self, vllm_config, layer_type, prefix=""):
-        orig_init(self, vllm_config, layer_type, prefix)
-        cfg = vllm_config.model_config.hf_text_config
-        # 1Cat's speculative route (sm70_dflash2_direct_attention_output: MTP / DFlash2 at TP 2/4) keeps its own forward
-        self._q27_on = (cfg.model_type == "qwen3_5_text" and cfg.hidden_size == 5120 and not self.layer_scale
-                        and vllm_config.model_config.dtype == torch.float16
-                        and not getattr(self, "sm70_dflash2_direct_attention_output", False))
-        tp = get_tensor_model_parallel_world_size()
-        if self._q27_on:
-            if tp != 4:
-                raise RuntimeError(f"q27fuse supports TP4 only (tensor parallel size {tp}); unset Q27_FUSE")
-            from vllm.distributed import get_tp_group
-            self._q27_group = get_tp_group().unique_name
-            proj = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
-            proj.reduce_results = False
-            if self.layer_idx != cfg.num_hidden_layers - 1:
-                self.mlp.down_proj.reduce_results = False
-            else:   # [prefill3] the model's final norm reads the WHOLE residual after this layer's post-attention boundary,
-                from . import pf2   # so pf2's prefill boundary must not leave it row-sharded there (target-only route)
-                pf2.FULL_RESIDUAL.append(self.post_attention_layernorm)
-        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 \
-            import CompressedTensorsW4A4Fp4
-        self._q27_mlp = False
-        if isinstance(getattr(self.mlp.gate_up_proj, "scheme", None), CompressedTensorsW4A4Fp4) and isinstance(
-                getattr(self.mlp.down_proj, "scheme", None), CompressedTensorsW4A4Fp4):
-            ops._MLPS[self.layer_idx] = self.mlp
-            from . import pf3                                        # [prefill3] Job 5: the norm feeding this MLP
-            pf3.POSTNORMS[self.layer_idx] = self.post_attention_layernorm
-            # with 1Cat's own layer forward (MTP's verifier route) the sole-copy weights are reached through
-            # Qwen2MoeMLP.forward (apply_mlp)
-            self.mlp._q27_idx = self.layer_idx
-            self._q27_mlp = self._q27_on
-        if self.layer_idx == 0:
-            log.warning("q27fuse: Qwen3.8 decoder layer %s: %s (tp=%d)", prefix,
-                        "fused all-reduce + norm route" if self._q27_on else "1Cat's forward", tp)
+        def __init__(self, vllm_config, layer_type, *args, prefix="", **kwargs):
+            orig_init(self, vllm_config, layer_type, *args, prefix=prefix, **kwargs)
+            cfg = vllm_config.model_config.hf_text_config
+            # 1Cat's speculative route (sm70_dflash2_direct_attention_output: MTP / DFlash2 at TP 2/4) keeps its own forward,
+            # and vLLM 0.35+ without sm70_tp4_all_reduce_gemma_rms_norm also keeps standard Qwen3_5DecoderLayer.forward
+            # (routing MLP through apply_mlp's q27_mlp_local).
+            self._q27_on = (cfg.model_type == "qwen3_5_text" and cfg.hidden_size == 5120
+                            and not getattr(self, "layer_scale", None)
+                            and vllm_config.model_config.dtype == torch.float16
+                            and hasattr(torch.ops.vllm, "sm70_tp4_all_reduce_gemma_rms_norm")
+                            and not getattr(self, "sm70_dflash2_direct_attention_output", False))
+            tp = get_tensor_model_parallel_world_size()
+            if self._q27_on:
+                if tp != 4:
+                    raise RuntimeError(f"q27fuse supports TP4 only (tensor parallel size {tp}); unset Q27_FUSE")
+                from vllm.distributed import get_tp_group
+                self._q27_group = get_tp_group().unique_name
+                proj = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
+                proj.reduce_results = False
+                if self.layer_idx != cfg.num_hidden_layers - 1:
+                    self.mlp.down_proj.reduce_results = False
+                else:   # [prefill3] the model's final norm reads the WHOLE residual after this layer's post-attention boundary,
+                    from . import pf2   # so pf2's prefill boundary must not leave it row-sharded there (target-only route)
+                    pf2.FULL_RESIDUAL.append(self.post_attention_layernorm)
+            from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 \
+                import CompressedTensorsW4A4Fp4
+            self._q27_mlp = False
+            if isinstance(getattr(self.mlp.gate_up_proj, "scheme", None), CompressedTensorsW4A4Fp4) and isinstance(
+                    getattr(self.mlp.down_proj, "scheme", None), CompressedTensorsW4A4Fp4):
+                ops._MLPS[self.layer_idx] = self.mlp
+                from . import pf3                                        # [prefill3] Job 5: the norm feeding this MLP
+                pf3.POSTNORMS[self.layer_idx] = self.post_attention_layernorm
+                # with 1Cat's own layer forward (MTP's verifier route) or vLLM 0.35's nvidia forward,
+                # the sole-copy weights are reached through Qwen2MoeMLP/Qwen3MoeMLP.forward (apply_mlp)
+                self.mlp._q27_idx = self.layer_idx
+                self._q27_mlp = self._q27_on
+            if self.layer_idx == 0:
+                log.warning("q27fuse: Qwen3.8 decoder layer %s: %s (tp=%d)", prefix,
+                            "fused all-reduce + norm route" if self._q27_on else "1Cat/vLLM forward", tp)
 
-    def forward(self, hidden_states, residual, positions=None, **kwargs):
-        if not self._q27_on:
-            return L._q27_orig_forward(self, hidden_states, residual, positions=positions, **kwargs)
-        if residual is None:
-            residual = hidden_states.float()               # the fused op takes an FP32 residual
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
+        def forward(self, hidden_states, residual, positions=None, **kwargs):
+            if not self._q27_on:
+                return orig_forward(self, hidden_states, residual, positions=positions, **kwargs)
+            if residual is None:
+                residual = hidden_states.float()               # the fused op takes an FP32 residual
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
+                    hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon,
+                    self._q27_group)
+            if self.layer_type == "linear_attention":
+                # take the GDN output as a value: passing a preallocated output buffer costs one extra copy kernel per
+                # layer (the buffer crosses the piecewise split at the recurrent core, so inductor must write it)
+                out = self.linear_attn(hidden_states=hidden_states, output=None)
+            else:
+                out = torch.empty_like(hidden_states)
+                self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
             hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
-                hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon,
+                out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon,
                 self._q27_group)
-        if self.layer_type == "linear_attention":
-            # take the GDN output as a value: passing a preallocated output buffer costs one extra copy kernel per
-            # layer (the buffer crosses the piecewise split at the recurrent core, so inductor must write it)
-            out = self.linear_attn(hidden_states=hidden_states, output=None)
-        else:
-            out = torch.empty_like(hidden_states)
-            self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
-        hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
-            out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon,
-            self._q27_group)
-        if self._q27_mlp:          # all-reduces only in the last layer (down_proj.reduce_results)
-            return torch.ops.vllm.q27_mlp(hidden_states, self.layer_idx), residual
-        return self.mlp(hidden_states), residual
+            if self._q27_mlp:          # all-reduces only in the last layer (down_proj.reduce_results)
+                return torch.ops.vllm.q27_mlp(hidden_states, self.layer_idx), residual
+            return self.mlp(hidden_states), residual
 
-    L._q27_orig_forward = L.forward
-    L.__init__ = __init__
-    L.forward = forward
-    L._q27_patched = True
+        L._q27_orig_forward = orig_forward
+        L.__init__ = __init__
+        L.forward = forward
+        L._q27_patched = True
+
+    _patch_decoder_layer(qwen3_5.Qwen3_5DecoderLayer)
+    try:
+        from vllm.models.qwen3_5.nvidia import model as qwen3_5_nv
+        _patch_decoder_layer(qwen3_5_nv.Qwen3_5DecoderLayer)
+    except (ImportError, AttributeError):
+        pass
 
 
 def apply_gdn():
@@ -238,11 +271,14 @@ def apply_mlp():
     """Pack every NVFP4 MLP projection for mlp_fp4.cu from its checkpoint tensors in place of 1Cat's own weight
     processing (which would repack them for TurboMind/QPN2); our layout is the only copy."""
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes import compressed_tensors_w4a4_nvfp4 as S
-    from vllm.model_executor.models import qwen2_moe
+    try:
+        from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as _MLPCls
+    except ImportError:
+        from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as _MLPCls
     from torch.nn import Parameter
     from . import ops
-    if not getattr(qwen2_moe.Qwen2MoeMLP, "_q27_patched", False):
-        orig_mlp_forward = qwen2_moe.Qwen2MoeMLP.forward
+    if not getattr(_MLPCls, "_q27_patched", False):
+        orig_mlp_forward = _MLPCls.forward
 
         def mlp_forward(self, x):
             # a layer whose forward is 1Cat's (MTP) still runs our kernels; the all-reduce stays outside the op, in the
@@ -256,8 +292,8 @@ def apply_mlp():
                 out = tensor_model_parallel_all_reduce(out)
             return out
 
-        qwen2_moe.Qwen2MoeMLP.forward = mlp_forward
-        qwen2_moe.Qwen2MoeMLP._q27_patched = True
+        _MLPCls.forward = mlp_forward
+        _MLPCls._q27_patched = True
     cls = S.CompressedTensorsW4A4Fp4
     if getattr(cls, "_q27_patched", False):
         return
@@ -298,6 +334,8 @@ def apply_fp8():
     pat_dp_mlp = re.compile(r".*\.mlp\.down_proj$")
     pat_dp_gdn = re.compile(r".*\.linear_attn\.out_proj$")
     orig_pw, orig_aw = cls.process_weights_after_loading, cls.apply_weights
+    import inspect
+    _orig_aw_has_output = "output" in inspect.signature(orig_aw).parameters
     counter = {"n": 0}
 
     def process_weights_after_loading(self, layer):
@@ -342,7 +380,13 @@ def apply_fp8():
                int(layer.sm70_fp8_qpn8_split_k), int(layer.sm70_fp8_qpn8_nacc),
                bool(layer.sm70_fp8_qpn8_prefetch), self.native_ops.arguments)
             return out2.reshape(out_shape)
-        return orig_aw(self, layer, x, bias, output)
+        if _orig_aw_has_output:
+            return orig_aw(self, layer, x, bias, output)
+        out = orig_aw(self, layer, x, bias)
+        if output is not None:
+            output.copy_(out)
+            return output
+        return out
 
     cls.process_weights_after_loading = process_weights_after_loading
     cls.apply_weights = apply_weights
@@ -352,6 +396,7 @@ def apply_fp8():
 def apply_qkprep():
     """Enable 1Cat's fused q/k norm + MRoPE + gate + FP8 KV-cache op (Qwen3NextAttention.sm70_qk_rope_prep) without a
     speculative config. Same eligibility test as 1Cat's constructor, minus the verifier-config term."""
+    from vllm.model_executor.layers.attention import sm70_qwen38_qk_rope  # noqa: F401 (1Cat-only)
     from vllm.model_executor.models import qwen3_next
     from vllm.platforms import current_platform
     from vllm.config import get_current_vllm_config
@@ -360,9 +405,9 @@ def apply_qkprep():
         return
     orig_init = cls.__init__
 
-    def __init__(self, config, model_config=None, cache_config=None, quant_config=None, prefix=""):
-        orig_init(self, config, model_config, cache_config, quant_config, prefix)
-        if self.sm70_qk_rope_prep:
+    def __init__(self, config, model_config=None, cache_config=None, quant_config=None, *args, prefix="", **kwargs):
+        orig_init(self, config, model_config, cache_config, quant_config, *args, prefix=prefix, **kwargs)
+        if getattr(self, "sm70_qk_rope_prep", False):
             return
         rope = self.rotary_emb
         ok = (current_platform.is_cuda()

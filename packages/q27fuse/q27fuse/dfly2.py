@@ -31,6 +31,13 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
+try:
+    from vllm.v1.worker.gpu.spec_decode.speculator import (
+        DraftModelSpeculator as _SpeculatorBase,
+    )
+except ImportError:
+    _SpeculatorBase = BaseSpeculator  # type: ignore[assignment,misc]
+
 log = logging.getLogger("q27fuse.dfly2")
 
 TARGET_KV_LAYERS = (47, 55, 63)
@@ -106,11 +113,15 @@ class QPN8Linear(nn.Module):
 
     @classmethod
     def from_fp8(cls, w8: torch.Tensor, scale: torch.Tensor, device: torch.device) -> "QPN8Linear":
-        import vllm._C  # noqa: F401
         out_f, in_f = int(w8.shape[0]), int(w8.shape[1])
         w8_g = w8.to(device=device, dtype=torch.float8_e4m3fn).contiguous()
         sc_g = scale.to(device=device, dtype=torch.float32).reshape(out_f, 1).contiguous()
-        codes, s16 = torch.ops._C.fp8_qpn8_prepare_sm70(w8_g, sc_g)[:2]
+        try:
+            from vllm import _sm70_ops as _s70
+            codes, s16 = _s70.fp8_qpn8_prepare_sm70(w8_g, sc_g)[:2]
+        except Exception:
+            import vllm._C  # noqa: F401
+            codes, s16 = torch.ops._C.fp8_qpn8_prepare_sm70(w8_g, sc_g)[:2]
         return cls(codes, s16, in_f, out_f)
 
     @classmethod
@@ -464,10 +475,10 @@ def _resolve_target_lm(target_model: nn.Module) -> nn.Module:
     return lm if lm is not None else target_model
 
 
-class Q27DFly2Speculator(BaseSpeculator):
-    """vLLM v1.5.4 BaseSpeculator driving Q27DFly2DraftModel with shared target KV and FULL CUDA graphs."""
+class Q27DFly2Speculator(_SpeculatorBase):
+    """vLLM BaseSpeculator/DraftModelSpeculator driving Q27DFly2DraftModel with shared target KV and FULL CUDA graphs."""
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(self, vllm_config: VllmConfig, device: torch.device, req_states: Any = None):
         self.vllm_config = vllm_config
         self.device = device
         sc = vllm_config.speculative_config
@@ -478,13 +489,26 @@ class Q27DFly2Speculator(BaseSpeculator):
         assert 1 <= self.num_speculative_steps <= 5, f"DFly2 supports K in 1..5, got {self.num_speculative_steps}"
 
         self.max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
-        self.max_model_len = int(vllm_config.model_config.max_model_len)
+        self._max_model_len = int(vllm_config.model_config.max_model_len)
         self.vocab_size = int(vllm_config.model_config.get_vocab_size())
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = bool(getattr(vllm_config.model_config, "use_fp64_gumbel", False))
         self.supports_mm_inputs = False
         self.draft_step_listener = None
         self.query_cudagraph_manager = None
+        # vLLM 0.35.0 DraftModelSpeculator compatibility attributes (zero draft KV groups).
+        self.draft_attn_layer_names: set[str] = set()
+        self.dcp_size: int = 1
+        self.dp_size: int = int(getattr(vllm_config.parallel_config, "data_parallel_size", 1))
+        self.dp_rank: int = int(getattr(vllm_config.parallel_config, "data_parallel_rank", 0))
+        self.eplb_state = None
+        self.early_exit = None
+        self.acceptance_estimator = None
+        self.enable_adaptive_verification = False
+        self.can_reuse_target_attn_metadata = True
+        self.num_query_per_req = 1
+        self.pcp_manager = None
+        self.use_local_argmax_reduction = False
 
         from . import spec_k
         self._spec_k_cfg = spec_k.config()
@@ -498,7 +522,7 @@ class Q27DFly2Speculator(BaseSpeculator):
         self.block_tables = None
         self.kv_cache_config = None
         self.model_state = None
-        self.req_states = None
+        self.req_states = req_states
         self.screen_head = None
         self.tp_group_name = ""
         self.tp_rank = 0
@@ -506,6 +530,7 @@ class Q27DFly2Speculator(BaseSpeculator):
 
         # Sampling state buffers
         self.draft_tokens = torch.zeros(self.max_num_reqs, self.num_speculative_steps, dtype=torch.int64, device=device)
+        self.draft_token_confidence_probs = torch.empty_like(self.draft_tokens, dtype=torch.float32)
         self.temperature = torch.zeros(self.max_num_reqs, dtype=torch.float32, device=device)
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.draft_logits: torch.Tensor | None = None
@@ -531,6 +556,10 @@ class Q27DFly2Speculator(BaseSpeculator):
         self._emb_vstart = 0
         self._kv_ready = False
         self._sparse_target_enabled = (os.environ.get("Q27_SPARSE_TARGET", "1") or "1").strip() != "0"
+
+    @property
+    def max_model_len(self) -> int:
+        return self._max_model_len
 
     def set_req_states(self, req_states) -> None:
         self.req_states = req_states
@@ -568,6 +597,20 @@ class Q27DFly2Speculator(BaseSpeculator):
             grammar_output,
             allow_graph=allow_graph,
         )
+
+    def free_unused_weights(self, target_model: nn.Module) -> None:
+        del target_model
+
+    def load_draft_model(
+        self,
+        target_model: nn.Module,
+        target_attn_layer_names: set[str] | None = None,
+    ) -> nn.Module:
+        del target_attn_layer_names
+        if self.model is None:
+            self.load_model(target_model)
+        assert self.model is not None
+        return self.model
 
     def load_model(self, target_model: nn.Module) -> None:
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
@@ -733,6 +776,7 @@ class Q27DFly2Speculator(BaseSpeculator):
     def set_attn(self, model_state, kv_cache_config, block_tables, *extra) -> None:
         del extra
         self._clear_graphs()
+        self._kv_ready = False
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.block_tables = block_tables
@@ -931,13 +975,17 @@ class Q27DFly2Speculator(BaseSpeculator):
         if hc is not None and 1 <= B <= 128:
             pairs = self._bufs["top1_pairs"][:B]
             hc.top1(h_corr, out_ptr=pairs.data_ptr())
-            custom = lp._maybe_custom_top1_argmax(pairs)
-            if custom is not None:
-                return custom
+            if hasattr(lp, "_maybe_custom_top1_argmax"):
+                custom = lp._maybe_custom_top1_argmax(pairs)
+                if custom is not None:
+                    return custom
             from vllm.distributed import tensor_model_parallel_all_gather
             gathered = tensor_model_parallel_all_gather(pairs, dim=-1).view(B, self.tp_size, 2)
             return gathered[:, :, 1].gather(dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
-        return self.target_lm.get_top_tokens(h_corr)
+        if hasattr(self.target_lm, "get_top_tokens"):
+            return self.target_lm.get_top_tokens(h_corr)
+        logits = self.target_lm.compute_logits(h_corr)
+        return logits.argmax(dim=-1).to(torch.int64)
 
     def _run_dfly2_core(self, B: int, K_active: int, skip_attn: bool = False) -> None:
         """Execute full DFly2-KV V2 draft step (W4 + DirectPush + hoisted W_mega_h) on persistent buffers."""
@@ -1185,14 +1233,19 @@ class Q27DFly2Speculator(BaseSpeculator):
         num_sampled_tokens_cpu=None,
         all_token_ids_cpu=None,
         active_spec_steps: int | None = None,
+        dp_sync_state=None,
+        num_speculative_tokens: int | None = None,
+        **_extra_kwargs,
     ) -> torch.Tensor:
-        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp
+        del attn_metadata, slot_mappings, aux_hidden_states, num_tokens_across_dp, dp_sync_state
         del mm_inputs, output_copy_event, sampled_token_ids_cpu, num_sampled_tokens_cpu, all_token_ids_cpu
 
         num_reqs = int(input_batch.num_reqs)
         k = self._k_for(num_reqs)
         if active_spec_steps is not None:
             k = min(k, int(active_spec_steps))
+        if num_speculative_tokens is not None:
+            k = min(k, int(num_speculative_tokens))
         self._last_k = k
 
         if num_reqs <= 0 or k <= 0:
@@ -1219,16 +1272,22 @@ class Q27DFly2Speculator(BaseSpeculator):
         b_pad = b_graph if b_graph is not None else num_reqs
 
         # Extract per-request inputs on GPU (zero CPU sync!)
+        qsl_i32 = input_batch.query_start_loc if input_batch.query_start_loc.dtype == torch.int32 else input_batch.query_start_loc.to(torch.int32)
+        sl_i32 = input_batch.seq_lens if input_batch.seq_lens.dtype == torch.int32 else input_batch.seq_lens.to(torch.int32)
+        idx_i32 = input_batch.idx_mapping if input_batch.idx_mapping.dtype == torch.int32 else input_batch.idx_mapping.to(torch.int32)
+        ns_i32 = num_sampled if num_sampled.dtype == torch.int32 else num_sampled.to(torch.int32)
+        nr_i32 = num_rejected if num_rejected.dtype == torch.int32 else num_rejected.to(torch.int32)
+        np_1d = next_prefill_tokens[0] if next_prefill_tokens.ndim >= 2 else next_prefill_tokens
         dfly2_ext().extract_inputs(
-            input_batch.query_start_loc,
-            input_batch.seq_lens,
-            input_batch.idx_mapping,
+            qsl_i32,
+            sl_i32,
+            idx_i32,
             input_batch.positions,
             last_hidden_states,
-            num_sampled,
-            num_rejected,
+            ns_i32,
+            nr_i32,
             last_sampled,
-            next_prefill_tokens,
+            np_1d,
             self._bufs["anchor_tok"],
             self._bufs["ctx_len"],
             self._bufs["ctx_len_6"],
@@ -1265,13 +1324,14 @@ def apply() -> None:
 
     orig_init = SD.init_speculator
 
-    def init_speculator(vllm_config: VllmConfig, device: torch.device):
+    def init_speculator(vllm_config: VllmConfig, device: torch.device, *args: Any, **kwargs: Any):
         sc = vllm_config.speculative_config
         if sc is not None and sc.method == "mtp" and enabled():
             log.warning("q27fuse.dfly2: replacing EagleSpeculator/Qwen3_5MTP with Q27DFly2Speculator (%s, K=%d)",
                         os.path.basename(ckpt_path().rstrip("/")), sc.num_speculative_tokens)
-            return Q27DFly2Speculator(vllm_config, device)
-        return orig_init(vllm_config, device)
+            req_states = kwargs.get("req_states", args[0] if args else None)
+            return Q27DFly2Speculator(vllm_config, device, req_states=req_states)
+        return orig_init(vllm_config, device, *args, **kwargs)
 
     SD.init_speculator = init_speculator
     MR.init_speculator = init_speculator

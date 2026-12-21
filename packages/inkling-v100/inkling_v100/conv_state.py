@@ -40,12 +40,19 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheSpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+try:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+    _V035_KV_CONFIG = False
+except ImportError:
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    FullAttentionSpec = None  # type: ignore[assignment,misc]
+    SlidingWindowSpec = None  # type: ignore[assignment,misc]
+    _V035_KV_CONFIG = True
 
 from .ops.sconv import ring_conv_metadata, sconv_seq_metadata, short_conv
 
@@ -128,6 +135,19 @@ def resolve_ring_apc_retention(stride: int, reuse_window: int) -> int | None:
     return max(aligned, min_win)
 
 
+def _group_block_size(g) -> int:
+    if hasattr(g, "block_size"):
+        return int(g.block_size)
+    return int(g.kv_cache_spec.block_size)
+
+
+def _group_is_full_attention(g) -> bool:
+    if not _V035_KV_CONFIG:
+        return isinstance(g.kv_cache_spec, FullAttentionSpec)
+    mgr_cls = getattr(g, "manager_cls", None)
+    return mgr_cls is FullAttentionManager
+
+
 def select_ring_apc_anchor_group(kv_cache_config: KVCacheConfig) -> tuple[int, int] | None:
     """Deterministic target FullAttention group `(group_id, block_size)` shared by EngineCore and Workers."""
     groups = kv_cache_config.kv_cache_groups
@@ -135,14 +155,14 @@ def select_ring_apc_anchor_group(kv_cache_config: KVCacheConfig) -> tuple[int, i
         return None
     # Prefer a target FullAttention group (excludes DSpark draft `self_attn` groups).
     for gid, g in enumerate(groups):
-        if isinstance(g.kv_cache_spec, FullAttentionSpec) and not any(
+        if _group_is_full_attention(g) and not any(
             "self_attn" in ln for ln in g.layer_names
         ):
-            return gid, g.kv_cache_spec.block_size
+            return gid, _group_block_size(g)
     for gid, g in enumerate(groups):
-        if isinstance(g.kv_cache_spec, FullAttentionSpec):
-            return gid, g.kv_cache_spec.block_size
-    return 0, groups[0].kv_cache_spec.block_size
+        if _group_is_full_attention(g):
+            return gid, _group_block_size(g)
+    return 0, _group_block_size(groups[0])
 
 
 def resolve_ring_apc_stride(kv_cache_config: KVCacheConfig) -> int:
@@ -150,7 +170,7 @@ def resolve_ring_apc_stride(kv_cache_config: KVCacheConfig) -> int:
     groups = kv_cache_config.kv_cache_groups
     lcm_bs = 1
     for g in groups:
-        lcm_bs = math.lcm(lcm_bs, g.kv_cache_spec.block_size)
+        lcm_bs = math.lcm(lcm_bs, _group_block_size(g))
     raw = os.environ.get("INKLING_RING_APC_STRIDE", "").strip()
     req = int(raw) if raw else RING_APC_DEFAULT_STRIDE
     if req <= 0:
@@ -551,6 +571,7 @@ class _RingConvRuntime:
         # Per-slot tracking of requests needing prefix restore on first forward
         self._pending_restore_slots: set[int] = set()
         self._slot_req_id: dict[int, str] = {}
+        self._req_id_to_slot: dict[str, int] = {}
         self._slot_last_end: dict[int, int] = {}
 
         # Per-step checkpoint capture plans (drained in `commit_step()` right after forward)
@@ -573,19 +594,38 @@ class _RingConvRuntime:
         self.layers.append(layer)
         return idx
 
-    def on_add_request(self, req_index: int, num_computed_tokens: int) -> None:
+    def on_add_request(
+        self, req_index: int, num_computed_tokens: int, req_id: str | None = None
+    ) -> None:
         if not self.apc_enabled:
             return
-        self._slot_req_id.pop(req_index, None)
+        old_rid = self._slot_req_id.pop(req_index, None)
+        if old_rid is not None and self._req_id_to_slot.get(old_rid) == req_index:
+            self._req_id_to_slot.pop(old_rid, None)
+        if req_id is not None:
+            self._req_id_to_slot[req_id] = req_index
         self._slot_last_end.pop(req_index, None)
         if num_computed_tokens > 0:
             self._pending_restore_slots.add(req_index)
         else:
             self._pending_restore_slots.discard(req_index)
 
-    def on_remove_request(self, req_index: int) -> None:
+    def on_remove_request(self, req_index_or_id: int | str) -> None:
+        if isinstance(req_index_or_id, str):
+            req_index = self._req_id_to_slot.pop(req_index_or_id, None)
+            if req_index is None:
+                for slot, rid in list(self._slot_req_id.items()):
+                    if rid == req_index_or_id:
+                        req_index = slot
+                        break
+            if req_index is None:
+                return
+        else:
+            req_index = req_index_or_id
         self._pending_restore_slots.discard(req_index)
-        self._slot_req_id.pop(req_index, None)
+        old_rid = self._slot_req_id.pop(req_index, None)
+        if old_rid is not None and self._req_id_to_slot.get(old_rid) == req_index:
+            self._req_id_to_slot.pop(old_rid, None)
         self._slot_last_end.pop(req_index, None)
 
     def _ensure_apc_ready(self, kv_cache_config: KVCacheConfig) -> _RingAPCCheckpointPool | None:
@@ -1183,19 +1223,35 @@ def _install_ring_apc_engine_core_hooks() -> None:
                 # stride-aligned prompt ends, multi-turn reply ends, and periodic
                 # branching prefixes all hit while preserving high multi-session capacity.
                 retention_logged: int | None = None
+                coord_ret = getattr(self.coordinator, "retention_interval", None)
                 for mgr in getattr(self.coordinator, "single_type_managers", ()):
                     if hasattr(mgr, "alignment_tokens"):
                         mgr.alignment_tokens = stride
+                    if (
+                        hasattr(mgr, "cache_hit_alignment_tokens")
+                        and getattr(mgr, "block_size", 0) > 0
+                        and stride % int(mgr.block_size) == 0
+                    ):
+                        mgr.cache_hit_alignment_tokens = stride
                     reuse_win = getattr(mgr, "reuse_window", None)
+                    if reuse_win is None:
+                        mgr_cfg = getattr(mgr, "manager_config", None)
+                        params = getattr(mgr_cfg, "params", None)
+                        reuse_win = getattr(params, "sliding_window", None)
                     if reuse_win is not None:
                         if hasattr(mgr, "hold_reply_window"):
                             mgr.hold_reply_window = True
-                        if (
-                            hasattr(mgr, "retention_interval")
-                            and mgr.retention_interval is None
-                        ):
+                        cur_mgr_ret = getattr(mgr, "retention_interval", None)
+                        if cur_mgr_ret in (None, 0):
                             retention = resolve_ring_apc_retention(stride, int(reuse_win))
-                            mgr.retention_interval = retention
+                            if hasattr(mgr, "retention_interval"):
+                                mgr.retention_interval = retention
+                            if hasattr(self.coordinator, "retention_interval") and coord_ret in (
+                                None,
+                                0,
+                            ):
+                                self.coordinator.retention_interval = retention
+                                coord_ret = retention
                             retention_logged = retention
                 log.info(
                     "Inkling2 RingAPC EngineCore enabled: stride=%d tok, retention=%s tok, "
@@ -1222,6 +1278,8 @@ def _install_ring_apc_engine_core_hooks() -> None:
         block_size: int,
         kv_cache_group_id: int,
         block_mask=None,
+        *args,
+        **kwargs,
     ):
         orig_cache_full(
             self,
@@ -1232,6 +1290,8 @@ def _install_ring_apc_engine_core_hooks() -> None:
             block_size,
             kv_cache_group_id,
             block_mask=block_mask,
+            *args,
+            **kwargs,
         )
         tracker: _RingAPCCoreTracker | None = getattr(self, "_inkling_ring_apc_tracker", None)
         if (
@@ -1267,20 +1327,22 @@ def _install_ring_apc_engine_core_hooks() -> None:
     def _wrap_find_longest(cls):
         orig_find = cls.find_longest_cache_hit
 
-        def _empty_hit(coord):
+        def _empty_hit(coord, three_tuple: bool):
             if hasattr(coord, "shared_prefix_boundary"):
                 coord.shared_prefix_boundary = 0
             n_groups = len(coord.single_type_managers)
-            return tuple([] for _ in range(n_groups)), 0
+            empty_blocks = tuple([] for _ in range(n_groups))
+            return (empty_blocks, 0, 0) if three_tuple else (empty_blocks, 0)
 
-        def _wrapped_find(self, block_hashes, max_cache_hit_length: int):
+        def _wrapped_find(self, block_hashes, max_cache_hit_length: int, *args, **kwargs):
             tracker: _RingAPCCoreTracker | None = getattr(
                 self, "_inkling_ring_apc_tracker", None
             )
             if tracker is None:
-                return orig_find(self, block_hashes, max_cache_hit_length)
+                return orig_find(self, block_hashes, max_cache_hit_length, *args, **kwargs)
+            three_tuple = _V035_KV_CONFIG or bool(args or kwargs)
             if max_cache_hit_length < tracker.stride_tokens:
-                return _empty_hit(self)
+                return _empty_hit(self, three_tuple)
 
             stride = tracker.stride_tokens
             # Account for EAGLE/DFlash +1 block lookahead drop so aligned hits
@@ -1296,15 +1358,21 @@ def _install_ring_apc_engine_core_hooks() -> None:
 
             eff_max = max_cache_hit_length - eagle_pad
             if eff_max < stride:
-                return _empty_hit(self)
+                return _empty_hit(self, three_tuple)
 
             cap = (eff_max // stride) * stride
             while cap >= stride:
                 query_max = min(max_cache_hit_length, cap + eagle_pad)
-                blocks, hit_len = orig_find(self, block_hashes, query_max)
+                res = orig_find(self, block_hashes, query_max, *args, **kwargs)
+                if len(res) == 3:
+                    blocks, hit_len, rest_tail = res[0], res[1], (res[2],)
+                    three_tuple = True
+                else:
+                    blocks, hit_len, rest_tail = res[0], res[1], ()
+                    three_tuple = False
                 aligned = (min(hit_len, cap) // stride) * stride
                 if aligned < stride:
-                    return _empty_hit(self)
+                    return _empty_hit(self, three_tuple)
                 if aligned < hit_len:
                     # Re-query with cap=aligned so SlidingWindowManager fetches the exact
                     # [aligned - window, aligned) blocks instead of slicing null-padded tails.
@@ -1316,10 +1384,10 @@ def _install_ring_apc_engine_core_hooks() -> None:
                 if blk_idx < len(anchor_blocks):
                     phys_id = anchor_blocks[blk_idx].block_id
                     if tracker.has_and_touch(phys_id):
-                        return blocks, aligned
+                        return (blocks, aligned, *rest_tail)
                 cap = aligned - stride
 
-            return _empty_hit(self)
+            return _empty_hit(self, three_tuple)
 
         cls.find_longest_cache_hit = _wrapped_find
 
@@ -1497,6 +1565,11 @@ def _install_ring_apc_offload_worker_hooks() -> None:
     try:
         from vllm.v1.kv_offload.worker.worker import OffloadingWorker
     except ImportError:
+        try:
+            from vllm.v1.kv_offload.base import OffloadingWorker
+        except ImportError:
+            return
+    if not hasattr(OffloadingWorker, "transfer_async"):
         return
 
     if getattr(OffloadingWorker.transfer_async, "_inkling_ring_apc", False):
@@ -1566,14 +1639,18 @@ def install_ring_conv_hook() -> None:
         if _RING_RUNTIME_BY_DEV:
             rt = _RING_RUNTIME_BY_DEV.get(self.device)
             if rt is not None:
-                rt.on_add_request(req_index, int(new_req_data.num_computed_tokens))
+                rt.on_add_request(
+                    req_index,
+                    int(new_req_data.num_computed_tokens),
+                    req_id=getattr(new_req_data, "req_id", None),
+                )
 
-    def _wrapped_remove_request(self, req_index: int) -> None:
-        orig_rm_req(self, req_index)
+    def _wrapped_remove_request(self, req_index_or_id) -> None:
+        orig_rm_req(self, req_index_or_id)
         if _RING_RUNTIME_BY_DEV:
             rt = _RING_RUNTIME_BY_DEV.get(self.device)
             if rt is not None:
-                rt.on_remove_request(req_index)
+                rt.on_remove_request(req_index_or_id)
 
     def _wrapped_prepare_attn(
         self,
@@ -1584,6 +1661,8 @@ def install_ring_conv_hook() -> None:
         attn_groups,
         kv_cache_config,
         for_capture: bool = False,
+        *args,
+        **kwargs,
     ):
         attn_metadata = orig_prepare(
             self,
@@ -1594,6 +1673,8 @@ def install_ring_conv_hook() -> None:
             attn_groups,
             kv_cache_config,
             for_capture=for_capture,
+            *args,
+            **kwargs,
         )
         if _RING_RUNTIME_BY_DEV:
             rt = _RING_RUNTIME_BY_DEV.get(input_batch.positions.device)
@@ -1643,7 +1724,7 @@ class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]
 
     def __init__(
         self,
-        kv_cache_spec: SlidingWindowSpec,
+        kv_cache_spec: KVCacheSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
@@ -1726,7 +1807,7 @@ class InklingSconvBackend(AttentionBackend):
         return (num_blocks, num_kv_heads, block_size, head_size)
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [4, 8, 16, 32, 64, 128]
 
     @classmethod
@@ -1820,6 +1901,15 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         return InklingSconvBackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        if _V035_KV_CONFIG:
+            return AttentionSpec(
+                block_size=self.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_size,
+                head_size_v=0,
+                dtype=self._dtype,
+                kv_quant_mode=KVQuantMode.NONE,
+            )
         return SlidingWindowSpec(
             block_size=self.block_size,
             num_kv_heads=self.num_kv_heads,
@@ -1828,6 +1918,12 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             dtype=self._dtype,
             sliding_window=self.sliding_window,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        if not _V035_KV_CONFIG:
+            return spec
+        return SlidingWindowManager.layer_config(spec, sliding_window=self.sliding_window)
 
 
 def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:

@@ -374,6 +374,63 @@ class CudaPlatformBase(Platform):
         return True
 
     @classmethod
+    def is_volta_device(cls, device_id: int = 0) -> bool:
+        """NVML-safe physical Volta (`sm_70`) check without initializing CUDA."""
+        forced = (os.environ.get("NEUROMANCE_FORCE_VOLTA") or "").strip().lower()
+        if forced in ("1", "true", "yes", "on"):
+            return True
+        if forced in ("0", "false", "no", "off"):
+            return False
+        cap = cls.get_device_capability(device_id)
+        if cap is not None and (cap.major, cap.minor) == (7, 0):
+            return True
+        try:
+            name = (cls.get_device_name(device_id) or "").upper()
+        except Exception:
+            return False
+        return any(tok in name for tok in ("V100", "GV100", "TITAN V", "QUADRO GV100"))
+
+    @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+        if not cls.is_volta_device():
+            return
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.config.utils import is_runtime_default
+
+        cc = vllm_config.compilation_config
+        if is_runtime_default(cc.cudagraph_mode):
+            cc.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            logger.info_once(
+                "NEUROMANCE Volta default: setting cudagraph_mode=FULL_DECODE_ONLY "
+                "(avoids piecewise prefill graphs and reclaims VRAM for KV cache; "
+                "override with -cc.cudagraph_mode=...)."
+            )
+        cache_cfg = getattr(vllm_config, "cache_config", None)
+        if (
+            cache_cfg is not None
+            and getattr(cache_cfg, "enable_extensible_kv_cache", None) is None
+        ):
+            cache_cfg.enable_extensible_kv_cache = False
+            logger.info_once(
+                "NEUROMANCE Volta default: setting enable_extensible_kv_cache=False "
+                "(required for fixed-address sm_70 KV plugins and zero-copy host slabs; "
+                "override with --enable-extensible-kv-cache)."
+            )
+
+    @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: VllmConfig) -> int:
+        """Keep headroom for Volta transient prefill buffers not exercised by empty-KV profile_run."""
+        if not cls.is_volta_device():
+            return 0
+        sc = getattr(vllm_config, "scheduler_config", None)
+        max_batched = int(getattr(sc, "max_num_batched_tokens", 0) or 0)
+        if max_batched >= 8192:
+            return int(1.35 * (1 << 30))
+        if max_batched >= 4096:
+            return int(0.85 * (1 << 30))
+        return int(0.50 * (1 << 30))
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config

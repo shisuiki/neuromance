@@ -233,6 +233,15 @@ class CacheConfig:
 
     This equals to the `hash_block_size` used throughout the KV cache code.
     """
+    partial_prefix_cache: bool = False
+    """Enable sub-block partial prefix caching (Honeycomb/1Cat CLI compat).
+
+    When enabled on hybrid models with large physical blocks (e.g. 2048-token
+    Mamba+Attention blocks) and `prefix_match_unit` is unset, automatically
+    resolves a fine-grained `hash_block_size` (64 tokens, aligned to any
+    per-state compression) so vLLM 0.35.0's native sub-block partial prefix
+    hits, CoW block copies, and Mamba prefill checkpoints activate.
+    """
     gpu_memory_utilization: float | None = Field(default=None, gt=0, le=1)
     """The fraction of GPU memory to be used for the model executor, which can
     range from 0 to 1. For example, a value of 0.5 would imply 50% GPU memory
@@ -476,6 +485,7 @@ class CacheConfig:
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
+            "partial_prefix_cache",
             "enable_mamba_shared_prefix_checkpoint",
             "mamba_page_size_padded",
             "skip_page_size_padded",

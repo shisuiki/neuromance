@@ -152,7 +152,7 @@ void cube_allreduce(torch::Tensor output, torch::Tensor input,
               "Only scalar atomic packet protocol is supported");
   C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
       &active_blocks, cube_allreduce_kernel<3>, 128, 0));
-  TORCH_CHECK(blocks <= active_blocks * props->multiProcessorCount,
+  TORCH_CHECK(blocks <= active_blocks * vllm::sm70::sm_count(input.get_device()),
               "Cube allreduce requires a fully resident grid");
   const PeerOrder peers{order.ranks[logical_rank ^ 1],
                         world >= 4 ? order.ranks[logical_rank ^ 2] : int(rank),

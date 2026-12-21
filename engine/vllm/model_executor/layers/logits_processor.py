@@ -331,6 +331,179 @@ class LogitsProcessor(PluggableLayer):
             values = torch.tanh(values / self.soft_cap) * self.soft_cap
         return ids, values
 
+    def _gather_cached_logits(self, local_logits: torch.Tensor) -> torch.Tensor | None:
+        logits = self._gather_logits(local_logits)
+        if logits is not None:
+            logits = logits[..., : self.org_vocab_size]
+        if logits is not None and self.soft_cap is not None:
+            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+        if logits is not None and self.scale != 1.0:
+            logits = logits * self.scale
+        return logits
+
+    def get_topk_tokens_and_logits(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ids, values, _ = self._get_topk_tokens_and_logits(
+            lm_head, hidden_states, top_k, embedding_bias, retain_local_logits=False
+        )
+        return ids, values
+
+    def get_topk_tokens_and_logits_with_fallback(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        embedding_bias: torch.Tensor | None = None,
+    ):
+        return self._get_topk_tokens_and_logits(
+            lm_head, hidden_states, top_k, embedding_bias, retain_local_logits=True
+        )
+
+    def get_compact_target_probe_with_fallback(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        top_k: int,
+    ):
+        return self._get_topk_tokens_and_logits(
+            lm_head,
+            hidden_states,
+            top_k,
+            None,
+            retain_local_logits=True,
+            compact_target_probe=True,
+        )
+
+    def _get_topk_tokens_and_logits(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        embedding_bias: torch.Tensor | None,
+        *,
+        retain_local_logits: bool,
+        compact_target_probe: bool = False,
+    ):
+        """Vocab-parallel global top-k logits without all-gathering full vocab."""
+        if top_k <= 0:
+            raise ValueError("top_k must be positive")
+        if self.scale <= 0.0 and self.scale != 1.0:
+            raise ValueError(
+                "The local top-k reduction optimization is not supported for "
+                "non-positive logit scaling factors."
+            )
+
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        local_logits = logits if retain_local_logits else None
+
+        if self.soft_cap is not None:
+            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+        if self.scale != 1.0:
+            logits = logits * self.scale
+
+        if (
+            lm_head.shard_indices.num_org_vocab_padding > 0
+            or (self.org_vocab_size - lm_head.shard_indices.org_vocab_start_index)
+            < logits.shape[-1]
+        ):
+            if logits is local_logits:
+                logits = logits.clone()
+            self._mask_outside_vocab(logits, lm_head)
+
+        local_k = min(top_k, logits.shape[-1])
+        selected = None
+        if compact_target_probe and 1 <= local_k <= 64 and logits.dtype == torch.float16:
+            try:
+                from vllm.model_executor.layers.sm70_compact_topk import (
+                    compact_half_topk,
+                )
+
+                selected = compact_half_topk(logits)
+                if selected is not None:
+                    if local_k < 64:
+                        selected = (
+                            selected[0][..., :local_k].float().contiguous(),
+                            selected[1][..., :local_k].contiguous(),
+                        )
+                    else:
+                        selected = (
+                            selected[0].float().contiguous(),
+                            selected[1].contiguous(),
+                        )
+            except Exception:
+                selected = None
+
+        if selected is None:
+            local_vals, local_indices = torch.topk(logits.float(), k=local_k, dim=-1)
+        else:
+            local_vals, local_indices = selected
+
+        vocab_start = lm_head.shard_indices.org_vocab_start_index
+        local_global_indices = local_indices.to(torch.int64) + vocab_start
+
+        tp_size = lm_head.tp_size
+        if tp_size > 1:
+            packed = None
+            try:
+                from vllm.model_executor.layers.sm70_topk_gather import (
+                    gather_topk_pairs,
+                )
+
+                packed = gather_topk_pairs(
+                    local_vals,
+                    local_global_indices,
+                    vocab_size=lm_head.num_embeddings_padded,
+                    enabled=True,
+                )
+            except Exception:
+                packed = None
+            if packed is None:
+                gathered_vals = tensor_model_parallel_all_gather(local_vals, dim=-1)
+                gathered_indices = tensor_model_parallel_all_gather(
+                    local_global_indices, dim=-1
+                )
+            else:
+                gathered_vals, gathered_indices = packed
+
+            effective_k = min(top_k, gathered_vals.shape[-1])
+            if (
+                compact_target_probe
+                and gathered_vals.dtype == torch.float32
+                and 0 < gathered_vals.shape[-1] <= 256
+                and lm_head.num_embeddings_padded < (1 << 24)
+            ):
+                from vllm.v1.sample.ops.topk_topp_triton import (
+                    sort_topk_with_vocab_ties,
+                )
+
+                top_vals, top_indices = sort_topk_with_vocab_ties(
+                    gathered_vals,
+                    gathered_indices,
+                    vocab_size=lm_head.num_embeddings_padded,
+                    descending=True,
+                    top_k=effective_k,
+                )
+            else:
+                top_vals, top_positions = torch.topk(
+                    gathered_vals.float(), k=effective_k, dim=-1
+                )
+                top_indices = gathered_indices.gather(-1, top_positions)
+        else:
+            top_vals = local_vals
+            top_indices = local_global_indices
+
+        fallback = (
+            (lambda: self._gather_cached_logits(local_logits))
+            if local_logits is not None
+            else None
+        )
+        return top_indices.to(torch.int64), top_vals.float(), fallback
+
     def extra_repr(self) -> str:
         s = f"vocab_size={self.vocab_size}"
         s += f", org_vocab_size={self.org_vocab_size}"

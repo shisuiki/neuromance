@@ -10,6 +10,12 @@ from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.device_allocator.alloc_conf import (
+    EXPANDABLE_SEGMENTS,
+    conf_flag_enabled,
+    current_alloc_conf,
+    non_expandable_allocations,
+)
 from vllm.distributed.device_communicators.all_reduce_utils import (
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
@@ -37,6 +43,96 @@ logger = init_logger(__name__)
 
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
+
+# CUDA driver enums (cuda.h): CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE
+# and CU_STREAM_CAPTURE_MODE_RELAXED.
+_CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE = 10
+_CU_STREAM_CAPTURE_MODE_RELAXED = 2
+
+
+class _LegacyCudaIpcProbe:
+    """ctypes binding of ``cuPointerGetAttribute`` for the IPC capability bit.
+
+    Answers whether ``cudaIpcGetMemHandle`` can export the allocation behind a
+    device pointer (False for CUDA VMM / expandable-segment memory). The query
+    is a host-side metadata lookup; it is bracketed by relaxed stream capture
+    mode so it is safe to call while a CUDA graph is being captured.
+    """
+
+    def __init__(self, library: str = "libcuda.so.1") -> None:
+        import ctypes
+
+        self._ctypes = ctypes
+        lib = ctypes.CDLL(library)
+        self._get_attribute = lib.cuPointerGetAttribute
+        self._get_attribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_ulonglong,
+        ]
+        self._get_attribute.restype = ctypes.c_int
+        self._exchange_mode = lib.cuThreadExchangeStreamCaptureMode
+        self._exchange_mode.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        self._exchange_mode.restype = ctypes.c_int
+
+    def is_capable(self, ptr: int) -> bool | None:
+        ctypes = self._ctypes
+        value = ctypes.c_ulonglong(0)
+        mode = ctypes.c_int(_CU_STREAM_CAPTURE_MODE_RELAXED)
+        if self._exchange_mode(ctypes.byref(mode)) != 0:
+            return None
+        try:
+            status = self._get_attribute(
+                ctypes.byref(value),
+                _CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE,
+                ptr,
+            )
+        finally:
+            self._exchange_mode(ctypes.byref(mode))
+        if status != 0:
+            return None
+        return value.value != 0
+
+
+_LEGACY_CUDA_IPC_PROBE: _LegacyCudaIpcProbe | None = None
+_LEGACY_CUDA_IPC_PROBE_FAILED = False
+
+
+def _is_legacy_cuda_ipc_capable(ptr: int) -> bool | None:
+    """Whether ``cudaIpcGetMemHandle`` can export ``ptr``; None if unknown."""
+    global _LEGACY_CUDA_IPC_PROBE, _LEGACY_CUDA_IPC_PROBE_FAILED
+    if _LEGACY_CUDA_IPC_PROBE is None and not _LEGACY_CUDA_IPC_PROBE_FAILED:
+        try:
+            _LEGACY_CUDA_IPC_PROBE = _LegacyCudaIpcProbe()
+        except (OSError, AttributeError) as exc:
+            _LEGACY_CUDA_IPC_PROBE_FAILED = True
+            logger.warning(
+                "Custom allreduce cannot query CUDA IPC capability (%s); "
+                "captured inputs are registered without the VMM check.",
+                exc,
+            )
+    if _LEGACY_CUDA_IPC_PROBE is None:
+        return None
+    return _LEGACY_CUDA_IPC_PROBE.is_capable(ptr)
+
+
+@contextmanager
+def _disable_expandable_segments_for_cuda_ipc(active: bool):
+    """Keep CUDA-IPC graph buffers on cudaMalloc-backed allocations."""
+    should_disable = (
+        active
+        and current_platform.is_cuda()
+        and conf_flag_enabled(current_alloc_conf(), EXPANDABLE_SEGMENTS)
+    )
+    if not should_disable:
+        yield False
+        return
+    logger.info_once(
+        "Temporarily disabling expandable_segments during custom "
+        "allreduce CUDA graph capture for CUDA IPC compatibility."
+    )
+    with non_expandable_allocations():
+        yield True
 
 
 def _has_local_multicast_support(device: torch.device) -> bool:
@@ -167,6 +263,9 @@ class CustomAllreduce:
         """
         self._IS_CAPTURING = False
         self._capture_registered = register_graph_buffers
+        self._capture_ipc_guard = False
+        self._ipc_guard_copies = 0
+        self._ipc_guard_fallbacks = 0
         self._ptr = 0
         self.disabled = True
         self.mnnvl_buffer = None
@@ -483,18 +582,47 @@ class CustomAllreduce:
         `register_graph_buffers` call at the end of the context.
         It records all the buffer addresses used in the CUDA graph.
         """
-        try:
+        with _disable_expandable_segments_for_cuda_ipc(
+            not self.disabled and not self.mnnvl_only
+        ) as ipc_guard:
             self._IS_CAPTURING = True
-            yield
-        finally:
-            self._IS_CAPTURING = False
+            self._capture_ipc_guard = bool(ipc_guard)
+            try:
+                yield
+            finally:
+                self._IS_CAPTURING = False
             if not self.disabled:
                 self.register_graph_buffers()
+
+    def _ipc_graph_input(self, inp: torch.Tensor) -> torch.Tensor | None:
+        """Return an IPC-exportable copy when ``inp`` is CUDA VMM memory."""
+        if not (
+            self._capture_ipc_guard
+            and _is_legacy_cuda_ipc_capable(inp.data_ptr()) is False
+        ):
+            return inp
+        copy = torch.empty_like(inp)
+        copy.copy_(inp)
+        if _is_legacy_cuda_ipc_capable(copy.data_ptr()) is False:
+            self._ipc_guard_fallbacks += 1
+            return None
+        self._ipc_guard_copies += 1
+        return copy
 
     def register_graph_buffers(self):
         if self.mnnvl_only:
             # MNNVL collectives use pre-registered symmetric memory, not CUDA IPC.
             return
+        if self._capture_ipc_guard:
+            logger.info(
+                "Custom allreduce capture: %d captured input(s) were not "
+                "CUDA-IPC exportable (expandable segments) and were copied; "
+                "%d used the staging fallback.",
+                self._ipc_guard_copies,
+                self._ipc_guard_fallbacks,
+            )
+            self._ipc_guard_copies = 0
+            self._ipc_guard_fallbacks = 0
         handle, offset = ops.get_graph_buffer_ipc_meta(self._ptr)
         logger.debug("Registering %d cuda graph addresses", len(offset))
         # We cannot directly use `dist.all_gather_object` here
@@ -570,7 +698,12 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=self._capture_registered)
+                if self._capture_registered:
+                    ipc_input = self._ipc_graph_input(input)
+                    if ipc_input is not None:
+                        return self.all_reduce(ipc_input, registered=True)
+                    return self.all_reduce(input, registered=False)
+                return self.all_reduce(input, registered=False)
             else:
                 # If warm up, mimic the allocation pattern since custom
                 # allreduce is out-of-place.

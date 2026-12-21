@@ -4,6 +4,7 @@
 // budget, where QSA selects every visible token). Dense causal paged attention
 // over [0, pos] per query token, single-launch split-K flash-decoding with
 // in-kernel last-CTA L2 merge.
+#include "../sm70_volta_check.h"
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -2027,8 +2028,7 @@ void qsa_dense_decode_sm70_out(torch::Tensor out, torch::Tensor q,
     static int num_sms[16] = {};
     const int dev = q.device().index();
     if (dev >= 0 && dev < 16 && num_sms[dev] == 0) {
-      num_sms[dev] =
-          at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+      num_sms[dev] = vllm::sm70::sm_count(dev);
       cudaFuncSetAttribute(qd::qsa_dense_m8_w8_kernel<true>,
                            cudaFuncAttributePreferredSharedMemoryCarveout, 33);
       cudaFuncSetAttribute(qd::qsa_dense_m8_w8_kernel<false>,

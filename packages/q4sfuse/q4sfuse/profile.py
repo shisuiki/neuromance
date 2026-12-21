@@ -59,11 +59,11 @@ def _install_v035_profile() -> None:
     def _wrapped_create_engine_config(self: Any, *args: Any, **kwargs: Any):
         from . import dfly2 as _dfly2_mod
 
-        if _dfly2_mod.enabled() and getattr(self, "speculative_config", None) is None:
-            # Peek model_config lazily only when DFly2 is requested and user didn't pass --speculative-config
-            try:
-                model_cfg = self.create_model_config()
-                if is_q4s_config(getattr(model_cfg, "hf_config", None)):
+        try:
+            model_cfg = self.create_model_config()
+            if is_q4s_config(getattr(model_cfg, "hf_config", None)):
+                os.environ.setdefault("FN_HC_ASYNC_PULL", "0")
+                if _dfly2_mod.enabled() and getattr(self, "speculative_config", None) is None:
                     self.speculative_config = {
                         "method": "mtp",
                         "num_speculative_tokens": 7,
@@ -71,8 +71,8 @@ def _install_v035_profile() -> None:
                     log.info(
                         "q4sfuse.profile: auto-enabled Q4S DFly2-KV (method='mtp', K=7) for vLLM 0.35+"
                     )
-            except Exception as exc:
-                log.debug("q4sfuse.profile: v0.35 DFly2 auto-wire skipped (%s)", exc)
+        except Exception as exc:
+            log.debug("q4sfuse.profile: v0.35 Q4S auto-wire skipped (%s)", exc)
         return orig_create(self, *args, **kwargs)
 
     _wrapped_create_engine_config._q4s_v035_profile_wrapped = True  # type: ignore[attr-defined]

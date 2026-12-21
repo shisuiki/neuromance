@@ -32,6 +32,23 @@ export VLLM_V41_PIN_CORES=12,13,14,15
 export VLLM_V41_PIN_ENGINE=16
 export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${WORK_DIR}/vllm_cache_${MODE}_$(basename "$VENV")}"
 
+IS_NEUROMANCE=0
+LAUNCH=("${VENV}/bin/vllm")
+if [[ "$(basename "$VENV")" == *neuromance* ]] || [[ "${NEUROMANCE_VF:-0}" == "1" ]]; then
+  IS_NEUROMANCE=1
+  export PATH="/data/neuromance/bin:/usr/local/cuda-12.9/bin:${VENV}/bin:${PATH}"
+  export Q4S_SM70_CUDA_HOME=/usr/local/cuda-12.9
+  export Q27_SM70_CUDA_HOME=/usr/local/cuda-12.9
+  export INKLING_SM70_CUDA_HOME=/usr/local/cuda-12.9
+  export LD_LIBRARY_PATH="/data/neuromance/nccl-cu12:${LD_LIBRARY_PATH:-}"
+  # CustomAllreduce.capture() temporarily disables expandable_segments during CUDA-IPC
+  # graph buffer registration, matching 1Cat 1.6.1 and eliminating allocator OOM retries.
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  if [[ -x /data/neuromance/bin/vf ]]; then
+    LAUNCH=(/data/neuromance/bin/vf "${VENV}/bin/vllm")
+  fi
+fi
+
 # Reset all plugin flags first
 export Q4S_FUSE=0
 export Q27_FUSE=0
@@ -124,7 +141,9 @@ case "$MODE" in
     export Q27_TS_QJL2=1 Q27_TS_HOST_KV=int8 Q27_TS_REFINE=kv
     export Q27_TS_TOP_FRAC=0.125 Q27_TS_HOT_MB=256
     export Q27_K6V4=0 Q27_K6V4_SINKS=64 Q27_K6V4_RECENT=256
-    export Q27_FUSE_BUILD="${Q27_FUSE_BUILD:-${HOME}/.cache/q27fuse/build_$(basename "$VENV")}"
+    if [[ "$IS_NEUROMANCE" -eq 1 ]]; then
+      export Q27_FUSE_BUILD="${Q27_FUSE_BUILD:-${HOME}/.cache/q27fuse/build_neuromance_cu13}"
+    fi
     VLLM_ARGS=(
       /data/models/Qwen3.8-27B-NVFP4
       --served-model-name "$SERVED_NAME"
@@ -136,10 +155,11 @@ case "$MODE" in
       --trust-remote-code --seed 0
       --limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'
       --enable-prefix-caching --partial-prefix-cache
-      --prefix-cache-retention-interval 8192 --mamba-cache-mode align
-      --no-split-mtp-phase-pure
       --speculative-config '{"method":"mtp","num_speculative_tokens":5}'
     )
+    if [[ "$IS_NEUROMANCE" -eq 0 ]]; then
+      VLLM_ARGS+=(--prefix-cache-retention-interval 8192 --mamba-cache-mode align --no-split-mtp-phase-pure)
+    fi
     BENCH_ARGS=(--batches 1,4,8 --ctx-shared 20000 --ctx-unique 3000 --max-tokens 256 --skip-mixed)
     ;;
 
@@ -157,11 +177,14 @@ case "$MODE" in
       -tp 4 --dtype half --kv-cache-dtype fp8
       --gpu-memory-utilization 0.88
       --max-model-len 32768 --max-num-batched-tokens 4096 --max-num-seqs 32
-      --enable-prefix-caching --no-split-mtp-phase-pure
+      --enable-prefix-caching
       --trust-remote-code --seed 0
       -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
       --speculative-config '{"method":"dflash","model":"/data/models/Inkling-2-Mini-DFly2-Pilot","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
     )
+    if [[ "$IS_NEUROMANCE" -eq 0 ]]; then
+      VLLM_ARGS+=(--no-split-mtp-phase-pure)
+    fi
     BENCH_ARGS=(--batches 1,4,8 --ctx-shared 20000 --ctx-unique 3000 --max-tokens 256 --skip-mixed)
     ;;
 
@@ -175,9 +198,9 @@ if [ -n "$EXTRA_ENV" ]; then
   eval "$EXTRA_ENV"
 fi
 
-echo "=== Starting $TAG ($MODE, $VENV) on GPUs 4,5,6,7 port $PORT ==="
+echo "=== Starting $TAG ($MODE, $VENV, neuromance=$IS_NEUROMANCE) on GPUs 4,5,6,7 port $PORT ==="
 # shellcheck disable=SC2086
-"${VENV}/bin/vllm" serve "${VLLM_ARGS[@]}" $EXTRA_ARGS --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
+"${LAUNCH[@]}" serve "${VLLM_ARGS[@]}" $EXTRA_ARGS --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
 SRV_PID=$!
 
 cleanup() {

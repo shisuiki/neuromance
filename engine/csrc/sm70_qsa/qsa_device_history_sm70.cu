@@ -4899,7 +4899,7 @@ void run_sparse_m8_w8_out(torch::Tensor q, torch::Tensor k_cache,
   static int max_tc_coop_ctas[16] = {};
   const int dev = q.device().index();
   if (dev >= 0 && dev < 16 && max_tc_coop_ctas[dev] == 0) {
-    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int sms = vllm::sm70::sm_count(dev);
     // 28.3 KB SMEM -> at 50% carveout (64 KB SMEM / 64 KB L1), 2 CTAs/SM fit
     // on V100 (160 resident CTAs = HQ * eff_splits * B single-wave!).
     cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true>,

@@ -450,7 +450,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if (
                 (engram_config is not None and engram_config.cpu_offload)
                 or (
-                    isinstance(embedding_quant_method, Qwen4ExpPLEGGUFEmbeddingMethod)
+                    (
+                        isinstance(embedding_quant_method, Qwen4ExpPLEGGUFEmbeddingMethod)
+                        or getattr(embedding_quant_method, "prefer_pinned_host", False)
+                    )
                     and is_uva_available()
                 )
             )

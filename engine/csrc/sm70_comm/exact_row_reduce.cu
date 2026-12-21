@@ -142,7 +142,7 @@ void run(torch::Tensor input, torch::Tensor codes, torch::Tensor output,
   const auto* properties = at::cuda::getDeviceProperties(input.get_device());
   TORCH_CHECK(
       vllm::sm70::is_volta_props(properties) &&
-          properties->multiProcessorCount >= GRID,
+          vllm::sm70::sm_count(input.get_device()) >= GRID,
       "Exact peer reduction requires an SM70 device with at least 80 SMs");
   Peers peers;
   for (int i = 0; i < 4; ++i) {

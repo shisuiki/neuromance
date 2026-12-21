@@ -728,25 +728,41 @@ def install() -> None:
         _wrapped_init._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
         GGUFLinearMethod.__init__ = _wrapped_init  # type: ignore[method-assign]
 
-    # 2. Hook `GGUFLinearMethod.process_weights_after_loading` (excludes `GGUFEmbeddingMethod`!).
+    # 2. Hook `GGUFLinearMethod.process_weights_after_loading`.
+    #    NOTE: On vLLM 0.35+, `GGUFLMHeadMethod(GGUFEmbeddingMethod)` inherits
+    #    `process_weights_after_loading` and `apply` directly from `GGUFLinearMethod`
+    #    without defining overrides, so `_wrapped_lin_proc` must handle `GGUFLMHeadMethod`
+    #    (while still excluding plain `GGUFEmbeddingMethod`!).
+    _repack_linear_count = [0]
     if not getattr(GGUFLinearMethod.process_weights_after_loading, "_q4s_q8_0_wrapped", False):
         orig_lin_proc = GGUFLinearMethod.process_weights_after_loading
 
         def _wrapped_lin_proc(self: Any, layer: torch.nn.Module) -> None:
+            is_lm = isinstance(self, GGUFLMHeadMethod)
+            is_plain_emb = isinstance(self, GGUFEmbeddingMethod) and not is_lm
             if (
-                not isinstance(self, GGUFEmbeddingMethod)
+                not is_plain_emb
                 and gguf_dense_enabled()
                 and not is_offload_process()
                 and _is_q4s_method_active(self)
-                and prepare_q8_0_layer(self, layer, is_lm_head=False)
+                and prepare_q8_0_layer(self, layer, is_lm_head=is_lm)
             ):
+                if is_lm:
+                    log.info(
+                        "q4sfuse.gguf_dense: ParallelLMHead repacked to lossless split-plane Q8_0 "
+                        "(shape=%s, 0 extra VRAM; dense_layers_repacked=%d)",
+                        tuple(layer._q4s_q8_0_q.shape),
+                        _repack_linear_count[0],
+                    )
+                else:
+                    _repack_linear_count[0] += 1
                 return
             orig_lin_proc(self, layer)
 
         _wrapped_lin_proc._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
         GGUFLinearMethod.process_weights_after_loading = _wrapped_lin_proc  # type: ignore[method-assign]
 
-    # 3. Hook `GGUFLinearMethod.apply` (also inherited by `GGUFLMHeadMethod.apply` fallback).
+    # 3. Hook `GGUFLinearMethod.apply` (also inherited by `GGUFLMHeadMethod.apply`).
     if not getattr(GGUFLinearMethod.apply, "_q4s_q8_0_wrapped", False):
         orig_lin_apply = GGUFLinearMethod.apply
 
@@ -766,8 +782,12 @@ def install() -> None:
         _wrapped_lin_apply._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
         GGUFLinearMethod.apply = _wrapped_lin_apply  # type: ignore[method-assign]
 
-    # 4. Hook `GGUFLMHeadMethod.process_weights_after_loading` & `.apply` for `ParallelLMHead`.
-    if not getattr(GGUFLMHeadMethod.process_weights_after_loading, "_q4s_q8_0_wrapped", False):
+    # 4. Also hook `GGUFLMHeadMethod.process_weights_after_loading` & `.apply` when
+    #    `GGUFLMHeadMethod` defines its own overrides (e.g. 1Cat-vLLM v1.6.1).
+    if (
+        "process_weights_after_loading" in GGUFLMHeadMethod.__dict__
+        and not getattr(GGUFLMHeadMethod.process_weights_after_loading, "_q4s_q8_0_wrapped", False)
+    ):
         orig_lm_proc = GGUFLMHeadMethod.process_weights_after_loading
 
         def _wrapped_lm_proc(self: Any, layer: torch.nn.Module) -> None:
@@ -779,8 +799,9 @@ def install() -> None:
             ):
                 log.info(
                     "q4sfuse.gguf_dense: ParallelLMHead repacked to lossless split-plane Q8_0 "
-                    "(shape=%s, 0 extra VRAM)",
+                    "(shape=%s, 0 extra VRAM; dense_layers_repacked=%d)",
                     tuple(layer._q4s_q8_0_q.shape),
+                    _repack_linear_count[0],
                 )
                 return
             orig_lm_proc(self, layer)
@@ -788,7 +809,10 @@ def install() -> None:
         _wrapped_lm_proc._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
         GGUFLMHeadMethod.process_weights_after_loading = _wrapped_lm_proc  # type: ignore[method-assign]
 
-    if not getattr(GGUFLMHeadMethod.apply, "_q4s_q8_0_wrapped", False):
+    if (
+        "apply" in GGUFLMHeadMethod.__dict__
+        and not getattr(GGUFLMHeadMethod.apply, "_q4s_q8_0_wrapped", False)
+    ):
         orig_lm_apply = GGUFLMHeadMethod.apply
 
         def _wrapped_lm_apply(

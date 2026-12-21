@@ -304,7 +304,11 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
             return orig_fn(cls, vllm_config)
 
         orig_get_hs = mc.get_head_size
-        if (cc.block_size or 0) > 256 and getattr(cc, "mamba_cache_mode", None) == "align":
+        draft_mc = getattr(vllm_config.speculative_config, "draft_model_config", None)
+        orig_draft_hs = getattr(draft_mc, "get_head_size", None) if draft_mc is not None else None
+        if (cc.block_size or 0) > 256 and (
+            getattr(cc, "mamba_cache_mode", None) == "align" or not hasattr(cc, "mamba_cache_mode")
+        ):
             cc.block_size = 32
             cc.user_specified_block_size = False
             cc.mamba_block_size = None
@@ -314,10 +318,14 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
             if not getattr(cc, "user_specified_mamba_block_size", False):
                 cc.mamba_block_size = None
         mc.get_head_size = lambda: HALF_B
+        if draft_mc is not None and orig_draft_hs is not None:
+            draft_mc.get_head_size = lambda: HALF_B
         try:
             res = orig_fn(cls, vllm_config)
         finally:
             mc.get_head_size = orig_get_hs
+            if draft_mc is not None and orig_draft_hs is not None:
+                draft_mc.get_head_size = orig_draft_hs
         # Ensure chosen block_size is a multiple of TILE=32
         if cc.block_size and (cc.block_size % TILE) != 0:
             cc.block_size = ((cc.block_size + TILE - 1) // TILE) * TILE
@@ -403,7 +411,12 @@ def _make_k8v4_impl_forward(owner_mod):
             v_cache = v_cache.view(torch.uint8)
         _ensure_exact_pool(owner_mod, k_cache)
 
-        slot_mapping = attn_metadata.slot_mapping[:N].contiguous()
+        sm = getattr(attn_metadata, "slot_mapping", None)
+        if sm is None:
+            from vllm.forward_context import get_forward_context
+            sm_map = get_forward_context().slot_mapping
+            sm = sm_map[layer.layer_name] if isinstance(sm_map, dict) else sm_map
+        slot_mapping = sm[:N].contiguous()
         cos_sin_cache = owner_mod.rotary_emb.cos_sin_cache
         k_scale = float(getattr(layer, "_k_scale_float", 1.0))
         v_scale = float(getattr(layer, "_v_scale_float", 1.0))
@@ -743,9 +756,11 @@ def apply() -> None:
 
     orig_init = Qwen3NextAttention.__init__
     orig_fwd = Qwen3NextAttention.forward
+    import inspect
+    _orig_fwd_has_output = "output" in inspect.signature(orig_fwd).parameters
 
-    def __init__(self, config, model_config=None, cache_config=None, quant_config=None, prefix=""):
-        orig_init(self, config, model_config, cache_config, quant_config, prefix)
+    def __init__(self, config, model_config=None, cache_config=None, quant_config=None, *args, prefix="", **kwargs):
+        orig_init(self, config, model_config, cache_config, quant_config, *args, prefix=prefix, **kwargs)
         self._k8v4_active = False
         is_mtp = "mtp" in (prefix or "").lower()
         if is_mtp:
@@ -753,9 +768,13 @@ def apply() -> None:
                 return
             tag = "mtp0"
         else:
-            if self.layer_idx not in FULL_LAYER_SET:
+            lidx = getattr(self, "layer_idx", None)
+            if lidx is None:
+                from vllm.model_executor.models.utils import extract_layer_index
+                lidx = extract_layer_index(prefix)
+            if lidx not in FULL_LAYER_SET:
                 return
-            tag = f"L{self.layer_idx}"
+            tag = f"L{lidx}"
 
         tp_rank = get_tensor_model_parallel_rank()
         self.sm70_qk_rope_prep = False
@@ -777,18 +796,41 @@ def apply() -> None:
         _ACTIVE_OWNERS.append(self)
 
         attn_mod = self.attn
-        orig_get_spec = attn_mod.get_kv_cache_spec
+        if hasattr(attn_mod, "get_kv_cache_config"):
+            orig_get_cfg = attn_mod.get_kv_cache_config
 
-        def _k8v4_get_kv_cache_spec(vllm_config):
-            spec = orig_get_spec(vllm_config)
-            if spec is None:
-                return None
-            assert spec.dtype in (torch.uint8, torch.float8_e4m3fn), (
-                f"q27fuse.k8v4 requires --kv-cache-dtype fp8 (1B uint8/fp8 KV), got spec.dtype={spec.dtype}"
-            )
-            return dataclasses.replace(spec, head_size=HALF_B, head_size_v=HALF_B)
+            def _k8v4_get_kv_cache_config(vllm_config):
+                cfg = orig_get_cfg(vllm_config)
+                if cfg is None:
+                    return None
+                spec = cfg.spec
+                assert spec.dtype in (torch.uint8, torch.float8_e4m3fn), (
+                    f"q27fuse.k8v4 requires --kv-cache-dtype fp8 (1B uint8/fp8 KV), got spec.dtype={spec.dtype}"
+                )
+                return dataclasses.replace(
+                    cfg,
+                    spec=dataclasses.replace(
+                        spec,
+                        head_size=HALF_B,
+                        head_size_v=HALF_B,
+                        state_content_bytes=None,
+                    ),
+                )
 
-        attn_mod.get_kv_cache_spec = _k8v4_get_kv_cache_spec
+            attn_mod.get_kv_cache_config = _k8v4_get_kv_cache_config
+        else:
+            orig_get_spec = attn_mod.get_kv_cache_spec
+
+            def _k8v4_get_kv_cache_spec(vllm_config):
+                spec = orig_get_spec(vllm_config)
+                if spec is None:
+                    return None
+                assert spec.dtype in (torch.uint8, torch.float8_e4m3fn), (
+                    f"q27fuse.k8v4 requires --kv-cache-dtype fp8 (1B uint8/fp8 KV), got spec.dtype={spec.dtype}"
+                )
+                return dataclasses.replace(spec, head_size=HALF_B, head_size_v=HALF_B)
+
+            attn_mod.get_kv_cache_spec = _k8v4_get_kv_cache_spec
         attn_mod.impl.forward = _make_k8v4_impl_forward(self)
 
         if tp_rank == 0 and tag in ("L3", "mtp0"):
@@ -797,9 +839,19 @@ def apply() -> None:
                 tag, h32, sinks, recent, mtp_on,
             )
 
-    def forward(self, positions: torch.Tensor, output: torch.Tensor | None, hidden_states: torch.Tensor):
+    def forward(
+        self,
+        positions: torch.Tensor,
+        output: torch.Tensor | None = None,
+        hidden_states: torch.Tensor | None = None,
+    ):
+        if hidden_states is None:
+            hidden_states = output
+            output = None
         if not getattr(self, "_k8v4_active", False):
-            return orig_fwd(self, positions, output, hidden_states)
+            if _orig_fwd_has_output:
+                return orig_fwd(self, positions, output, hidden_states)
+            return orig_fwd(self, positions, hidden_states)
 
         n = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)

@@ -895,6 +895,21 @@ class Worker(WorkerBase):
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+            if (
+                cudagraph_memory_estimate > 0
+                and getattr(current_platform, "is_volta_device", lambda: False)()
+            ):
+                # 2-sample FULL graph profiling underestimates 16GB Volta decode +
+                # speculator graph pools (~0.16 GiB est vs ~0.51 GiB actual).
+                volta_cg_floor = int(0.55 * (1 << 30))
+                if cudagraph_memory_estimate < volta_cg_floor:
+                    logger.info_once(
+                        "Volta CUDA graph estimate floor: raising %s GiB -> %s GiB "
+                        "to cover decode + speculator graph pools.",
+                        format_gib(cudagraph_memory_estimate),
+                        format_gib(volta_cg_floor),
+                    )
+                    cudagraph_memory_estimate = volta_cg_floor
 
         init_free_memory = self.init_snapshot.free_memory
         free_gpu_memory = profile_result.after_profile.free_memory

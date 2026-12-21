@@ -402,6 +402,18 @@ def attn_workspace(dev):
 _REGISTERED = False
 
 
+def _register_policy_op(name: str, schema: str, impl, fake) -> None:
+    try:
+        from vllm._sm70.policy import register_policy_op
+        register_policy_op(name, schema, impl, fake)
+    except ImportError:
+        from vllm.utils.torch_utils import vllm_lib
+        if not hasattr(torch.ops.vllm, name):
+            vllm_lib.define(f"{name}{schema}")
+        vllm_lib.impl(name, impl, "CUDA")
+        vllm_lib.impl(name, fake, "Meta")
+
+
 def register_op():
     global _REGISTERED
     if _REGISTERED:
@@ -413,10 +425,9 @@ def register_op():
     direct_register_custom_op(op_name="q27_mlp", op_func=mlp_impl, mutates_args=[], fake_impl=mlp_fake)
     direct_register_custom_op(op_name="q27_mlp_local", op_func=mlp_local_impl, mutates_args=[], fake_impl=mlp_fake)
     # explicit schema (torch's inference lacks optional str lists), as 1Cat registers its own QPN8 op
-    from vllm._sm70.policy import register_policy_op
-    register_policy_op("q27_fp8_linear", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
-                       "int nacc, bool prefetch, str[]? native_policy=None) -> ()", fp8_linear_impl, fp8_linear_fake)
-    register_policy_op("q27_fp8_linear_dp", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
-                       "int nacc, bool prefetch, str[]? native_policy=None) -> ()",
-                       fp8_linear_dp_impl, fp8_linear_dp_fake)
+    _register_policy_op("q27_fp8_linear", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
+                        "int nacc, bool prefetch, str[]? native_policy=None) -> ()", fp8_linear_impl, fp8_linear_fake)
+    _register_policy_op("q27_fp8_linear_dp", "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
+                        "int nacc, bool prefetch, str[]? native_policy=None) -> ()",
+                        fp8_linear_dp_impl, fp8_linear_dp_fake)
     _REGISTERED = True

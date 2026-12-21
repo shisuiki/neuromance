@@ -32,11 +32,23 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpec
+try:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+    _V035_KV_CONFIG = False
+except ImportError:
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheLayerConfig,
+        KVQuantMode,
+    )
+    FullAttentionSpec = None  # type: ignore[assignment,misc]
+    SlidingWindowSpec = None  # type: ignore[assignment,misc]
+    _V035_KV_CONFIG = True
 
 from .configs import Inkling2ModelConfig
 from .conv_state import Inkling2ShortConv, InklingConvState, K_STREAM, V_STREAM, conv_metadata
@@ -231,7 +243,7 @@ class Inkling2AttentionBackend(AttentionBackend):
         return (num_blocks, 2, block_size, num_kv_heads, head_size)
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [16, 32, 48, 64, 80, 96, 128, 160, 176, 192, 256]
 
     @classmethod
@@ -275,6 +287,15 @@ def _make_kv_cache_spec(
         elif k8v4_global_enabled():
             # 64 * 512 B = 32,768 B (local) vs 80 * 400 B = 32,000 B (global K8V4 -> 1.25x, lcm=320)
             bs = 64 if sliding_window is not None else 80
+    if _V035_KV_CONFIG:
+        return AttentionSpec(
+            block_size=bs,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            head_size_v=head_dim,
+            dtype=kv_dtype,
+            kv_quant_mode=KVQuantMode.NONE,
+        )
     if sliding_window is not None:
         return SlidingWindowSpec(
             block_size=bs,
@@ -289,6 +310,20 @@ def _make_kv_cache_spec(
         head_size=head_dim,
         dtype=kv_dtype,
     )
+
+
+def _make_kv_cache_config(
+    vllm_config: VllmConfig,
+    num_kv_heads: int,
+    head_dim: int,
+    sliding_window: int | None,
+):
+    spec = _make_kv_cache_spec(vllm_config, num_kv_heads, head_dim, sliding_window)
+    if not _V035_KV_CONFIG:
+        return spec
+    if sliding_window is not None:
+        return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+    return FullAttentionManager.layer_config(spec)
 
 
 class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
@@ -319,6 +354,11 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return _make_kv_cache_spec(
+            vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window
+        )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _make_kv_cache_config(
             vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window
         )
 
@@ -747,6 +787,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             self.sliding_window if self.is_local else None,
         )
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _make_kv_cache_config(
+            vllm_config,
+            self.kv_cache_num_heads,
+            self.kv_cache_head_dim,
+            self.sliding_window if self.is_local else None,
+        )
+
     def _pass_cache(self, pass_idx: int) -> tuple[str, torch.Tensor]:
         if pass_idx == 0 or not self.pass_caches:
             return self.prefix, self.kv_cache
@@ -790,9 +838,32 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
 
     def _split_kv_cache(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Layout from Inkling2AttentionBackend.get_kv_cache_shape:
+        # Layout from Inkling2AttentionBackend.get_kv_cache_shape (1Cat 5D):
         # [num_blocks, 2, block_size, num_kv_heads, head_size]
-        return kv_cache[:, 0], kv_cache[:, 1]
+        if kv_cache.ndim == 5:
+            return kv_cache[:, 0], kv_cache[:, 1]
+        # vLLM 0.35.0 unified 4D [num_blocks, num_kv_heads, block_size, 2 * head_size]:
+        # Zero-copy carve two contiguous [block_size, num_kv_heads, head_size] K/V planes
+        # strictly inside each block's [0..2*block_size*num_kv_heads*head_size) slab so
+        # every Inkling2 CUDA/Triton kernel sees identical strides to 1Cat.
+        num_blocks, n_kv_heads, block_size, two_hd = kv_cache.shape
+        hd = two_hd // 2
+        blk_stride = kv_cache.stride(0)
+        plane_elems = block_size * n_kv_heads * hd
+        base_off = kv_cache.storage_offset()
+        k_cache = torch.as_strided(
+            kv_cache,
+            size=(num_blocks, block_size, n_kv_heads, hd),
+            stride=(blk_stride, n_kv_heads * hd, hd, 1),
+            storage_offset=base_off,
+        )
+        v_cache = torch.as_strided(
+            kv_cache,
+            size=(num_blocks, block_size, n_kv_heads, hd),
+            stride=(blk_stride, n_kv_heads * hd, hd, 1),
+            storage_offset=base_off + plane_elems,
+        )
+        return k_cache, v_cache
 
     def _plan_decode(
         self, md: Inkling2AttentionMetadata, num_tokens: int

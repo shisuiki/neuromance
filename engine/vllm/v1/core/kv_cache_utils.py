@@ -928,8 +928,43 @@ def resolve_kv_cache_block_sizes(
         for group, block_size in zip(groups, group_block_sizes)
         if group.prefix_cacheable
     ] or group_block_sizes
+    prefix_alignments = {
+        spec.tokens_per_state
+        for group in groups
+        if group.prefix_cacheable
+        for spec in group.kv_cache_specs.values()
+        if isinstance(spec.tokens_per_state, int) and spec.tokens_per_state > 1
+    }
     requested = cache_config.prefix_match_unit
-    hash_block_size = requested if requested is not None else math.gcd(*hashing_sizes)
+    if (
+        requested is None
+        and cache_config.enable_prefix_caching
+        and getattr(cache_config, "partial_prefix_cache", False)
+    ):
+        # Activate vLLM 0.35.0 native sub-block partial prefix caching on hybrid
+        # models (e.g. --block-size 2048 --mamba-block-size 2048) by choosing a
+        # 64-token hash unit aligned to all per-state compressions.
+        candidate = math.lcm(64, *prefix_alignments) if prefix_alignments else 64
+        if (
+            candidate < scheduler_block_size
+            and all(bs % candidate == 0 for bs in hashing_sizes)
+            and partial_hash_hits_enabled(groups, candidate, dcp)
+            and not _unsupported_fine_grained_managers(groups, candidate, dcp)
+        ):
+            hash_block_size = candidate
+            logger.info_once(
+                "partial_prefix_cache enabled: resolved fine-grained "
+                "hash_block_size=%d (scheduler_block_size=%d, groups=%s)",
+                hash_block_size,
+                scheduler_block_size,
+                tuple(group_block_sizes),
+            )
+        else:
+            hash_block_size = math.gcd(*hashing_sizes)
+    else:
+        hash_block_size = (
+            requested if requested is not None else math.gcd(*hashing_sizes)
+        )
     if any(bs % hash_block_size != 0 for bs in hashing_sizes):
         raise ValueError(
             f"Invalid prefix_match_unit={hash_block_size}; prefix-cacheable "
@@ -967,13 +1002,6 @@ def resolve_kv_cache_block_sizes(
                 f"({scheduler_block_size}). Unset it or set it to "
                 f"{scheduler_block_size}."
             )
-    prefix_alignments = {
-        spec.tokens_per_state
-        for group in groups
-        if group.prefix_cacheable
-        for spec in group.kv_cache_specs.values()
-        if isinstance(spec.tokens_per_state, int) and spec.tokens_per_state > 1
-    }
     if any(cache_hit_alignment % alignment for alignment in prefix_alignments):
         raise ValueError(
             f"Invalid prefix_match_unit={hash_block_size}; prefix-cache boundaries "

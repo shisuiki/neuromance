@@ -3715,6 +3715,22 @@ class VllmConfig:
             unsupported = (
                 "kv_cache_host_pinned backs its KV cache with registered host memory"
             )
+        elif getattr(current_platform, "is_volta_device", lambda: False)() and any(
+            (os.environ.get(k) or "").strip().lower() in ("1", "true", "yes", "on")
+            for k in (
+                "Q27_TS_QJL2",
+                "Q27_K6V4",
+                "Q27_K8V4",
+                "INKLING_TS_QJL2",
+                "INKLING_K6V4",
+                "INKLING_K8V4",
+                "Q4S_NVFP4_KV",
+            )
+        ):
+            unsupported = (
+                "Volta fixed-address two-stage KV plugins require fixed KV block "
+                "pointers and host-UVA slab sizing"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "

@@ -6,7 +6,9 @@ use tracing::{info, warn};
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
 
 const REQUEST_WORKER_THREADS_ENV: &str = "VLLM_RS_REQUEST_WORKER_THREADS";
-const DEFAULT_MAX_REQUEST_WORKER_THREADS: usize = 32;
+// Cap default Tokio request threads so frontend tokenization does not contend
+// with pinned busy-spinning GPU workers or aggressively reorder concurrent prompts.
+const DEFAULT_MAX_REQUEST_WORKER_THREADS: usize = 4;
 
 /// Build a Tokio runtime for heavyweight request paths outside the HTTP runtime.
 ///

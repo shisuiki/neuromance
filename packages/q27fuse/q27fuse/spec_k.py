@@ -86,7 +86,11 @@ def _patch_scheduler(cfg):
     def _update_after_schedule(self, scheduler_output):
         K = self.num_spec_tokens
         if K >= 1:
-            k = k_for(len(scheduler_output.num_scheduled_tokens), K, cfg)
+            if getattr(self, "_split_mtp_phase_pure", False):
+                n_reqs = len(self.running) or len(scheduler_output.num_scheduled_tokens)
+            else:
+                n_reqs = len(scheduler_output.num_scheduled_tokens)
+            k = k_for(n_reqs, K, cfg)
             if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
                 scheduler_output.num_spec_tokens_to_schedule = k
             elif hasattr(self, "_spec_token_placeholders"):
@@ -165,12 +169,59 @@ def _patch_graphs(cfg):
         rng = ranges(cfg, K, self.max_num_reqs) if is_spec else []
         verifier = is_spec and isinstance(self, CU.ModelCudaGraphManager) and self.decode_query_len == K + 1
         if hasattr(self, "decode_max_reqs"):
-            if verifier:
-                for k, _, hi in rng:
+            tier_bounds: dict[int, list[tuple[int, int]]] = {}
+            if verifier and rng:
+                new_max: dict[int, int] = {}
+                for k, lo, hi in rng:
                     q = k + 1
-                    if 1 <= q <= self.decode_query_len and hi > self.decode_max_reqs.get(q, 0):
-                        self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
+                    if 1 <= q <= self.decode_query_len:
+                        hi_c = min(hi, self.max_num_reqs)
+                        lo_c = min(lo, hi_c)
+                        tier_bounds.setdefault(q, []).append((lo_c, hi_c))
+                        if hi_c > new_max.get(q, 0):
+                            new_max[q] = hi_c
+                if new_max:
+                    self.decode_max_reqs = new_max
             orig(self)
+            if verifier and tier_bounds and not getattr(self, "varlen_decode", False):
+                decode_mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
+                if decode_mode in self._capture_descs:
+                    def _keep_desc(d) -> bool:
+                        if d.uniform_token_count is None or d.num_reqs is None:
+                            return True
+                        bounds = tier_bounds.get(d.uniform_token_count)
+                        if not bounds:
+                            return False
+                        return any(lo <= d.num_reqs <= hi for lo, hi in bounds)
+
+                    prev_descs = self._capture_descs[decode_mode]
+                    kept_descs = [d for d in prev_descs if _keep_desc(d)]
+                    if len(kept_descs) != len(prev_descs):
+                        self._capture_descs[decode_mode] = kept_descs
+                        if hasattr(self, "_decode_descs"):
+                            from collections import defaultdict
+                            decode_groups: dict[tuple[int, int, int], list] = defaultdict(list)
+                            for d in kept_descs:
+                                if d.uniform_token_count is not None and d.num_reqs is not None:
+                                    decode_groups[
+                                        (d.uniform_token_count, d.num_active_loras, d.num_ubatches)
+                                    ].append(d)
+                            self._decode_descs.clear()
+                            for decode_key, decode_group in decode_groups.items():
+                                table = []
+                                for d in sorted(decode_group, key=lambda x: x.num_tokens):
+                                    table.extend([d] * (d.num_reqs + 1 - len(table)))
+                                self._decode_descs[decode_key] = table
+                        log.warning(
+                            "q27fuse spec_k: pruned %s FULL decode graphs %d -> %d (%s)",
+                            type(self).__name__,
+                            len(prev_descs),
+                            len(kept_descs),
+                            ", ".join(
+                                f"q={q}:{[d.num_reqs for d in sorted(kept_descs, key=lambda x: x.num_tokens) if d.uniform_token_count == q]}"
+                                for q in sorted(tier_bounds)
+                            ),
+                        )
             return
         if verifier and hasattr(self, "decode_query_lens"):
             for k, _, _ in rng:
@@ -195,8 +246,8 @@ def _patch_graphs(cfg):
         seen = collections.Counter()
         orig_dispatch = CU.CudaGraphManager.dispatch
 
-        def dispatch(self, num_reqs, num_tokens, uniform_token_count):
-            d = orig_dispatch(self, num_reqs, num_tokens, uniform_token_count)
+        def dispatch(self, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
+            d = orig_dispatch(self, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
             key = (type(self).__name__, num_reqs, num_tokens, uniform_token_count, str(d.cg_mode), d.num_tokens,
                    d.num_reqs, d.uniform_token_count)
             seen[key] += 1

@@ -584,7 +584,19 @@ def _sparse_target_reference_check_enabled(speculator: Any) -> bool:
         "sm70_sparse_target_reference_check",
         None,
     )
-    return True if ref_check is None else bool(ref_check)
+    if ref_check is not None:
+        return bool(ref_check)
+    # On Volta with CUDA 12.8+/13.0 where conditional graph dispatch is
+    # disabled, eager reference_check triggers a synchronous D2H stream stall
+    # on every T>0 step; default it off unless explicitly requested.
+    dev = getattr(speculator, "device", None)
+    if (
+        dev is not None
+        and getattr(dev, "type", None) == "cuda"
+        and _volta_cuda128_conditional_graph_stall(dev)
+    ):
+        return False
+    return True
 
 
 @torch.inference_mode()

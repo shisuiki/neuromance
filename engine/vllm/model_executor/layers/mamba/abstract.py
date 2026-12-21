@@ -170,10 +170,31 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     return vllm_config.num_spec_tokens_for_verification
 
 
+def _mamba_prefill_checkpoints_disabled() -> bool:
+    import os
+
+    raw = os.environ.get("VLLM_MAMBA_DISABLE_PREFILL_CHECKPOINTS")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    # On 16GB Volta (sm_70) with block-aligned Mamba prefix caching, per-group
+    # prefill checkpoint blocks inflate max_allocated_blocks_per_request by
+    # +12%..+20% (and reserve 96-192 MiB for MambaPrefillCheckpointExporter).
+    # Default off on Volta to match 1Cat v1.6.1 KV capacity; override with
+    # VLLM_MAMBA_DISABLE_PREFILL_CHECKPOINTS=0.
+    try:
+        from vllm.platforms import current_platform
+
+        return bool(getattr(current_platform, "is_volta_device", lambda: False)())
+    except Exception:
+        return False
+
+
 def _get_mamba_checkpoint_alignment_info(
     vllm_config: VllmConfig,
 ) -> tuple[int | None, bool]:
     if not vllm_config.cache_config.enable_prefix_caching:
+        return None, False
+    if _mamba_prefill_checkpoints_disabled():
         return None, False
     layers = get_layers_from_vllm_config(
         vllm_config,

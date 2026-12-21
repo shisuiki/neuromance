@@ -131,18 +131,31 @@ __global__ __launch_bounds__(128, 8) void ple_uva_gather_bf16_kernel(
     const IndexT* __restrict__ ids,
     const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
-    int num_rows) {
+    int num_rows,
+    int64_t vocab_start,
+    int64_t vocab_end) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int stride = static_cast<int>(gridDim.x) * 4;
 
     for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
         uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+        bool oob = (mask_ptr != nullptr && mask_ptr[row_idx] != 0u);
+        int64_t local_id = 0;
+        if (!oob) {
+            local_id = load_index(ids, row_idx);
+            if (vocab_end >= 0) {
+                if (local_id < vocab_start || local_id >= vocab_end) {
+                    oob = true;
+                } else {
+                    local_id -= vocab_start;
+                }
+            }
+        }
+        if (oob) {
             dst[lane] = make_uint2(0u, 0u);
             continue;
         }
-        const int64_t local_id = load_index(ids, row_idx);
         // 256 bytes = 32 x uint2 (100% coalesced 256B load across warp)
         const uint2* src = reinterpret_cast<const uint2*>(table_ptr + local_id * kBf16RowBytes);
         const uint2 raw = src[lane];
@@ -172,7 +185,9 @@ __global__ __launch_bounds__(128, 8) void ple_uva_gather_fp8_g32_kernel(
     const IndexT* __restrict__ ids,
     const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
-    int num_rows) {
+    int num_rows,
+    int64_t vocab_start,
+    int64_t vocab_end) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int grp = lane >> 3;  // 0, 1, 2, 3 (each lane handles 4 contiguous elems inside group)
@@ -180,11 +195,22 @@ __global__ __launch_bounds__(128, 8) void ple_uva_gather_fp8_g32_kernel(
 
     for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
         uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+        bool oob = (mask_ptr != nullptr && mask_ptr[row_idx] != 0u);
+        int64_t local_id = 0;
+        if (!oob) {
+            local_id = load_index(ids, row_idx);
+            if (vocab_end >= 0) {
+                if (local_id < vocab_start || local_id >= vocab_end) {
+                    oob = true;
+                } else {
+                    local_id -= vocab_start;
+                }
+            }
+        }
+        if (oob) {
             dst[lane] = make_uint2(0u, 0u);
             continue;
         }
-        const int64_t local_id = load_index(ids, row_idx);
         const uint8_t* row_ptr = table_ptr + local_id * kFp8RowBytes;
 
         // Every row starts on an 8-byte boundary (136 = 17 * 8).
@@ -229,7 +255,9 @@ __global__ __launch_bounds__(128, 8) void ple_uva_gather_q8_0_kernel(
     const IndexT* __restrict__ ids,
     const uint8_t* __restrict__ mask_ptr,
     half* __restrict__ out,
-    int num_rows) {
+    int num_rows,
+    int64_t vocab_start,
+    int64_t vocab_end) {
     __shared__ uint32_t smem[4][36];
 
     const int warp = threadIdx.x >> 5;
@@ -241,11 +269,22 @@ __global__ __launch_bounds__(128, 8) void ple_uva_gather_q8_0_kernel(
 
     for (int row_idx = static_cast<int>(blockIdx.x) * 4 + warp; row_idx < num_rows; row_idx += stride) {
         uint2* dst = reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_idx) * kDim);
-        if (mask_ptr != nullptr && mask_ptr[row_idx] != 0u) {
+        bool oob = (mask_ptr != nullptr && mask_ptr[row_idx] != 0u);
+        int64_t local_id = 0;
+        if (!oob) {
+            local_id = load_index(ids, row_idx);
+            if (vocab_end >= 0) {
+                if (local_id < vocab_start || local_id >= vocab_end) {
+                    oob = true;
+                } else {
+                    local_id -= vocab_start;
+                }
+            }
+        }
+        if (oob) {
             dst[lane] = make_uint2(0u, 0u);
             continue;
         }
-        const int64_t local_id = load_index(ids, row_idx);
         // 136 bytes = 34 x uint32_t; row_ptr is 8-byte aligned (136 = 17 * 8).
         const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(table_ptr + local_id * kQ8RowBytes);
         smem[warp][lane] = src_u32[lane];
@@ -377,6 +416,8 @@ void launch_gather_typed(
     int mode,
     int max_ctas,
     int smem_bytes,
+    int64_t vocab_start,
+    int64_t vocab_end,
     cudaStream_t stream) {
     const uint8_t* table_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(weight_ptr_i64));
     int blocks = (num_rows + 3) / 4;
@@ -387,15 +428,15 @@ void launch_gather_typed(
     if (mode == 0) {
         ensure_dyn_smem_optin<ple_uva_gather_bf16_kernel<IndexT>>(dyn_smem);
         ple_uva_gather_bf16_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
-            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows, vocab_start, vocab_end);
     } else if (mode == 1) {
         ensure_dyn_smem_optin<ple_uva_gather_fp8_g32_kernel<IndexT>>(dyn_smem);
         ple_uva_gather_fp8_g32_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
-            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows, vocab_start, vocab_end);
     } else if (mode == 2) {
         ensure_dyn_smem_optin<ple_uva_gather_q8_0_kernel<IndexT>>(dyn_smem);
         ple_uva_gather_q8_0_kernel<IndexT><<<blocks, 128, dyn_smem, stream>>>(
-            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows);
+            table_ptr, ids_ptr, mask_ptr, out_ptr, num_rows, vocab_start, vocab_end);
     } else {
         TORCH_CHECK(false, "q4s_ple_uva_gather: unsupported mode=", mode, " (expected 0=bf16, 1=fp8_g32, 2=q8_0)");
     }
@@ -409,7 +450,9 @@ void ple_uva_gather_ex(
     int64_t mode,
     c10::optional<torch::Tensor> mask_opt = c10::nullopt,
     int64_t max_ctas = 0,
-    int64_t smem_bytes = 0) {
+    int64_t smem_bytes = 0,
+    int64_t vocab_start = 0,
+    int64_t vocab_end = -1) {
     TORCH_CHECK(ids.is_cuda() && out.is_cuda(), "ids and out must be CUDA tensors");
     TORCH_CHECK(ids.is_contiguous() && out.is_contiguous(), "ids and out must be contiguous");
     TORCH_CHECK(out.scalar_type() == torch::kFloat16, "out must be float16");
@@ -435,12 +478,14 @@ void ple_uva_gather_ex(
         launch_gather_typed<int64_t>(
             weight_ptr, ids.data_ptr<int64_t>(), mask_ptr, out_ptr,
             static_cast<int>(num_rows), static_cast<int>(mode),
-            static_cast<int>(max_ctas), static_cast<int>(smem_bytes), stream);
+            static_cast<int>(max_ctas), static_cast<int>(smem_bytes),
+            vocab_start, vocab_end, stream);
     } else if (ids.scalar_type() == torch::kInt32) {
         launch_gather_typed<int32_t>(
             weight_ptr, ids.data_ptr<int32_t>(), mask_ptr, out_ptr,
             static_cast<int>(num_rows), static_cast<int>(mode),
-            static_cast<int>(max_ctas), static_cast<int>(smem_bytes), stream);
+            static_cast<int>(max_ctas), static_cast<int>(smem_bytes),
+            vocab_start, vocab_end, stream);
     } else {
         TORCH_CHECK(false, "q4s_ple_uva_gather: ids must be int32 or int64");
     }
@@ -451,7 +496,7 @@ void ple_uva_gather(
     torch::Tensor ids,
     torch::Tensor out,
     int64_t mode) {
-    ple_uva_gather_ex(weight_ptr, ids, out, mode, c10::nullopt, 0, 0);
+    ple_uva_gather_ex(weight_ptr, ids, out, mode, c10::nullopt, 0, 0, 0, -1);
 }
 
 void quantize_bf16_to_fp8_g32(torch::Tensor src_i16, torch::Tensor dst_u8) {
@@ -509,14 +554,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "ple_uva_gather_ex",
         &ple_uva_gather_ex,
-        "SM70 zero-spill UVA PLE gather with optional mask skip, persistent SM cap (max_ctas), and dynamic SMEM exclusivity",
+        "SM70 zero-spill UVA PLE gather with optional mask/range skip, persistent SM cap (max_ctas), and dynamic SMEM exclusivity",
         pybind11::arg("weight_ptr"),
         pybind11::arg("ids"),
         pybind11::arg("out"),
         pybind11::arg("mode"),
         pybind11::arg("mask") = c10::nullopt,
         pybind11::arg("max_ctas") = 0,
-        pybind11::arg("smem_bytes") = 0);
+        pybind11::arg("smem_bytes") = 0,
+        pybind11::arg("vocab_start") = 0,
+        pybind11::arg("vocab_end") = -1);
     m.def("quantize_bf16_to_fp8_g32", &quantize_bf16_to_fp8_g32, "Quantize [R, 128] BF16 -> [R, 136] FP8-g32");
     m.def("quantize_bf16_to_q8_0", &quantize_bf16_to_q8_0, "Quantize [R, 128] BF16 -> [R, 136] GGUF Q8_0");
     m.def("kernel_info", &kernel_info, "Return (regs, localBytes) for all 5 PLE kernels");

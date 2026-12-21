@@ -44,7 +44,7 @@ def is_q4s_config(hf_cfg: Any) -> bool:
 
 
 def _install_v035_profile() -> None:
-    """Auto-wire Q4S DFly2-KV (method='mtp', K=7) on vendored vLLM 0.35+ when Q4S_DFLY2_CKPT is set."""
+    """Auto-wire Q4S defaults (NVFP4 KV block_size, UVA PLE, DFly2-KV, prefill CG cap) on vLLM 0.35+."""
     try:
         from vllm.engine.arg_utils import EngineArgs
     except Exception as exc:
@@ -58,24 +58,99 @@ def _install_v035_profile() -> None:
 
     def _wrapped_create_engine_config(self: Any, *args: Any, **kwargs: Any):
         from . import dfly2 as _dfly2_mod
+        from . import ple_bf16 as _ple_bf16_mod
+        from . import qsa_nvfp4 as _qsa_nvfp4_mod
 
         try:
             model_cfg = self.create_model_config()
             if is_q4s_config(getattr(model_cfg, "hf_config", None)):
                 os.environ.setdefault("FN_HC_ASYNC_PULL", "0")
-                if getattr(self, "block_size", None) is None:
-                    self.block_size = 2048
-                if getattr(self, "mamba_block_size", None) is None:
-                    self.mamba_block_size = 2048
-                if _dfly2_mod.enabled() and getattr(self, "speculative_config", None) is None:
-                    self.speculative_config = {
-                        "method": "mtp",
-                        "num_speculative_tokens": 7,
-                    }
-                    log.info(
-                        "q4sfuse.profile: auto-enabled Q4S DFly2-KV (method='mtp', K=7, block_size=%s) for vLLM 0.35+",
-                        self.block_size,
+                model_path_str = str(getattr(model_cfg, "model", "") or "").lower()
+                is_gguf = (
+                    str(getattr(model_cfg, "quantization", "") or "").lower() == "gguf"
+                    or model_path_str.endswith(".gguf")
+                )
+
+                # UVA PLE defaults: serve prefill and decode from pinned host RAM (0 B VRAM)
+                # without spawning disk offload cascades unless explicitly overridden.
+                ple_uva_active = _ple_bf16_mod.is_active(is_gguf=is_gguf)
+                ple_label = _ple_bf16_mod.active_label(is_gguf=is_gguf)
+                ple_gib = _ple_bf16_mod.ple_host_gib_budget(is_gguf=is_gguf)
+                explicit_ple_offload = any(
+                    k in os.environ
+                    for k in (
+                        "VLLM_SM70_QWEN38_HYBRID_PLE",
+                        "VLLM_PLE_CPU_OFFLOAD",
+                        "VLLM_PLE_DISK_OFFLOAD",
                     )
+                )
+                if ple_uva_active and not explicit_ple_offload:
+                    os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+                    os.environ["VLLM_PLE_CPU_OFFLOAD"] = "0"
+                    os.environ["VLLM_PLE_DISK_OFFLOAD"] = "0"
+                    os.environ.setdefault("VLLM_QWEN4EXP_PLE_HOST_GIB", f"{ple_gib:.1f}")
+                    kc = getattr(self, "kernel_config", None)
+                    if kc is not None and hasattr(kc, "ple_disk_cascade"):
+                        explicit_kc = set(getattr(kc, "model_fields_set", ()) or ())
+                        if "ple_disk_cascade" not in explicit_kc:
+                            kc.ple_disk_cascade = False
+
+                # Q4S_BLOCK_SIZE / qsa_nvfp4.enabled() gate (default 2048 for NVFP4 QSA KV).
+                bs_env = (os.environ.get("Q4S_BLOCK_SIZE", "2048") or "2048").strip().lower()
+                if _qsa_nvfp4_mod.enabled() and bs_env not in ("auto", "0", "off", "none", "false"):
+                    try:
+                        target_bs = int(bs_env)
+                    except ValueError:
+                        target_bs = 2048
+                    if getattr(self, "block_size", None) is None:
+                        self.block_size = target_bs
+                    if getattr(self, "mamba_block_size", None) is None:
+                        self.mamba_block_size = target_bs
+
+                # DFly2-KV spec config + DCP=1.
+                dfly2_active = _dfly2_mod.enabled()
+                if dfly2_active:
+                    if getattr(self, "speculative_config", None) is None:
+                        self.speculative_config = {
+                            "method": "mtp",
+                            "num_speculative_tokens": 7,
+                            "draft_sample_method": "greedy",
+                            "attention_backend": "FLASH_ATTN_V100",
+                        }
+                    if getattr(self, "decode_context_parallel_size", None) in (None, 0):
+                        self.decode_context_parallel_size = 1
+
+                # Cap prefill CUDA graph capture tokens to 1024 unless explicitly overridden.
+                cc = getattr(self, "compilation_config", None)
+                no_legacy_cg = getattr(self, "cudagraph_capture_sizes", None) is None
+                if cc is not None and no_legacy_cg:
+                    if isinstance(cc, dict):
+                        if (
+                            cc.get("max_prefill_cudagraph_capture_tokens") is None
+                            and cc.get("prefill_cudagraph_capture_token_sizes") is None
+                            and cc.get("cudagraph_capture_sizes") is None
+                        ):
+                            cc["max_prefill_cudagraph_capture_tokens"] = 1024
+                    else:
+                        if (
+                            getattr(cc, "max_prefill_cudagraph_capture_tokens", None) is None
+                            and getattr(cc, "prefill_cudagraph_capture_token_sizes", None) is None
+                            and getattr(cc, "cudagraph_capture_sizes", None) is None
+                        ):
+                            cc.max_prefill_cudagraph_capture_tokens = 1024
+
+                log.info(
+                    "q4sfuse.profile[v0.35]: Q4S profile active (gguf=%s, nvfp4_kv=%s, "
+                    "ple_uva=%s(%s), dfly2=%s, bs=%s, dcp=%s, spec=%s)",
+                    is_gguf,
+                    _qsa_nvfp4_mod.enabled(),
+                    ple_uva_active,
+                    ple_label,
+                    dfly2_active,
+                    getattr(self, "block_size", None),
+                    getattr(self, "decode_context_parallel_size", None),
+                    getattr(self, "speculative_config", None),
+                )
         except Exception as exc:
             log.debug("q4sfuse.profile: v0.35 Q4S auto-wire skipped (%s)", exc)
         return orig_create(self, *args, **kwargs)

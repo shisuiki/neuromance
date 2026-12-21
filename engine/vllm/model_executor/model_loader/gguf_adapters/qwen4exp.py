@@ -174,10 +174,36 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
         for prefix, pair in indexer_pairs.items():
             if set(pair) != {"q_proj", "k_proj"}:
                 raise ValueError(f"Incomplete GGUF indexer Q/K pair: {prefix}")
+            expected = (self.config.indexer_n_heads + 1) * self.config.indexer_head_dim
+            q_t = pair["q_proj"]
+            k_t = pair["k_proj"]
+            if (
+                q_t.tensor_type == gguf.GGMLQuantizationType.Q8_0
+                and k_t.tensor_type == gguf.GGMLQuantizationType.Q8_0
+                and q_t.data.ndim == 2
+                and k_t.data.ndim == 2
+                and int(q_t.shape[0]) == self.config.hidden_size
+                and int(k_t.shape[0]) == self.config.hidden_size
+                and int(q_t.shape[1]) + int(k_t.shape[1]) == expected
+                and q_t.data.shape[0] + k_t.data.shape[0] == expected
+                and q_t.data.shape[1] == k_t.data.shape[1]
+            ):
+                weight = torch.cat(
+                    [
+                        torch.from_numpy(q_t.data.copy()),
+                        torch.from_numpy(k_t.data.copy()),
+                    ],
+                    dim=0,
+                )
+                yield (
+                    prefix + ".index_qk_proj.qweight_type",
+                    torch.tensor(int(gguf.GGMLQuantizationType.Q8_0)),
+                )
+                yield prefix + ".index_qk_proj.qweight", weight
+                continue
             weight = torch.cat(
                 [self._dense(pair[key], dtype) for key in ("q_proj", "k_proj")]
             )
-            expected = (self.config.indexer_n_heads + 1) * self.config.indexer_head_dim
             if weight.shape != (expected, self.config.hidden_size):
                 raise ValueError(f"Invalid GGUF indexer projection shape at {prefix}")
             yield (

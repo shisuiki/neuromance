@@ -1338,22 +1338,36 @@ def _install_v035() -> None:
         ) -> None:
             if ids.numel() == 0:
                 return
-            start = layer.shard_indices.org_vocab_start_index
-            end = layer.shard_indices.org_vocab_end_index
+            start = int(layer.shard_indices.org_vocab_start_index)
+            end = int(layer.shard_indices.org_vocab_end_index)
+            ids_c = ids if ids.is_contiguous() else ids.contiguous()
             out_flat = output.reshape(-1, self._embedding_dim)
             ext = load_ple_uva_ext()
-            owned = (ids >= start) & (ids < end)
-            local_ids = torch.where(owned, ids - start, 0).contiguous()
-            out_of_range_mask = (~owned).contiguous()
-            ext.ple_uva_gather_ex(
-                int(layer._uva_weight.data_ptr()),
-                local_ids,
-                out_flat,
-                self._mode,
-                out_of_range_mask,
-                ple_aux_sms(),
-                uva_aux_smem_bytes(),
-            )
+            try:
+                ext.ple_uva_gather_ex(
+                    int(layer._uva_weight.data_ptr()),
+                    ids_c,
+                    out_flat,
+                    self._mode,
+                    None,
+                    ple_aux_sms(),
+                    uva_aux_smem_bytes(),
+                    start,
+                    end,
+                )
+            except TypeError:
+                owned = (ids_c >= start) & (ids_c < end)
+                local_ids = torch.where(owned, ids_c - start, 0).contiguous()
+                out_of_range_mask = (~owned).contiguous()
+                ext.ple_uva_gather_ex(
+                    int(layer._uva_weight.data_ptr()),
+                    local_ids,
+                    out_flat,
+                    self._mode,
+                    out_of_range_mask,
+                    ple_aux_sms(),
+                    uva_aux_smem_bytes(),
+                )
 
         def dequantize(
             self,
@@ -1362,7 +1376,7 @@ def _install_v035() -> None:
             output_dtype: torch.dtype,
         ) -> torch.Tensor:
             del layer
-            return embeddings.to(output_dtype)
+            return embeddings if embeddings.dtype == output_dtype else embeddings.to(output_dtype)
 
     def _load_bf16_shards_v035(
         embedding: Qwen4ExpPLEPinnedHostEmbedding,

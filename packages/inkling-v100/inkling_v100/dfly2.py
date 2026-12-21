@@ -1587,14 +1587,18 @@ class Inkling2DFly2Speculator(_SpeculatorBase):
         ext = load_dfly2_ops_ext()
         qsl_i32 = input_batch.query_start_loc if input_batch.query_start_loc.dtype == torch.int32 else input_batch.query_start_loc.to(torch.int32)
         sl_i32 = input_batch.seq_lens if input_batch.seq_lens.dtype == torch.int32 else input_batch.seq_lens.to(torch.int32)
-        idx_i32 = input_batch.idx_mapping if input_batch.idx_mapping.dtype == torch.int32 else input_batch.idx_mapping.to(torch.int32)
+        idx_map = (
+            input_batch.idx_mapping
+            if input_batch.idx_mapping.dtype in (torch.int32, torch.int64)
+            else input_batch.idx_mapping.to(torch.int32)
+        )
         ns_i32 = num_sampled if num_sampled.dtype == torch.int32 else num_sampled.to(torch.int32)
         nr_i32 = num_rejected if num_rejected.dtype == torch.int32 else num_rejected.to(torch.int32)
         np_1d = next_prefill_tokens[0] if next_prefill_tokens.ndim >= 2 else next_prefill_tokens
         ext.extract_inputs(
             qsl_i32,
             sl_i32,
-            idx_i32,
+            idx_map,
             input_batch.positions,
             last_hidden_states,
             ns_i32,

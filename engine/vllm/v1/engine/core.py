@@ -1408,6 +1408,30 @@ class EngineCoreProc(EngineCore):
         )
 
         self.engine_index = engine_index
+        # NEUROMANCE: pin EngineCoreProc to dedicated CPU core when configured.
+        _pin_engine = (
+            os.environ.get("VLLM_V41_PIN_ENGINE")
+            or os.environ.get("NEUROMANCE_PIN_ENGINE")
+            or ""
+        ).strip()
+        if _pin_engine and hasattr(os, "sched_setaffinity"):
+            _ecores = [int(c.strip()) for c in _pin_engine.split(",") if c.strip()]
+            if _ecores:
+                _ecore = _ecores[engine_index % len(_ecores)]
+                try:
+                    os.sched_setaffinity(0, {_ecore})
+                    logger.info(
+                        "Pinned EngineCoreProc engine_index=%d to CPU core %d",
+                        engine_index,
+                        _ecore,
+                    )
+                except OSError as _pin_exc:
+                    logger.warning(
+                        "Failed to pin EngineCoreProc engine_index=%d to CPU core %d: %s",
+                        engine_index,
+                        _ecore,
+                        _pin_exc,
+                    )
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING

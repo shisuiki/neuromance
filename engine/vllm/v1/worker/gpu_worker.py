@@ -541,6 +541,33 @@ class Worker(WorkerBase):
             parallel_config = self.parallel_config
             self.local_rank = parallel_config.get_local_gpu_index(self.local_rank)
 
+            # NEUROMANCE: pin worker process to dedicated CPU core when requested
+            # (matches busy-spin copy_event / shm_broadcast assumptions).
+            _pin_spec = (
+                os.environ.get("VLLM_V41_PIN_CORES")
+                or os.environ.get("NEUROMANCE_PIN_CORES")
+                or ""
+            ).strip()
+            if _pin_spec and hasattr(os, "sched_setaffinity"):
+                _cores = [int(c.strip()) for c in _pin_spec.split(",") if c.strip()]
+                if _cores:
+                    _core = _cores[self.local_rank % len(_cores)]
+                    try:
+                        os.sched_setaffinity(0, {_core})
+                        logger.info(
+                            "Pinned GPUWorker local_rank=%d (rank=%d) to CPU core %d",
+                            self.local_rank,
+                            self.rank,
+                            _core,
+                        )
+                    except OSError as _pin_exc:
+                        logger.warning(
+                            "Failed to pin GPUWorker local_rank=%d to CPU core %d: %s",
+                            self.local_rank,
+                            _core,
+                            _pin_exc,
+                        )
+
             # Publish the logical-to-physical mapping for topology queries
             # such as NIC affinity and P2P checks.
             assigned_physical_gpu_ids = parallel_config.assigned_physical_gpu_ids
@@ -900,12 +927,12 @@ class Worker(WorkerBase):
                 and getattr(current_platform, "is_volta_device", lambda: False)()
             ):
                 # 2-sample FULL graph profiling underestimates 16GB Volta decode +
-                # speculator graph pools (~0.16 GiB est vs ~0.48 GiB actual).
+                # speculator graph pools; floor at 0.25 GiB after spec_k tier pruning.
                 floor_mb = (os.environ.get("NEUROMANCE_VOLTA_CG_FLOOR_MB") or "").strip()
                 volta_cg_floor = (
                     max(0, int(float(floor_mb) * (1 << 20)))
                     if floor_mb
-                    else int(0.38 * (1 << 30))
+                    else int(0.25 * (1 << 30))
                 )
                 if cudagraph_memory_estimate < volta_cg_floor:
                     logger.info_once(

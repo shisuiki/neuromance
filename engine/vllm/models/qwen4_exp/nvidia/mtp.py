@@ -479,6 +479,7 @@ class Qwen4ExpMTP(
         self.lm_head: ParallelLMHead | None = None
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.prefer_local_argmax_reduction = True
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -513,6 +514,14 @@ class Qwen4ExpMTP(
             "lm_head must be shared from the target model before inference"
         )
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:

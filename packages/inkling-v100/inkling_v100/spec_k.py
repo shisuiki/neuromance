@@ -99,7 +99,12 @@ def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
     def _update_after_schedule(self, scheduler_output):
         max_k = self.num_spec_tokens
         if max_k >= 1:
-            k = k_for(len(scheduler_output.num_scheduled_tokens), max_k, cfg)
+            n_reqs = (
+                len(self.running)
+                if getattr(self, "_split_mtp_phase_pure", False) and hasattr(self, "running")
+                else len(scheduler_output.num_scheduled_tokens)
+            )
+            k = k_for(n_reqs, max_k, cfg)
             if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
                 scheduler_output.num_spec_tokens_to_schedule = k
             elif hasattr(self, "_spec_token_placeholders"):
@@ -169,11 +174,67 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
         max_k = sc.num_speculative_tokens if is_target_dfly2 else 0
         rng = k_ranges(cfg, max_k, self.max_num_reqs) if is_target_dfly2 else []
         if hasattr(self, "decode_max_reqs"):
-            if is_target_dfly2:
-                for k, _, hi in rng:
+            if is_target_dfly2 and rng:
+                new_dmr: dict[int, int] = {}
+                allowed_by_q: dict[int, set[int]] = {}
+                for k, lo, hi in rng:
                     q = k + 1
-                    if 1 <= q <= self.decode_query_len and hi > self.decode_max_reqs.get(q, 0):
-                        self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
+                    hi_c = min(hi, self.max_num_reqs)
+                    if 1 <= q <= self.decode_query_len and lo <= hi_c:
+                        if hi_c > new_dmr.get(q, 0):
+                            new_dmr[q] = hi_c
+                        allowed_by_q.setdefault(q, set()).update(capture_counts(lo, hi_c))
+                if new_dmr:
+                    self.decode_max_reqs = new_dmr
+                    self.decode_query_len = max(new_dmr)
+                orig(self)
+                decode_mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
+                if (
+                    decode_mode is not None
+                    and decode_mode in self._capture_descs
+                    and allowed_by_q
+                ):
+                    orig_descs = self._capture_descs[decode_mode]
+                    kept_descs = []
+                    kept_decode_descs = []
+                    for desc in orig_descs:
+                        q = desc.uniform_token_count
+                        if q is None:
+                            kept_descs.append(desc)
+                            continue
+                        counts_q = allowed_by_q.get(q)
+                        if (
+                            counts_q is not None
+                            and desc.num_reqs is not None
+                            and desc.num_reqs in counts_q
+                        ):
+                            kept_descs.append(desc)
+                            kept_decode_descs.append(desc)
+                    if len(kept_descs) != len(orig_descs):
+                        self._capture_descs[decode_mode] = kept_descs
+                        if hasattr(self, "_decode_descs"):
+                            self._decode_descs.clear()
+                            decode_groups: dict[tuple[int, int, int], list] = {}
+                            for desc in kept_decode_descs:
+                                key = (
+                                    desc.uniform_token_count,
+                                    desc.num_active_loras,
+                                    desc.num_ubatches,
+                                )
+                                decode_groups.setdefault(key, []).append(desc)
+                            for decode_key, decode_group in decode_groups.items():
+                                table = []
+                                for desc in sorted(decode_group, key=lambda d: d.num_tokens):
+                                    table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+                                self._decode_descs[decode_key] = table
+                        log.info(
+                            "inkling_v100 spec_k: filtered target %s decode graphs %d -> %d (max_tokens=%d)",
+                            decode_mode.name,
+                            len(orig_descs),
+                            len(kept_descs),
+                            max((d.num_tokens for d in kept_descs), default=0),
+                        )
+                return
             orig(self)
             return
         if is_target_dfly2 and hasattr(self, "decode_query_lens"):

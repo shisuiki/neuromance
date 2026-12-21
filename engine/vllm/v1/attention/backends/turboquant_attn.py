@@ -1211,6 +1211,50 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 sliding_window=self.sliding_window,
             )
 
+        # Native Volta (sm_70) CUDA paged TurboQuant decode kernel
+        # (flash_decode_turboquant.cu) — bypasses slow Triton decode on V100.
+        if (
+            not self._soa_store
+            and not self.tq_config.key_fp8
+            and query.is_cuda
+            and query.dtype == torch.float16
+            and self.head_size in (64, 80, 96, 112, 128, 256)
+            and self.tq_config.key_mse_bits in (3, 4)
+            and self.tq_config.effective_value_quant_bits in (3, 4)
+            and self.sinks is None
+            and not (self.sliding_window and self.sliding_window > 0)
+            and getattr(current_platform, "is_volta_device", lambda: False)()
+        ):
+            try:
+                import flash_attn_v100 as _fa_v100
+
+                if _fa_v100.flash_attn_turboquant_decode_paged_available():
+                    _pi_t = (PiT if PiT is not None else Pi.T.contiguous()).to(query.dtype)
+                    q_rot = (query.reshape(-1, D) @ _pi_t).reshape(B, Hq, D).contiguous()
+                    out_buf = (
+                        output_buf
+                        if output_buf is not None and output_buf.dtype == torch.float16
+                        else torch.empty_like(q_rot)
+                    )
+                    return _fa_v100.flash_attn_turboquant_decode_paged(
+                        q_rot=q_rot,
+                        kv_cache=kv_cache,
+                        block_table=attn_metadata.block_table,
+                        seq_lens=attn_metadata.seq_lens,
+                        centroids=centroids,
+                        softmax_scale=self.scale,
+                        out=out_buf,
+                        mse_bits=self.tq_config.key_mse_bits,
+                        value_quant_bits=self.tq_config.effective_value_quant_bits,
+                        norm_correction=self.tq_config.norm_correction,
+                        num_kv_splits=min(int(self.max_num_kv_splits), 32),
+                    )
+            except Exception as _tq_exc:
+                logger.warning_once(
+                    "Volta flash_attn_turboquant_decode_paged fallback to Triton: %s",
+                    _tq_exc,
+                )
+
         result = triton_turboquant_decode_attention(
             query=query,
             kv_cache=kv_cache,

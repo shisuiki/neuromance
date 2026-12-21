@@ -224,11 +224,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             )
             return output
 
-        # 2. Uniform small-Q speculative verify / multi-query decode (Q in 2..8).
+        # 2. Uniform small-Q speculative verify / multi-query decode (Q in 2..16).
+        #    Let cold single-sequence prefills (max_seq_len == num_actual_tokens,
+        #    non-capturing) fall through to path 3 (direct FP16 flash_attn_func).
+        _max_small_q = 8
+        if hasattr(fa, "flash_attn_grouped_verify_max_query_tokens"):
+            try:
+                _max_small_q = max(_max_small_q, int(fa.flash_attn_grouped_verify_max_query_tokens()))
+            except Exception:
+                pass
+        _is_cold_single_prefill = (
+            not capturing
+            and num_reqs == 1
+            and attn_metadata.max_seq_len == num_actual_tokens
+            and key is not None
+            and value is not None
+            and key.dtype == torch.float16
+            and value.dtype == torch.float16
+        )
         if (
-            1 < attn_metadata.max_query_len <= 8
+            1 < attn_metadata.max_query_len <= _max_small_q
             and num_reqs > 0
             and num_actual_tokens == num_reqs * attn_metadata.max_query_len
+            and not _is_cold_single_prefill
         ):
             q_per_req = attn_metadata.max_query_len
             # Per-row causal lengths: seq_lens[r] - (q_per_req - 1 - j).
@@ -254,7 +272,7 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                     ):
                         return output
                 if (
-                    (num_reqs == 1 or (q_per_req == 8 and num_reqs <= 16))
+                    ((num_reqs == 1 and 2 <= q_per_req <= 8) or (q_per_req == 8 and num_reqs <= 16))
                     and fa.flash_attn_grouped_e4m3_fp32_available()
                 ):
                     fa.flash_attn_grouped_e4m3_fp32_paged(
@@ -594,6 +612,14 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 )
                 return output
 
+        if self._is_sm70_fp8_kv():
+            raise RuntimeError(
+                "FlashAttnV100Impl cannot fall back to interleaved TritonAttentionImpl "
+                "with planar SM70 FP8 KV cache (unsupported attention feature active: "
+                f"causal={attn_metadata.causal}, sinks={self.sinks is not None}, "
+                f"soft_cap={self.logits_soft_cap}, alibi={self.alibi_slopes is not None})."
+            )
+
         return super().forward(
             layer=layer,
             query=query,
@@ -621,3 +647,15 @@ class FlashAttnV100Backend(TritonAttentionBackend):
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [64, 128, 256, 512]
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        from vllm.v1.kv_cache_interface import KVCacheLayout
+
+        # split_paged_kv_cache requires block-compact layouts (not LHBNC/BHLNC).
+        return (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLNHC,
+            KVCacheLayout.BLHNC,
+        )

@@ -2488,11 +2488,34 @@ class Q4SDFly2Speculator(_SpeculatorBase):
 
         pairs = self._local_top1_pair(h_corr, B)
         if pairs is not None:
-            lp = getattr(self.target_lm, "logits_processor", None)
+            lp = getattr(self.target_lm, "logits_processor", None) or getattr(
+                getattr(self.target_lm, "language_model", None), "logits_processor", None
+            )
             if lp is not None and hasattr(lp, "_maybe_custom_top1_argmax"):
                 custom = lp._maybe_custom_top1_argmax(pairs)
                 if custom is not None:
                     return custom
+            try:
+                from vllm.model_executor.layers.sm70_topk_gather import (
+                    _try_custom_ar_topk_gather,
+                )
+
+                vocab_size = int(
+                    getattr(lp, "org_vocab_size", 0)
+                    or getattr(getattr(self.target_lm, "config", None), "vocab_size", 0)
+                    or 248320
+                )
+                p2p = _try_custom_ar_topk_gather(
+                    pairs[:, 0:1].float().contiguous(),
+                    pairs[:, 1:2].to(torch.int64).contiguous(),
+                    vocab_size=vocab_size,
+                    tp_size=self.tp_size,
+                )
+                if p2p is not None:
+                    vals, ids = p2p
+                    return ids.gather(dim=-1, index=vals.argmax(dim=-1, keepdim=True)).squeeze(-1)
+            except Exception:
+                pass
             from vllm.distributed import tensor_model_parallel_all_gather
 
             gathered = tensor_model_parallel_all_gather(pairs, dim=-1).view(B, self.tp_size, 2)

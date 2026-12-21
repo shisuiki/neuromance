@@ -364,7 +364,12 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+            max_top_k: int | None = None
+            if top_k is not None and len(idx_mapping_np) > 0:
+                max_top_k = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
+            processed_logits = apply_top_k_top_p(
+                processed_logits, top_k, top_p, max_top_k=max_top_k
+            )
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,

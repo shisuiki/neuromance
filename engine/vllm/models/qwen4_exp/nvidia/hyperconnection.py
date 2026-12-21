@@ -23,6 +23,7 @@ Typical usage inside a transformer decoder layer::
 """
 
 from contextlib import nullcontext
+import os
 
 import torch
 from torch import nn
@@ -59,6 +60,48 @@ from .ops.hc import (
     hc_up_gate_mix_triton,
     hc_up_gate_mix_triton_supported,
 )
+
+
+_INV_COL_OF_LANE_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _inv_col_of_lane(device: torch.device) -> torch.Tensor:
+    """Inverse permutation of SM70 1-hop MMA lane mapping (`lane(c)` for c=0..31)."""
+    t = _INV_COL_OF_LANE_CACHE.get(device)
+    if t is None:
+        # col_of_lane[L] = ((L >> 2) & 3) * 8 + ((L & 3) + (4 if L & 16 else 0))
+        # Inverse for c in 0..31: lane = ((c & 4) << 2) | ((c >> 3) << 2) | (c & 3)
+        t = torch.tensor(
+            [((c & 4) << 2) | ((c >> 3) << 2) | (c & 3) for c in range(32)],
+            dtype=torch.long,
+            device=device,
+        )
+        _INV_COL_OF_LANE_CACHE[device] = t
+    return t
+
+
+def _hcx_1hop_max_rows() -> int:
+    raw = os.environ.get("NEUROMANCE_HCX_1HOP_MAX_ROWS", "").strip()
+    if raw:
+        try:
+            return max(1, min(256, int(raw)))
+        except ValueError:
+            pass
+    # Keep 256 as safe default: falling out of run_1hop at M>64 into
+    # Sm70HcLLCommunicator.allreduce_combine_norm + _down_and_inject/_up_gate_mix
+    # still launches 2 chunk64 AR kernels AND triggers 160 NCCL weight AllGathers
+    # (640 MiB/step) on sharded HC modules, whereas run_1hop executes all of
+    # AR+combine+norm+down+up+AG with 0 NCCL. Env override supports A/B testing.
+    return 256
+
+
+def _supports_h2048_pack_mode3() -> bool:
+    try:
+        return hasattr(
+            torch.ops.vllm_sm70_fn_prefill, "hc_p2p_unpack_gather_weights_h2048_1hop"
+        )
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +241,7 @@ class GatedResidual(nn.Module):
                 layer.weight._vllm_keep_on_cpu = True
         self._hc_shard_down: torch.Tensor | None = None
         self._hc_shard_up: torch.Tensor | None = None
+        self._hc_1hop_down_inj: torch.Tensor | None = None
         w_up = self.input_mix_weight_up.weight
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
@@ -234,42 +278,74 @@ class GatedResidual(nn.Module):
             )
 
     def _gather_sharded_down(self) -> torch.Tensor:
-        """Gather TP4 sharded FP16 down weight (`pack_mode=0`, NCCL CG-safe)."""
+        """Gather TP4 sharded FP16 down weight (`pack_mode=0` or `pack_mode=3`, CG-safe)."""
         from vllm.distributed import get_tp_group
 
-        assert self._hc_shard_down is not None
-        d_loc = self._hc_shard_down
+        if self._hc_shard_down is not None:
+            d_loc = self._hc_shard_down
+            if self.use_combine:
+                if d_loc.shape[0] == 64:
+                    d_pad = d_loc.new_zeros((68, 8192))
+                    d_pad[:64].copy_(d_loc)
+                else:
+                    d_pad = d_loc
+                gathered = get_tp_group().all_gather(d_pad, dim=0).view(4, 68, 8192)
+                out = d_loc.new_empty((260, 8192))
+                out[:256].copy_(gathered[:, :64, :].reshape(256, 8192))
+                out[256:260].copy_(gathered[3, 64:68, :])
+                return out
+            return get_tp_group().all_gather(d_loc, dim=0)
+
+        assert self._hcx_1hop is not None
+        wd_fp16, inj_w, _, _ = self._hcx_1hop
+        inv = _inv_col_of_lane(wd_fp16.device)
+        d64 = (
+            wd_fp16[:, :, :, inv, :]
+            .view(64, 2, 2, 2, 4, 32, 8)
+            .permute(1, 5, 2, 3, 0, 4, 6)
+            .reshape(64, 8192)
+        )
         if self.use_combine:
-            if d_loc.shape[0] == 64:
-                d_pad = d_loc.new_zeros((68, 8192))
-                d_pad[:64].copy_(d_loc)
-            else:
-                d_pad = d_loc
-            gathered = get_tp_group().all_gather(d_pad, dim=0).view(4, 68, 8192)
-            out = d_loc.new_empty((260, 8192))
+            i1 = inj_w.permute(1, 0, 2).reshape(1, 8192)
+            local_65 = torch.cat((d64, i1), dim=0)
+            gathered = get_tp_group().all_gather(local_65, dim=0).view(4, 65, 8192)
+            out = d64.new_empty((260, 8192))
             out[:256].copy_(gathered[:, :64, :].reshape(256, 8192))
-            out[256:260].copy_(gathered[3, 64:68, :])
+            out[256:260].copy_(gathered[:, 64, :])
             return out
-        return get_tp_group().all_gather(d_loc, dim=0)
+        return get_tp_group().all_gather(d64.contiguous(), dim=0)
 
     def _gather_sharded_up(self) -> torch.Tensor:
         """Gather TP4 sharded FP16 up weight (`[2048, 256]` -> `[8192, 256]`, CG-safe)."""
         from vllm.distributed import get_tp_group
 
-        assert self._hc_shard_up is not None
-        gathered = get_tp_group().all_gather(self._hc_shard_up, dim=0)
-        return (
-            gathered.view(4, 4, 512, 256)
-            .transpose(0, 1)
+        if self._hc_shard_up is not None:
+            gathered = get_tp_group().all_gather(self._hc_shard_up, dim=0)
+            return (
+                gathered.view(4, 4, 512, 256)
+                .transpose(0, 1)
+                .contiguous()
+                .view(8192, 256)
+            )
+
+        assert self._hcx_1hop is not None
+        _, _, wu_fp16, _ = self._hcx_1hop
+        inv = _inv_col_of_lane(wu_fp16.device)
+        u_loc = (
+            wu_fp16[:, :, :, inv, :]
+            .view(64, 8, 4, 4, 8, 8)
+            .permute(3, 0, 4, 1, 2, 5)
+            .reshape(2048, 256)
             .contiguous()
-            .view(8192, 256)
         )
+        gathered = get_tp_group().all_gather(u_loc, dim=0).view(4, 4, 64, 8, 256)
+        return gathered.permute(1, 2, 0, 3, 4).contiguous().view(8192, 256)
 
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Down projection + SiLU; also returns injection logits if combined."""
-        if self._hc_shard_down is not None:
+        if self._hc_shard_down is not None or self._hc_1hop_down_inj is not None:
             full_down = self._gather_sharded_down()
             proj = torch.nn.functional.linear(xn, full_down)
             if not self.use_combine:
@@ -320,7 +396,7 @@ class GatedResidual(nn.Module):
 
     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
         """Up projection, sigmoid gate and gated mean over the HC streams."""
-        if self._hc_shard_up is not None:
+        if self._hc_shard_up is not None or self._hc_1hop_down_inj is not None:
             full_up = self._gather_sharded_up()
             gate = torch.nn.functional.linear(lowrank, full_up)
             return hc_gate_mix(xn, gate, self.hc_count)
@@ -484,19 +560,37 @@ class GatedResidual(nn.Module):
         wd_fp16, inj_w = pack_down_1hop_fp16(down_dev, runtime.logical_rank)
         wu_fp16, wu_empty = pack_up_1hop_fp16(up_dev, runtime.logical_rank)
         self._hcx_runtime = runtime
-        self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
         if shard_weights and not self._keep_replicated:
-            # Store lossless contiguous FP16 local TP4 shards (pack_mode=0, order=(0,1,2,3))
-            # and release the 4x replicated checkpoint weights (~480 MiB/GPU reclaimed).
-            d_rows = 68 if (self.use_combine and tp_rank == 3) else 64
-            self._hc_shard_down = (
-                down_dev[tp_rank * 64 : tp_rank * 64 + d_rows].contiguous()
-            )
-            self._hc_shard_up = (
-                up_dev.view(4, 2048, 256)[:, tp_rank * 512 : (tp_rank + 1) * 512, :]
-                .contiguous()
-                .view(2048, 256)
-            )
+            if _supports_h2048_pack_mode3() and runtime.logical_rank == tp_rank:
+                # Pack wd_fp16 + inj_w into one contiguous [65, 8192] FP16 buffer so
+                # prefill P2P gather reads directly from 1-hop weights (pack_mode=3)
+                # and drops duplicate _hc_shard_down/_hc_shard_up (~160 MiB/GPU saved!).
+                down_inj_packed = torch.empty(
+                    (65, 8192), dtype=torch.float16, device=device
+                )
+                down_inj_packed[:64].copy_(wd_fp16.reshape(64, 8192))
+                down_inj_packed[64].copy_(inj_w.reshape(8192))
+                del wd_fp16, inj_w
+                wd_fp16 = down_inj_packed[:64].view(64, 8, 4, 32, 8)
+                inj_w = down_inj_packed[64].view(64, 4, 32)
+                self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+                self._hc_1hop_down_inj = down_inj_packed
+                self._hc_shard_down = None
+                self._hc_shard_up = None
+            else:
+                # Fallback for stale sm70_flashnext without pack_mode=3:
+                # store lossless contiguous FP16 local TP4 shards (pack_mode=0).
+                self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+                self._hc_1hop_down_inj = None
+                d_rows = 68 if (self.use_combine and tp_rank == 3) else 64
+                self._hc_shard_down = (
+                    down_dev[tp_rank * 64 : tp_rank * 64 + d_rows].contiguous()
+                )
+                self._hc_shard_up = (
+                    up_dev.view(4, 2048, 256)[:, tp_rank * 512 : (tp_rank + 1) * 512, :]
+                    .contiguous()
+                    .view(2048, 256)
+                )
             for mod in (down_mod, self.input_mix_weight_up):
                 mod.register_parameter(
                     "weight",
@@ -506,6 +600,8 @@ class GatedResidual(nn.Module):
                     ),
                 )
         else:
+            self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+            self._hc_1hop_down_inj = None
             self.materialize_staged_weights_to_device(device)
         del down_dev, up_dev
         return True
@@ -526,7 +622,7 @@ class GatedResidual(nn.Module):
             self._hcx_runtime is not None
             and self._hcx_1hop is not None
             and prev_injection is not None
-            and 1 <= rows <= 256
+            and 1 <= rows <= _hcx_1hop_max_rows()
             and p0.dtype == torch.float16
             and hidden_states.dtype == torch.float16
         ):
@@ -631,6 +727,115 @@ class GatedResidual(nn.Module):
                 p1 = torch.nn.functional.pad(p1, (0, 0, 0, padding))
         return p0, p1
 
+    def _project_sharded_h2048_1hop(
+        self,
+        x: torch.Tensor,
+        peer,
+        *,
+        allow_ipc_view: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Gather 1-hop packed HC weights over NVLink P2P (pack_mode=3) + fused down/up/AG."""
+        assert self._hc_1hop_down_inj is not None and self._hcx_1hop is not None
+        x_c = x if x.is_contiguous() else x.contiguous()
+        d_c = self._hc_1hop_down_inj
+        u_c = self._hcx_1hop[2]
+        main_stream = torch.cuda.current_stream(peer.device)
+        cur_dyn_key = (int(d_c.data_ptr()), int(u_c.data_ptr()))
+        if peer._prev_dyn_key is not None and peer._prev_dyn_key != cur_dyn_key:
+            peer._next_dyn_after[peer._prev_dyn_key] = (d_c, u_c)
+        peer._prev_dyn_key = cur_dyn_key
+
+        if (
+            peer._prefetched_dyn_key == cur_dyn_key
+            and peer._prefetched_dyn_buf_idx >= 0
+            and peer._w_ready_event is not None
+        ):
+            buf_idx = peer._prefetched_dyn_buf_idx
+            main_stream.wait_event(peer._w_ready_event)
+        else:
+            if peer._prefetched_dyn_key is not None and peer._w_ready_event is not None:
+                main_stream.wait_event(peer._w_ready_event)
+            buf_idx = peer._w_buf_idx
+            torch.ops.vllm_sm70_fn_prefill.hc_p2p_unpack_gather_weights_h2048_1hop(
+                peer.full_down_bufs[buf_idx],
+                peer.full_up_bufs[buf_idx],
+                d_c,
+                u_c,
+                *peer.w_ptrs,
+                *peer.w_sync,
+                peer.w_ep,
+                peer.rank,
+                0,
+                1,
+                2,
+                3,
+                False,
+            )
+            if peer._w_main_sync_event is not None:
+                peer._w_main_sync_event.record(main_stream)
+        peer._prefetched_dyn_key = None
+        peer._prefetched_dyn_buf_idx = -1
+
+        cur_down = peer.full_down_bufs[buf_idx]
+        cur_up = peer.full_up_bufs[buf_idx]
+        m = x_c.shape[0]
+        down_out = torch.mm(x_c, cur_down.T)
+        lora = torch.empty((m, 256), dtype=torch.float16, device=peer.device)
+        if self.use_combine:
+            injection: torch.Tensor | None = torch.empty(
+                (m, 4), dtype=torch.float16, device=peer.device
+            )
+            torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(
+                lora, injection, down_out
+            )
+        else:
+            injection = None
+            torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, None, down_out)
+        block_input = peer.up_gate_mix_allgather(
+            x_c, lora, cur_up, allow_ipc_view=allow_ipc_view
+        )
+        if peer._w_free_events:
+            peer._w_free_events[buf_idx].record(main_stream)
+
+        if (
+            peer._async_w_enabled
+            and peer._w_prefetch_stream is not None
+            and peer._w_ready_event is not None
+            and peer._ag_done_event is not None
+            and peer._w_main_sync_event is not None
+        ):
+            next_dyn = peer._next_dyn_after.get(cur_dyn_key)
+            next_buf_idx = buf_idx ^ 1
+            peer._w_buf_idx = next_buf_idx
+            if next_dyn is not None:
+                ndown, nup = next_dyn
+                peer._ag_done_event.record(main_stream)
+                with torch.cuda.stream(peer._w_prefetch_stream):
+                    peer._w_prefetch_stream.wait_event(peer._ag_done_event)
+                    peer._w_prefetch_stream.wait_event(
+                        peer._w_free_events[next_buf_idx]
+                    )
+                    peer._w_prefetch_stream.wait_event(peer._w_main_sync_event)
+                    torch.ops.vllm_sm70_fn_prefill.hc_p2p_unpack_gather_weights_h2048_1hop(
+                        peer.full_down_bufs[next_buf_idx],
+                        peer.full_up_bufs[next_buf_idx],
+                        ndown,
+                        nup,
+                        *peer.w_ptrs,
+                        *peer.w_sync,
+                        peer.w_ep,
+                        peer.rank,
+                        0,
+                        1,
+                        2,
+                        3,
+                        True,
+                    )
+                    peer._w_ready_event.record(peer._w_prefetch_stream)
+                peer._prefetched_dyn_key = (int(ndown.data_ptr()), int(nup.data_ptr()))
+                peer._prefetched_dyn_buf_idx = next_buf_idx
+        return block_input, injection
+
     def _project_sp(
         self,
         xn: torch.Tensor,
@@ -638,6 +843,25 @@ class GatedResidual(nn.Module):
         *,
         allow_ipc_view: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            self._hc_1hop_down_inj is not None
+            and self._hcx_1hop is not None
+            and peer is not None
+            and peer.p2p_enabled
+            and peer.sharded_weights_enabled
+            and not torch.cuda.is_current_stream_capturing()
+            and xn.ndim == 2
+            and 1 <= xn.shape[0] <= (peer.max_rows + 3) // 4
+            and xn.shape[1] == 8192
+            and xn.dtype == torch.float16
+            and xn.device == peer.device
+            and xn.shape[0] * 2048 * 2 <= peer.ag_bank_bytes
+        ):
+            return self._project_sharded_h2048_1hop(
+                xn,
+                peer,
+                allow_ipc_view=allow_ipc_view,
+            )
         if (
             self._hc_shard_down is not None
             and self._hc_shard_up is not None
@@ -674,6 +898,7 @@ class GatedResidual(nn.Module):
             and xn.dtype == torch.float16
             and down_w.dtype == torch.float16
             and up_w.dtype == torch.float16
+            and down_w.ndim == 2
             and down_w.shape[1] == 8192
             and up_w.shape == (8192, 256)
             and not torch.cuda.is_current_stream_capturing()

@@ -991,11 +991,36 @@ class Q27DFly2Speculator(_SpeculatorBase):
                 pass
             from vllm.model_executor.layers import logits_processor as LP
             _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
-            gathered = _try_ca_gather(pairs, self.tp_size) if _try_ca_gather is not None else None
-            if gathered is None:
-                from vllm.distributed import tensor_model_parallel_all_gather
-                gathered = tensor_model_parallel_all_gather(pairs, dim=-1)
-            gathered = gathered.view(B, self.tp_size, 2)
+            if _try_ca_gather is None:
+                try:
+                    from vllm.model_executor.layers.sm70_topk_gather import (
+                        _try_custom_ar_topk_gather as _try_ca_gather,
+                    )
+                except Exception:
+                    _try_ca_gather = None
+            if _try_ca_gather is not None:
+                try:
+                    _vocab = int(getattr(lp, "org_vocab_size", 0) or getattr(lm_head, "org_vocab_size", 151936))
+                    p2p = _try_ca_gather(
+                        pairs[:, 0:1].float().contiguous(),
+                        pairs[:, 1:2].to(torch.int64).contiguous(),
+                        vocab_size=_vocab,
+                        tp_size=self.tp_size,
+                    )
+                    if p2p is not None:
+                        vals, ids = p2p
+                        return ids.gather(dim=-1, index=vals.argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
+                except TypeError:
+                    gathered = _try_ca_gather(pairs, self.tp_size)
+                    if gathered is not None:
+                        gathered = gathered.view(B, self.tp_size, 2)
+                        return gathered[:, :, 1].gather(
+                            dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+                        ).squeeze(-1).to(torch.int64)
+                except Exception:
+                    pass
+            from vllm.distributed import tensor_model_parallel_all_gather
+            gathered = tensor_model_parallel_all_gather(pairs, dim=-1).view(B, self.tp_size, 2)
             return gathered[:, :, 1].gather(dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
         if hasattr(self.target_lm, "get_top_tokens"):
             return self.target_lm.get_top_tokens(h_corr)

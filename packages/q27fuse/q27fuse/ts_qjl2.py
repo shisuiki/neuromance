@@ -62,6 +62,7 @@ _OFFSETS: dict[tuple, torch.Tensor] = {}
 _SEEN: set = set()
 _ACTIVE_OWNERS: list = []
 _AOT_TAGS: list[str] = []
+_IN_PROFILE_ONLY: bool = False
 
 
 def host_plane_bytes(prec: int) -> int:
@@ -336,12 +337,80 @@ def _ensure_workspace(dev: torch.device, hkv: int = 1):
     return _WS[key]
 
 
+def _clear_tiered_pool(owner_mod) -> None:
+    """Release per-layer tiered pool tensors (used after profile_only to prevent VRAM/host leaks)."""
+    owner_mod._ts_host_slab = None
+    owner_mod._ts_ref_stats = None
+    owner_mod._ts_hot_k6v4 = None
+    owner_mod._ts_hot_map = None
+    owner_mod._ts_hot_owner = None
+    owner_mod._ts_hot_sig = None
+    owner_mod._ts_hot_ref = None
+    owner_mod._ts_hot_cursors = None
+    owner_mod._ts_hot_stats = None
+    owner_mod._ts_n_sink_slots = 0
+    owner_mod._ts_n_rec_slots = 0
+    owner_mod._ts_n_cold_slots = 0
+    owner_mod._ts_num_blocks = 0
+    owner_mod._ts_sub_per_blk = 0
+    owner_mod._ts_is_dummy_pool = False
+
+
+def _ensure_dummy_tiered_pool(owner_mod, k_cache: torch.Tensor) -> None:
+    """Bind a tiny (~43 KiB) dummy hot cache for profile_only / tiny KV caches (<=32 blocks)."""
+    num_blocks = int(k_cache.shape[0])
+    page = int(k_cache.shape[1])
+    total_sub = max(1, num_blocks * (page // PT))
+    if (
+        owner_mod._ts_hot_map is not None
+        and owner_mod._ts_hot_map.numel() == total_sub
+        and getattr(owner_mod, "_ts_is_dummy_pool", False)
+    ):
+        return
+    assert not torch.cuda.is_current_stream_capturing(), (
+        "q27fuse.ts_qjl2: dummy tiered pool first allocated inside CUDA graph capture!"
+    )
+    ext = ts_qjl2_ext()
+    dev = k_cache.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    n_sink, n_rec, n_cold = 2, 2, 4
+    n_tot = n_sink + n_rec + n_cold
+    hk_prec = owner_mod._ts_host_k_prec
+    hv_prec = owner_mod._ts_host_v_prec
+    sub_b_host = host_sub_bytes(hk_prec, hv_prec)
+    owner_mod._ts_n_sink_slots = n_sink
+    owner_mod._ts_n_rec_slots = n_rec
+    owner_mod._ts_n_cold_slots = n_cold
+    owner_mod._ts_num_blocks = num_blocks
+    owner_mod._ts_sub_per_blk = page // PT
+    owner_mod._ts_host_sub_bytes = sub_b_host
+    owner_mod._ts_host_slab = ext.alloc_mapped_pinned_u8(total_sub * sub_b_host, idx)
+    owner_mod._ts_ref_stats = (
+        torch.zeros((2,), dtype=torch.int64, device=dev) if owner_mod._ts_refine_mode != "off" else None
+    )
+    owner_mod._ts_hot_k6v4 = torch.empty((n_tot, SUB_BYTES), dtype=torch.uint8, device=dev)
+    owner_mod._ts_hot_map = torch.full((total_sub,), -1, dtype=torch.int32, device=dev)
+    owner_mod._ts_hot_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
+    owner_mod._ts_hot_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
+    owner_mod._ts_hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
+    owner_mod._ts_hot_cursors = torch.zeros((8,), dtype=torch.int32, device=dev)
+    owner_mod._ts_hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
+    owner_mod._ts_is_dummy_pool = True
+
+
 def _ensure_tiered_pool(owner_mod, k_cache: torch.Tensor, max_num_seqs: int = 64) -> None:
     """Allocate per-layer Tier-2 mapped host K6V4 slab + Tier-1 GPU Hot-Page LRU cache (outside capture!)."""
     num_blocks = int(k_cache.shape[0])
+    if num_blocks <= 32 or _IN_PROFILE_ONLY:
+        _ensure_dummy_tiered_pool(owner_mod, k_cache)
+        return
     page = int(k_cache.shape[1])
     total_sub = num_blocks * (page // PT)
-    if owner_mod._ts_hot_map is not None and owner_mod._ts_hot_map.numel() == total_sub:
+    if (
+        owner_mod._ts_hot_map is not None
+        and owner_mod._ts_hot_map.numel() == total_sub
+        and not getattr(owner_mod, "_ts_is_dummy_pool", False)
+    ):
         return
     assert not torch.cuda.is_current_stream_capturing(), (
         "q27fuse.ts_qjl2: tiered pool first allocated inside CUDA graph capture!"
@@ -384,6 +453,7 @@ def _ensure_tiered_pool(owner_mod, k_cache: torch.Tensor, max_num_seqs: int = 64
     owner_mod._ts_hot_ref = torch.zeros((n_tot,), dtype=torch.int32, device=dev)
     owner_mod._ts_hot_cursors = torch.zeros((8,), dtype=torch.int32, device=dev)
     owner_mod._ts_hot_stats = torch.zeros((2,), dtype=torch.int64, device=dev)
+    owner_mod._ts_is_dummy_pool = False
 
     if idx == 0 and owner_mod._ts_tag in ("L3", "mtp0"):
         gpu_mb = (
@@ -417,6 +487,7 @@ def _install_prealloc():
     prev = M.capture
 
     def capture(self, *a, **kw):
+        is_profiling = getattr(self, "_capture_mem_samples", None) is not None or _IN_PROFILE_ONLY
         try:
             dev = torch.device(self.device) if not isinstance(self.device, torch.device) else self.device
             if dev.type == "cuda":
@@ -429,13 +500,47 @@ def _install_prealloc():
                     kv_t = kv_raw[0] if isinstance(kv_raw, (list, tuple)) and len(kv_raw) > 0 else kv_raw
                     if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
                         kc, _ = _kv_layout.split_paged_kv_cache(kv_t)
-                        _ensure_tiered_pool(owner, kc, mseqs)
+                        if is_profiling or int(kc.shape[0]) <= 32:
+                            _ensure_dummy_tiered_pool(owner, kc)
+                        else:
+                            _ensure_tiered_pool(owner, kc, mseqs)
         except Exception as e:  # noqa: BLE001
             log.warning("q27fuse.ts_qjl2: pre-capture init failed (%r)", e)
-        return prev(self, *a, **kw)
+        try:
+            return prev(self, *a, **kw)
+        finally:
+            if is_profiling:
+                for owner in _ACTIVE_OWNERS:
+                    _clear_tiered_pool(owner)
 
     M.capture = capture
     M._q27_ts_prealloc = True
+
+    try:
+        from vllm.v1.worker.gpu import model_runner as MR
+        R = MR.GPUModelRunner
+        if hasattr(R, "capture_model") and not getattr(R, "_q27_ts_cm_patched", False):
+            orig_cm = R.capture_model
+
+            def capture_model(self, *a, **kw):
+                global _IN_PROFILE_ONLY
+                prof = bool(kw.get("profile_only", False))
+                if not prof:
+                    return orig_cm(self, *a, **kw)
+                prev_flag = _IN_PROFILE_ONLY
+                _IN_PROFILE_ONLY = True
+                try:
+                    return orig_cm(self, *a, **kw)
+                finally:
+                    _IN_PROFILE_ONLY = prev_flag
+                    for owner in _ACTIVE_OWNERS:
+                        _clear_tiered_pool(owner)
+                    torch.cuda.empty_cache()
+
+            R.capture_model = capture_model
+            R._q27_ts_cm_patched = True
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _install_copy_blocks_hook():
@@ -683,6 +788,8 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
                 draft_mc.get_head_size = orig_draft_hs
         if cc.block_size and (cc.block_size % TILE) != 0:
             cc.block_size = ((cc.block_size + TILE - 1) // TILE) * TILE
+            if getattr(cc, "mamba_page_size_padded", None) is not None:
+                cc.mamba_page_size_padded = cc.block_size * 2 * HALF_B
         mbs = getattr(cc, "mamba_block_size", None)
         if isinstance(mbs, int) and mbs > 0 and cc.block_size and (mbs % cc.block_size) != 0:
             cc.mamba_block_size = ((mbs + cc.block_size - 1) // cc.block_size) * cc.block_size
@@ -764,10 +871,18 @@ def _make_ts_impl_forward(owner_mod):
                     _get_skv = getattr(_dense_prefill, "_get_prefill_dense_splitkv_workspace", None)
                     if _get_skv is not None and q_prof.shape[0] >= 64:
                         _get_skv(q_prof[:64].unsqueeze(0))
-                    # Reserve headroom for Tier-1 GPU Hot-Page cache (hot_mb_cfg) + Route B2 k_all/v_all + workspaces
-                    _res_bytes = int((hot_mb_cfg() + 160.0) * (1 << 20))
-                    _res = torch.empty((_res_bytes,), dtype=torch.uint8, device=output.device)
-                    del _res
+                    # Reserve headroom for Tier-1 GPU Hot-Page cache (hot_mb_cfg); when CUDA graph profiling is
+                    # already enabled, omit the +160 MiB extra buffer to avoid double-charging KV capacity.
+                    try:
+                        from vllm import envs as _vllm_envs
+                        _est_cg = bool(getattr(_vllm_envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", False))
+                    except Exception:  # noqa: BLE001
+                        _est_cg = False
+                    _extra_mb = 0.0 if _est_cg else 160.0
+                    _res_bytes = int((hot_mb_cfg() + _extra_mb) * (1 << 20))
+                    if _res_bytes > 0:
+                        _res = torch.empty((_res_bytes,), dtype=torch.uint8, device=output.device)
+                        del _res
             return output.fill_(0)
 
         ext = ts_qjl2_ext()
@@ -785,7 +900,10 @@ def _make_ts_impl_forward(owner_mod):
         if k_cache.dtype != torch.uint8:
             k_cache = k_cache.view(torch.uint8)
             v_cache = v_cache.view(torch.uint8)
-        _ensure_tiered_pool(owner_mod, k_cache)
+        if int(k_cache.shape[0]) <= 32 or _IN_PROFILE_ONLY:
+            _ensure_dummy_tiered_pool(owner_mod, k_cache)
+        else:
+            _ensure_tiered_pool(owner_mod, k_cache)
 
         sm = getattr(attn_metadata, "slot_mapping", None)
         if sm is None:
@@ -833,19 +951,32 @@ def _make_ts_impl_forward(owner_mod):
                     use_route_a = True
                     Q = max_q
                 else:
-                    qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
-                    if qsl_cpu is not None and len(qsl_cpu) == B_bt + 1:
-                        qlens = qsl_cpu[1:] - qsl_cpu[:-1]
-                        if bool(torch.all(qlens == max_q).item()):
+                    uni = getattr(attn_metadata, "is_uniform_qlen", None)
+                    if uni is None:
+                        uni = getattr(attn_metadata, "_q27_is_uniform_qlen", None)
+                    if uni is not None:
+                        if uni:
                             use_route_a = True
                             Q = max_q
                     else:
-                        qsl = attn_metadata.query_start_loc
-                        if len(qsl) == B_bt + 1:
-                            qlens = qsl[1:] - qsl[:-1]
-                            if bool(torch.all(qlens == max_q).item()):
-                                use_route_a = True
-                                Q = max_q
+                        qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+                        if qsl_cpu is not None and len(qsl_cpu) == B_bt + 1:
+                            qlens = qsl_cpu[1:] - qsl_cpu[:-1]
+                            uni = bool(torch.all(qlens == max_q).item())
+                        else:
+                            qsl = attn_metadata.query_start_loc
+                            uni = (
+                                bool(torch.all((qsl[1:] - qsl[:-1]) == max_q).item())
+                                if len(qsl) == B_bt + 1
+                                else False
+                            )
+                        try:
+                            attn_metadata._q27_is_uniform_qlen = uni
+                        except (AttributeError, TypeError):
+                            pass
+                        if uni:
+                            use_route_a = True
+                            Q = max_q
 
         # ---- Route A: Zero-Sync CUDA-Graph-Safe Tiered Decode & Verify ----
         if use_route_a:
@@ -921,17 +1052,44 @@ def _make_ts_impl_forward(owner_mod):
             return output
 
         # ---- Route B: Cold / Warm / Chunked Prefill & Mixed Decode+Prefill ----
-        has_prefix = _kv_layout.has_prefix_context(attn_metadata)
+        has_prefix = getattr(attn_metadata, "has_prefix_context_bool", None)
+        if has_prefix is None:
+            has_prefix = getattr(attn_metadata, "_q27_has_prefix", None)
+            if has_prefix is None:
+                has_prefix = _kv_layout.has_prefix_context(attn_metadata)
+                try:
+                    attn_metadata._q27_has_prefix = has_prefix
+                except (AttributeError, TypeError):
+                    pass
         num_actual = min(int(attn_metadata.num_actual_tokens), N)
         qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
-        qsl = qsl_cpu if qsl_cpu is not None else attn_metadata.query_start_loc.cpu()
-        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl, num_actual)
+        if qsl_cpu is None:
+            qsl_cpu = getattr(attn_metadata, "_q27_qsl_cpu", None)
+            if qsl_cpu is None:
+                qsl_cpu = attn_metadata.query_start_loc.cpu()
+                try:
+                    attn_metadata._q27_qsl_cpu = qsl_cpu
+                except (AttributeError, TypeError):
+                    pass
+        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl_cpu, num_actual)
         num_seqs = len(qsl) - 1
 
-        # Always read authoritative device seq_lens once (under async spec decode, attn_metadata.seq_lens_cpu
-        # is an upper bound; slicing k_all/v_all with an upper bound exposes uninitialized NaNs!)
         seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous() if num_seqs > 0 else None
-        seq_lens_cpu = seq_lens_gpu.cpu() if (seq_lens_gpu is not None and (has_prefix or recent > 0)) else None
+        seq_lens_cpu = None
+        if seq_lens_gpu is not None and (has_prefix or recent > 0):
+            _meta_sl = getattr(attn_metadata, "seq_lens_cpu", None)
+            if _meta_sl is not None and _meta_sl.numel() >= num_seqs:
+                seq_lens_cpu = _meta_sl[:num_seqs]
+            else:
+                _cached_sl = getattr(attn_metadata, "_q27_seq_lens_cpu", None)
+                if _cached_sl is not None and _cached_sl.numel() >= num_seqs:
+                    seq_lens_cpu = _cached_sl[:num_seqs]
+                else:
+                    seq_lens_cpu = seq_lens_gpu.cpu()
+                    try:
+                        attn_metadata._q27_seq_lens_cpu = seq_lens_cpu
+                    except (AttributeError, TypeError):
+                        pass
 
         tok_seq_lens = None
         if recent > 0 and seq_lens_cpu is not None:
@@ -1287,6 +1445,7 @@ def apply() -> None:
         self._ts_n_cold_slots = 0
         self._ts_num_blocks = 0
         self._ts_sub_per_blk = 0
+        self._ts_is_dummy_pool = False
         self._ts_kv_group_id = -1
         self._ts_kv_spec_bs = 0
 

@@ -207,8 +207,8 @@ def test_short_cached_turns_and_aging_anti_starvation() -> None:
     assert [r.request_id for r in ordered] == [
         "turn2_cached",  # Tier 0: 400 uncached <= 1024 (always fast-admitted)
         "aged_28k",      # Tier 1: aged >= 8s anti-starvation ahead of younger cold prompts
-        "cold_8k",       # Tier 2: shorter uncached
-        "cold_24k",      # Tier 2: longer uncached
+        "cold_24k",      # Tier 2: FCFS arrival order preserved for long prompts (99.0)
+        "cold_8k",       # Tier 2: arrived later (99.5), does not jump ahead of cold_24k
     ]
 
 

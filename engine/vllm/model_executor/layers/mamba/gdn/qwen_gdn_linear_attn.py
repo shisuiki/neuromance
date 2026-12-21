@@ -4905,7 +4905,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and x_act.dtype == torch.float16
                 and z_act.dtype == torch.float16
                 and x_act.is_contiguous()
-                and self.norm.activation in ("silu", "swish")
+                and self.norm.activation in ("silu", "swish", "sigmoid")
                 and self.norm.weight.dtype in (torch.float16, torch.float32)
             ):
                 z_c = (
@@ -4918,12 +4918,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                     else z_act.contiguous()
                 )
+                norm_eps = (
+                    -float(self.norm.eps)
+                    if self.norm.activation == "sigmoid"
+                    else float(self.norm.eps)
+                )
                 torch.ops._C.sm70_gdn_rmsnorm_gated_out(
                     x_act,
                     z_c,
                     self.norm.weight,
                     x_act,
-                    float(self.norm.eps),
+                    norm_eps,
                 )
             else:
                 self._rms_norm_gated_cuda(x_act, z_act, x_act)

@@ -31,7 +31,18 @@ log = logging.getLogger("q27fuse")
 # PIECEWISE graphs' memory; the gated kernel only changed the memory layout - notes/head.md Job 0). Default back to 56, with
 # the gated kernel from 33 rows only: server A/B with the fix (8K MTP product mapping) -0.27 to -0.35 ms at 48-64 verify
 # rows (C 20, C 32; 1K target-only C 48 -0.31), but +0.06 ms at C 8 (32 rows) when it also served 9-32 rows.
-DEFAULTS = {"Q27_SR_MLP": 7, "Q27_SR_FP8": 56, "Q27_SR_GDNIN": 1, "Q27_SR_GDNIN_MIN": 17}
+try:
+    from vllm.model_executor.layers.quantization import sm70_gdn_ba_verify as _cat_gdn_ba  # noqa: F401
+    _HAS_CAT_GDN_BA = hasattr(_cat_gdn_ba, "apply_gdn_ba_verify")
+except ImportError:
+    _HAS_CAT_GDN_BA = False
+
+DEFAULTS = {
+    "Q27_SR_MLP": 7,
+    "Q27_SR_FP8": 56,
+    "Q27_SR_GDNIN": 1,
+    "Q27_SR_GDNIN_MIN": 17 if _HAS_CAT_GDN_BA else 2,
+}
 
 
 def _knob(name: str) -> int:
@@ -184,14 +195,15 @@ def gated_impl(out: torch.Tensor, x: torch.Tensor, codes: torch.Tensor, scales: 
     m = x.shape[0]
     if m == 0:
         return
+    xc = x if x.is_contiguous() else x.contiguous()
     if FP8V & 8 and GATED_MIN <= m <= GATED_MAX and (2 * out.shape[1]) % 64 == 0:
         e = ops.fp8_ext()
         if not _GIDX:
             _GIDX.update({c.split(":", 2)[2]: i for i, c in enumerate(e.fp8_gated_configs())})
-        e.fp8_gated(out, x.contiguous(), codes.view(-1), scales.view(-1), _GIDX[next(n for r, n in GATED_CFG if m <= r)])
+        e.fp8_gated(out, xc, codes.view(-1), scales.view(-1), _GIDX[next(n for r, n in GATED_CFG if m <= r)])
     else:
         from vllm.model_executor.kernels.linear.qpn.fp8 import dispatch_channel_rows
-        dispatch_channel_rows(out, x, codes, scales, split_k, nacc, prefetch, True, native_policy)
+        dispatch_channel_rows(out, xc, codes, scales, split_k, nacc, prefetch, True, native_policy)
     if POST_HOOK is not None:                     # [head] debug hook (nandbg.py, Q27_NANDBG=1)
         POST_HOOK("gated", out, x, codes)
 
@@ -201,35 +213,93 @@ def gated_fake(out, x, codes, scales, split_k, nacc, prefetch, native_policy=Non
 
 
 def apply_gated():
-    """route CompressedTensorsW8A16Fp8.apply_fused_silu_and_mul (the FP8 MLP gate_up of layers 56-63: QPN8 codes, no
-    batch TurboMind copy) through op q27_fp8_gated"""
+    """route FP8 MLP gate_up + SiLU-and-mul (layers 56-63: QPN8 codes, no batch TurboMind copy) through op q27_fp8_gated.
+
+    On 1Cat, hooks CompressedTensorsW8A16Fp8.apply_fused_silu_and_mul.
+    On vLLM 0.35 (where apply_fused_silu_and_mul is absent), hooks Qwen3NextMLP.forward directly when gate_up_proj
+    is q27_fp8 so layers 56-63 run 1-launch fused fp8_gated / native QPN8 gated kernels.
+    """
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes import compressed_tensors_w8a16_fp8 as S
     cls = S.CompressedTensorsW8A16Fp8
-    if getattr(cls, "_q27_sr_gated", False):
-        return
-    orig = cls.apply_fused_silu_and_mul
+    if hasattr(cls, "apply_fused_silu_and_mul"):
+        if getattr(cls, "_q27_sr_gated", False):
+            return
+        orig = cls.apply_fused_silu_and_mul
 
-    def apply_fused_silu_and_mul(self, layer, x):
-        w, sc = getattr(layer, "weight", None), getattr(layer, "weight_scale_inv", None)
-        if (getattr(layer, "sm70_fp8_qpn8", False) and getattr(layer, "sm70_fp8_gated_silu", False)
-                and not getattr(layer, "sm70_fp8_batch_tm", False) and x.dtype == torch.float16
-                and w is not None and sc is not None and w.dtype == torch.uint8 and w.dim() == 2
-                and sc.dtype == torch.float16 and sc.numel() == w.shape[1] and w.shape[1] % 64 == 0):
-            x2 = x.reshape(-1, x.shape[-1])
-            if x2.stride(-1) != 1:
-                x2 = x2.contiguous()
-            i = layer.output_size_per_partition // 2
-            out = torch.empty((x2.shape[0], i), device=x.device, dtype=x.dtype)
-            if x2.shape[0] == 0:
+        def apply_fused_silu_and_mul(self, layer, x):
+            w, sc = getattr(layer, "weight", None), getattr(layer, "weight_scale_inv", None)
+            if (getattr(layer, "sm70_fp8_qpn8", False) and getattr(layer, "sm70_fp8_gated_silu", False)
+                    and not getattr(layer, "sm70_fp8_batch_tm", False) and x.dtype == torch.float16
+                    and w is not None and sc is not None and w.dtype == torch.uint8 and w.dim() == 2
+                    and sc.dtype == torch.float16 and sc.numel() == w.shape[1] and w.shape[1] % 64 == 0):
+                x2 = x.reshape(-1, x.shape[-1])
+                if not x2.is_contiguous():
+                    x2 = x2.contiguous()
+                i = layer.output_size_per_partition // 2
+                out = torch.empty((x2.shape[0], i), device=x.device, dtype=x.dtype)
+                if x2.shape[0] == 0:
+                    return out.reshape(*x.shape[:-1], i)
+                torch.ops.vllm.q27_fp8_gated(out, x2, w, sc, int(layer.sm70_fp8_qpn8_gated_split_k),
+                                             int(layer.sm70_fp8_qpn8_gated_nacc),
+                                             bool(layer.sm70_fp8_qpn8_gated_prefetch), self.native_ops.arguments)
                 return out.reshape(*x.shape[:-1], i)
-            torch.ops.vllm.q27_fp8_gated(out, x2, w, sc, int(layer.sm70_fp8_qpn8_gated_split_k),
-                                         int(layer.sm70_fp8_qpn8_gated_nacc),
-                                         bool(layer.sm70_fp8_qpn8_gated_prefetch), self.native_ops.arguments)
-            return out.reshape(*x.shape[:-1], i)
-        return orig(self, layer, x)
+            return orig(self, layer, x)
 
-    cls.apply_fused_silu_and_mul = apply_fused_silu_and_mul
-    cls._q27_sr_gated = True
+        cls.apply_fused_silu_and_mul = apply_fused_silu_and_mul
+        cls._q27_sr_gated = True
+        return
+
+    try:
+        from vllm.model_executor.models.qwen3_next import Qwen3NextMLP as _MLPCls
+    except ImportError:
+        from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as _MLPCls
+    if getattr(_MLPCls, "_q27_sr_gated_mlp", False):
+        return
+    orig_mlp_forward = _MLPCls.forward
+    logged = {"ok": False}
+
+    def mlp_gated_forward(self, x):
+        gu = getattr(self, "gate_up_proj", None)
+        dn = getattr(self, "down_proj", None)
+        if (gu is not None and dn is not None
+                and getattr(gu, "q27_fp8", False) and not getattr(gu, "q27_sole", False)
+                and getattr(gu, "bias", None) is None and x.dtype == torch.float16
+                and type(getattr(self, "act_fn", None)).__name__ == "SiluAndMul"
+                and getattr(dn, "input_scale", None) is None):
+            w, sc = getattr(gu, "weight", None), getattr(gu, "weight_scale_inv", None)
+            if (w is not None and sc is not None and w.dtype == torch.uint8 and w.dim() == 2
+                    and sc.dtype == torch.float16 and sc.numel() == w.shape[1]
+                    and w.shape[1] % 64 == 0 and gu.output_size_per_partition == w.shape[1]):
+                x2 = x.reshape(-1, x.shape[-1])
+                if x2.shape[0] > GATED_MAX:
+                    return orig_mlp_forward(self, x)
+                if not x2.is_contiguous():
+                    x2 = x2.contiguous()
+                i = gu.output_size_per_partition // 2
+                mid = torch.empty((x2.shape[0], i), device=x.device, dtype=x.dtype)
+                if x2.shape[0] > 0:
+                    sk = int(getattr(gu, "sm70_fp8_qpn8_gated_split_k", 0) or 0)
+                    if sk == 0:
+                        sk = 8 if (w.shape[0] % (16 * 8) == 0) else int(getattr(gu, "sm70_fp8_qpn8_split_k", 8))
+                    nacc = int(getattr(gu, "sm70_fp8_qpn8_gated_nacc", getattr(gu, "sm70_fp8_qpn8_nacc", 2)))
+                    pref = bool(getattr(gu, "sm70_fp8_qpn8_gated_prefetch",
+                                        getattr(gu, "sm70_fp8_qpn8_prefetch", False)))
+                    nargs = getattr(gu, "q27_fp8_native_args", None)
+                    torch.ops.vllm.q27_fp8_gated(mid, x2, w, sc, sk, nacc, pref, nargs)
+                    if not logged["ok"]:
+                        logged["ok"] = True
+                        log.warning("q27fuse smallrows: FP8 MLP gate_up+SiLU fused via Qwen3NextMLP.forward "
+                                    "(%s, first %d rows, split_k=%d)",
+                                    getattr(gu, "prefix", ""), x2.shape[0], sk)
+                mid = mid.reshape(*x.shape[:-1], i)
+                out, _ = dn(mid)
+                if getattr(self, "expert_gate", None) is not None:
+                    out = torch.nn.functional.sigmoid(self.expert_gate(x)[0]) * out
+                return out
+        return orig_mlp_forward(self, x)
+
+    _MLPCls.forward = mlp_gated_forward
+    _MLPCls._q27_sr_gated_mlp = True
 
 
 _REG = False

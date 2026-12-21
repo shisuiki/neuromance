@@ -103,7 +103,36 @@ def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
     def _update_after_schedule(self, scheduler_output):
         K = self.num_spec_tokens
         if K >= 1:
-            k = k_for(len(scheduler_output.num_scheduled_tokens), K, cfg)
+            n_sched = len(scheduler_output.num_scheduled_tokens)
+            if getattr(self, "_split_mtp_phase_pure", False):
+                # Under phase-pure scheduling, a 1-req Phase.PREFILL completion can
+                # run while a C=8/16 decode cohort waits in `self.running`. Compute
+                # `k` from the active decode-eligible running cohort so newly finished
+                # prefills stamp the cohort's `k` and stay inside uniform FULL graphs.
+                running = getattr(self, "running", ()) or ()
+                n_decode_eligible = 0
+                for req in running:
+                    rem = max(
+                        0,
+                        int(getattr(req, "num_prompt_tokens", 0) or 0)
+                        - int(getattr(req, "num_computed_tokens", 0) or 0)
+                        - int(
+                            scheduler_output.num_scheduled_tokens.get(
+                                req.request_id, 0
+                            )
+                            or 0
+                        ),
+                    )
+                    if rem == 0:
+                        n_decode_eligible += 1
+                n_eff = (
+                    max(n_sched, n_decode_eligible)
+                    if n_decode_eligible > 0
+                    else max(n_sched, len(running))
+                )
+            else:
+                n_eff = n_sched
+            k = k_for(n_eff, K, cfg)
             if hasattr(scheduler_output, "num_spec_tokens_to_schedule"):
                 scheduler_output.num_spec_tokens_to_schedule = k
             elif hasattr(self, "_spec_token_placeholders"):
@@ -237,22 +266,65 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
         # Vendored vLLM 0.35+ uses decode_max_reqs: dict[int, int] (query_len -> max_reqs),
         # natively generating uniform decode CUDA graphs for every query_len in the dict.
         if hasattr(self, "decode_max_reqs"):
+            tier_bounds: dict[int, tuple[int, int]] = {}
             if verifier:
-                added_q: list[tuple[int, int]] = []
-                for k, _, hi in rng:
+                for k, lo, hi in rng:
                     q = k + 1
                     if 1 <= q <= self.decode_query_len:
-                        prev = self.decode_max_reqs.get(q, 0)
-                        if hi > prev:
-                            self.decode_max_reqs[q] = min(hi, self.max_num_reqs)
-                            added_q.append((q, self.decode_max_reqs[q]))
-                if added_q:
-                    log.info(
-                        "q4sfuse.spec_k: %s registered v0.35 decode_max_reqs entries %s",
-                        type(self).__name__,
-                        added_q,
-                    )
+                        hi_c = min(hi, self.max_num_reqs)
+                        if q in tier_bounds:
+                            prev_lo, prev_hi = tier_bounds[q]
+                            tier_bounds[q] = (min(prev_lo, lo), max(prev_hi, hi_c))
+                        else:
+                            tier_bounds[q] = (lo, hi_c)
+                if tier_bounds:
+                    self.decode_max_reqs = {
+                        q: hi for q, (_, hi) in sorted(tier_bounds.items())
+                    }
             orig(self)
+            if verifier and tier_bounds:
+                decode_mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
+                if decode_mode is not None and decode_mode in self._capture_descs:
+                    before_cnt = len(self._capture_descs[decode_mode])
+                    kept_descs = []
+                    # Track surviving uniform decode descs per (q, loras, ubatches)
+                    surviving_groups: dict[tuple[int, int, int], list] = {}
+                    dropped_groups: dict[tuple[int, int, int], list] = {}
+                    for d in self._capture_descs[decode_mode]:
+                        q = d.uniform_token_count
+                        if q is not None and q in tier_bounds and d.num_reqs is not None:
+                            lo, hi = tier_bounds[q]
+                            gkey = (q, d.num_active_loras, d.num_ubatches)
+                            if lo <= d.num_reqs <= hi:
+                                kept_descs.append(d)
+                                surviving_groups.setdefault(gkey, []).append(d)
+                            else:
+                                dropped_groups.setdefault(gkey, []).append(d)
+                        else:
+                            kept_descs.append(d)
+                    # Guarantee every tier group keeps at least one descriptor.
+                    for gkey, dlist in dropped_groups.items():
+                        if gkey not in surviving_groups and dlist:
+                            best = max(dlist, key=lambda d: d.num_reqs or 0)
+                            kept_descs.append(best)
+                            surviving_groups[gkey] = [best]
+                    kept_descs.sort(key=lambda d: d.num_tokens, reverse=True)
+                    self._capture_descs[decode_mode] = kept_descs
+                    if hasattr(self, "_decode_descs"):
+                        for gkey, group in surviving_groups.items():
+                            table = []
+                            for desc in sorted(group, key=lambda d: d.num_tokens):
+                                assert desc.num_reqs is not None
+                                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+                            self._decode_descs[gkey] = table
+                    log.info(
+                        "q4sfuse.spec_k: %s pruned v0.35 %s decode graphs %d -> %d (tiers=%s)",
+                        type(self).__name__,
+                        decode_mode.name,
+                        before_cnt,
+                        len(kept_descs),
+                        {q: f"{lo}..{hi}" for q, (lo, hi) in sorted(tier_bounds.items())},
+                    )
             return
 
         if verifier and hasattr(self, "decode_query_lens"):

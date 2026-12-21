@@ -293,13 +293,40 @@ def apply_top1():
         except Exception:
             pass
         _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
-        gathered = _try_ca_gather(local_pair, tp) if _try_ca_gather is not None else None
-        if gathered is None:
+        if _try_ca_gather is None:
+            try:
+                from vllm.model_executor.layers.sm70_topk_gather import (
+                    _try_custom_ar_topk_gather as _try_ca_gather,
+                )
+            except Exception:
+                _try_ca_gather = None
+        top = None
+        if _try_ca_gather is not None:
+            try:
+                _vocab = int(getattr(self, "org_vocab_size", 0) or getattr(lm_head, "org_vocab_size", 151936))
+                p2p = _try_ca_gather(
+                    local_pair[:, 0:1].float().contiguous(),
+                    local_pair[:, 1:2].to(torch.int64).contiguous(),
+                    vocab_size=_vocab,
+                    tp_size=tp,
+                )
+                if p2p is not None:
+                    vals, ids = p2p
+                    top = ids.gather(dim=-1, index=vals.argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
+            except TypeError:
+                gathered = _try_ca_gather(local_pair, tp)
+                if gathered is not None:
+                    gathered = gathered.view(rows, tp, 2)
+                    top = gathered[:, :, 1].gather(
+                        dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+                    ).squeeze(-1).to(torch.int64)
+            except Exception:
+                top = None
+        if top is None:
             gathered = tensor_model_parallel_all_gather(local_pair, dim=-1).view(rows, tp, 2)
-        else:
-            gathered = gathered.view(rows, tp, 2)
-        top = gathered[:, :, 1].gather(dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(-1)
-        top = top.to(torch.int64)
+            top = gathered[:, :, 1].gather(
+                dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+            ).squeeze(-1).to(torch.int64)
         if _maybe_dump is not None:
             _maybe_dump(lm_head, hidden_states, embedding_bias, top)
         return top

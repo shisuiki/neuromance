@@ -93,23 +93,24 @@ __global__ void __launch_bounds__(THREADS) k_row_argmax_pair(const __half* __res
   }
 }
 
-__global__ void k_greedy_verify_fused(const long* __restrict__ target, const int* __restrict__ input_ids,
-                                      const long* __restrict__ logits_indices, const int* __restrict__ cu,
+template <typename IdxT>
+__global__ void k_greedy_verify_fused(const int64_t* __restrict__ target, const int* __restrict__ input_ids,
+                                      const int64_t* __restrict__ logits_indices, const int* __restrict__ cu,
                                       const int* __restrict__ seq_lens, const int* __restrict__ prefill_len,
-                                      const int* __restrict__ idx_mapping, long* __restrict__ sampled, int cols,
+                                      const IdxT* __restrict__ idx_mapping, int64_t* __restrict__ sampled, int cols,
                                       int* __restrict__ num_sampled, int* __restrict__ num_rejected) {
   const int r = blockIdx.x, l = threadIdx.x;
   const int start = cu[r], n = cu[r + 1] - start;
   // sampled row: target ids for the request's logits, zeros after (new_zeros in greedy_verify)
-  for (int i = l; i < cols; i += 32) sampled[(long)r * cols + i] = i < n ? target[start + i] : 0;
+  for (int i = l; i < cols; i += 32) sampled[(int64_t)r * cols + i] = i < n ? target[start + i] : 0;
   // leading matches: target[start + i] == draft at logit i + 1 (input_ids[logits_indices[start + i + 1]])
   bool ok = true;
-  if (l < n - 1) ok = target[start + l] == (long)input_ids[logits_indices[start + l + 1]];
+  if (l < n - 1) ok = target[start + l] == (int64_t)input_ids[logits_indices[start + l + 1]];
   unsigned bad = __ballot_sync(0xffffffffu, !ok && l < n - 1);
   int count = bad ? __ffs(bad) - 1 : max(n - 1, 0);
   if (n - 1 > 32) count = -1;                      // not reached: rows <= K + 1 <= 9 (checked on the host)
   if (l == 0) {
-    const int req = idx_mapping[r];
+    const int64_t req = (int64_t)idx_mapping[r];
     const bool chunked = seq_lens[r] < prefill_len[req];
     const int ns = chunked ? 0 : count + 1;
     num_sampled[r] = ns;
@@ -142,15 +143,23 @@ void greedy_verify_fused(torch::Tensor target, torch::Tensor input_ids, torch::T
   TORCH_CHECK(target.scalar_type() == at::kLong && input_ids.scalar_type() == at::kInt &&
               logits_indices.scalar_type() == at::kLong && cu.scalar_type() == at::kInt &&
               seq_lens.scalar_type() == at::kInt && prefill_len.scalar_type() == at::kInt &&
-              idx_mapping.scalar_type() == at::kInt && sampled.scalar_type() == at::kLong &&
+              (idx_mapping.scalar_type() == at::kInt || idx_mapping.scalar_type() == at::kLong) &&
+              sampled.scalar_type() == at::kLong &&
               num_sampled.scalar_type() == at::kInt && num_rejected.scalar_type() == at::kInt, "dtypes");
   TORCH_CHECK(sampled.dim() == 2 && sampled.size(0) == reqs && sampled.is_contiguous() && sampled.size(1) <= 32,
               "sampled");
   if (reqs <= 0) return;
-  k_greedy_verify_fused<<<reqs, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
-      target.data_ptr<long>(), input_ids.data_ptr<int>(), logits_indices.data_ptr<long>(), cu.data_ptr<int>(),
-      seq_lens.data_ptr<int>(), prefill_len.data_ptr<int>(), idx_mapping.data_ptr<int>(), sampled.data_ptr<long>(),
-      (int)sampled.size(1), num_sampled.data_ptr<int>(), num_rejected.data_ptr<int>());
+  if (idx_mapping.scalar_type() == at::kLong) {
+    k_greedy_verify_fused<int64_t><<<reqs, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        target.data_ptr<int64_t>(), input_ids.data_ptr<int>(), logits_indices.data_ptr<int64_t>(), cu.data_ptr<int>(),
+        seq_lens.data_ptr<int>(), prefill_len.data_ptr<int>(), idx_mapping.data_ptr<int64_t>(),
+        sampled.data_ptr<int64_t>(), (int)sampled.size(1), num_sampled.data_ptr<int>(), num_rejected.data_ptr<int>());
+  } else {
+    k_greedy_verify_fused<int><<<reqs, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        target.data_ptr<int64_t>(), input_ids.data_ptr<int>(), logits_indices.data_ptr<int64_t>(), cu.data_ptr<int>(),
+        seq_lens.data_ptr<int>(), prefill_len.data_ptr<int>(), idx_mapping.data_ptr<int>(),
+        sampled.data_ptr<int64_t>(), (int)sampled.size(1), num_sampled.data_ptr<int>(), num_rejected.data_ptr<int>());
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

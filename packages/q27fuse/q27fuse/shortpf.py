@@ -219,6 +219,12 @@ def apply() -> None:
     if SPF_MLP:
         apply_mlp()
     if SPF_FP8:
-        apply_fp8()
+        try:
+            apply_fp8()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse shortpf: skipped FP8 hook (%s)", exc)
     if SPF_MLP or SPF_FP8:
-        _install_preinit()
+        try:
+            _install_preinit()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse shortpf: skipped pre-capture init hook (%s)", exc)

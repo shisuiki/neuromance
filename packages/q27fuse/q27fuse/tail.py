@@ -177,7 +177,7 @@ def _mirror(t):
     """give UvaBackedTensor t a device copy that copy_to_uva refreshes (H2D, stream ordered) when the values change"""
     import numpy as np
     import torch
-    if getattr(t, "_q27_dev", None) is not None:
+    if getattr(t, "_q27_dev", None) is not None or getattr(t, "_neuromance_dev_mirror", False):
         return
     dev = torch.from_numpy(t.np.copy()).to(torch.device("cuda", torch.cuda.current_device()))
     t._q27_dev = dev
@@ -210,11 +210,21 @@ def _uva_sync(runner):
         rs = getattr(runner, "req_states", None)
         bt = getattr(runner, "block_tables", None)
         rope = getattr(getattr(runner, "model_state", None), "rope_state", None)
+        native_mirrored = 0
         for t in (getattr(rs, "prefill_len", None), getattr(rs, "prompt_len", None), getattr(bt, "num_blocks", None),
                   getattr(rope, "prefill_delta", None)):
-            if t is not None and hasattr(t, "np") and hasattr(t, "pool"):
-                _mirror(t)
-        log.warning("q27fuse tail: device copies of %d UVA-backed tensors", len(_mirrors))
+            if t is None or not (hasattr(t, "np") and hasattr(t, "pool")):
+                continue
+            if getattr(t, "_neuromance_dev_mirror", False):
+                native_mirrored += 1
+                continue
+            _mirror(t)
+        if native_mirrored and not _mirrors:
+            log.info("q27fuse tail: %d UVA-backed tensors already mirrored natively (_neuromance_dev_mirror); skipping double-mirror",
+                     native_mirrored)
+        else:
+            log.warning("q27fuse tail: device copies of %d UVA-backed tensors (native=%d)",
+                        len(_mirrors), native_mirrored)
     on = "uvadev" in ACTIVE
     for t in _mirrors:
         want = t._q27_dev if on else t._q27_uva
@@ -315,13 +325,39 @@ def _apply_argmax():
         except Exception:
             pass
         _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
-        gathered = _try_ca_gather(local_pair, tp_size) if _try_ca_gather is not None else None
-        if gathered is None:
+        if _try_ca_gather is None:
+            try:
+                from vllm.model_executor.layers.sm70_topk_gather import (
+                    _try_custom_ar_topk_gather as _try_ca_gather,
+                )
+            except Exception:
+                _try_ca_gather = None
+        top_tokens = None
+        if _try_ca_gather is not None:
+            try:
+                _vocab = int(getattr(self, "org_vocab_size", 0) or getattr(lm_head, "org_vocab_size", 151936))
+                p2p = _try_ca_gather(
+                    local_pair[:, 0:1].float().contiguous(),
+                    local_pair[:, 1:2].to(torch.int64).contiguous(),
+                    vocab_size=_vocab,
+                    tp_size=tp_size,
+                )
+                if p2p is not None:
+                    vals, ids = p2p
+                    top_tokens = ids.gather(dim=-1, index=vals.argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
+            except TypeError:
+                gathered = _try_ca_gather(local_pair, tp_size)
+                if gathered is not None:
+                    gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
+                    max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+                    top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx).squeeze(-1).to(torch.int64)
+            except Exception:
+                top_tokens = None
+        if top_tokens is None:
             gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
-        gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
-        max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
-        top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
-        top_tokens = top_tokens.squeeze(-1).to(torch.int64)
+            gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
+            max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+            top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx).squeeze(-1).to(torch.int64)
         if _maybe_dump is not None:
             _maybe_dump(lm_head, hidden_states, embedding_bias, top_tokens)
         return top_tokens
@@ -361,85 +397,166 @@ def _apply_gverify():
         # here would leave sampled/num_sampled uninitialized; v1.6.1 already fuses
         # num_rejected and uses model.get_top_tokens (our argmax/regtop1 path).
         return
-    orig_msg = MR.maybe_sample_greedy
-    orig_nsr = MR.get_num_sampled_and_rejected
+    if hasattr(MR, "maybe_sample_greedy") and hasattr(MR, "get_num_sampled_and_rejected"):
+        orig_msg = MR.maybe_sample_greedy
+        orig_nsr = MR.get_num_sampled_and_rejected
 
-    def maybe_sample_greedy(model, sampler, rejection_sampler, capability_enabled, verify_enabled,
-                            sample_hidden_states, input_batch, grammar_output, sampler_output, cached_logits):
-        """1Cat's sm70_greedy_verify branch, with greedy_verify deferred to get_num_sampled_and_rejected (fused)"""
-        global _pending
-        _pending = None
-        ok = ("gverify" in ACTIVE and sampler_output is None and cached_logits is None
-              and input_batch.num_draft_tokens > 0 and grammar_output is None and capability_enabled
-              and hasattr(model, "get_top_tokens") and rejection_sampler is not None
-              and rejection_sampler.synthetic_conditional_rates is None and verify_enabled
-              and rejection_sampler.sampler.can_use_sm70_greedy_token_fastpath(input_batch)
-              and rejection_sampler.num_speculative_steps + 1 <= 32
-              and input_batch.input_ids.dtype == torch.int32 and input_batch.logits_indices.dtype == torch.int64
-              and input_batch.cu_num_logits.dtype == torch.int32 and input_batch.seq_lens.dtype == torch.int32
-              and input_batch.idx_mapping.dtype == torch.int32)
-        if not ok:
-            return orig_msg(model, sampler, rejection_sampler, capability_enabled, verify_enabled,
-                            sample_hidden_states, input_batch, grammar_output, sampler_output, cached_logits)
-        target_ids = model.get_top_tokens(sample_hidden_states).view(-1)
-        n = input_batch.cu_num_logits.shape[0] - 1
-        sampled = torch.empty((n, rejection_sampler.num_speculative_steps + 1), dtype=torch.int64,
-                              device=target_ids.device)
-        num_sampled = torch.empty(n, dtype=torch.int32, device=target_ids.device)
-        _pending = (num_sampled, sampled, target_ids.to(torch.int64), input_batch.input_ids, input_batch.logits_indices,
-                    input_batch.cu_num_logits)
-        GV.logger.info_once("SM70 greedy MTP verification from TP-local argmax.")
-        return GV.SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None, num_nans=None,
-                                num_sampled=num_sampled)
+        def maybe_sample_greedy(model, sampler, rejection_sampler, capability_enabled, verify_enabled,
+                                sample_hidden_states, input_batch, grammar_output, sampler_output, cached_logits):
+            """1Cat's sm70_greedy_verify branch, with greedy_verify deferred to get_num_sampled_and_rejected (fused)"""
+            global _pending
+            _pending = None
+            ok = ("gverify" in ACTIVE and sampler_output is None and cached_logits is None
+                  and input_batch.num_draft_tokens > 0 and grammar_output is None and capability_enabled
+                  and hasattr(model, "get_top_tokens") and rejection_sampler is not None
+                  and rejection_sampler.synthetic_conditional_rates is None and verify_enabled
+                  and rejection_sampler.sampler.can_use_sm70_greedy_token_fastpath(input_batch)
+                  and rejection_sampler.num_speculative_steps + 1 <= 32
+                  and input_batch.input_ids.dtype == torch.int32 and input_batch.logits_indices.dtype == torch.int64
+                  and input_batch.cu_num_logits.dtype == torch.int32 and input_batch.seq_lens.dtype == torch.int32
+                  and input_batch.idx_mapping.dtype in (torch.int32, torch.int64))
+            if not ok:
+                return orig_msg(model, sampler, rejection_sampler, capability_enabled, verify_enabled,
+                                sample_hidden_states, input_batch, grammar_output, sampler_output, cached_logits)
+            target_ids = model.get_top_tokens(sample_hidden_states).view(-1)
+            n = input_batch.cu_num_logits.shape[0] - 1
+            sampled = torch.empty((n, rejection_sampler.num_speculative_steps + 1), dtype=torch.int64,
+                                  device=target_ids.device)
+            num_sampled = torch.empty(n, dtype=torch.int32, device=target_ids.device)
+            _pending = (num_sampled, sampled, target_ids.to(torch.int64), input_batch.input_ids,
+                        input_batch.logits_indices, input_batch.cu_num_logits)
+            GV.logger.info_once("SM70 greedy MTP verification from TP-local argmax.")
+            return GV.SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None, num_nans=None,
+                                    num_sampled=num_sampled)
 
-    def get_num_sampled_and_rejected(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
-                                     out_num_rejected=None):
-        global _pending
-        p, _pending = _pending, None
-        if p is None or p[0] is not num_sampled or p[5] is not cu_num_logits:
-            if out_num_rejected is not None:
-                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
-                                out_num_rejected=out_num_rejected)
-            return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
-        _, sampled, target, input_ids, logits_indices, cu = p
-        if prefill_len.dtype != torch.int32 or seq_lens.dtype != torch.int32 or idx_mapping.dtype != torch.int32:
-            s2, n2 = GV.greedy_verify(target, input_ids[logits_indices], cu, sampled.shape[1] - 1)
-            sampled.copy_(s2)
-            num_sampled.copy_(n2)
-            if out_num_rejected is not None:
-                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
-                                out_num_rejected=out_num_rejected)
-            return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
-        n = idx_mapping.shape[0]
-        if (out_num_rejected is not None and out_num_rejected.shape[0] >= n
-                and out_num_rejected.dtype == num_sampled.dtype
-                and out_num_rejected.device == num_sampled.device):
-            num_rejected = out_num_rejected[:n]
-        else:
-            num_rejected = torch.empty_like(num_sampled)
-        ext().greedy_verify_fused(target, input_ids, logits_indices, cu, seq_lens, prefill_len, idx_mapping, sampled,
-                                  num_sampled, num_rejected)
-        return num_sampled, num_rejected
+        def get_num_sampled_and_rejected(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                         out_num_rejected=None):
+            global _pending
+            p, _pending = _pending, None
+            if p is None or p[0] is not num_sampled or p[5] is not cu_num_logits:
+                if out_num_rejected is not None:
+                    return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                    out_num_rejected=out_num_rejected)
+                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
+            _, sampled, target, input_ids, logits_indices, cu = p
+            if (prefill_len.dtype != torch.int32 or seq_lens.dtype != torch.int32
+                    or idx_mapping.dtype not in (torch.int32, torch.int64)):
+                s2, n2 = GV.greedy_verify(target, input_ids[logits_indices], cu, sampled.shape[1] - 1)
+                sampled.copy_(s2)
+                num_sampled.copy_(n2)
+                if out_num_rejected is not None:
+                    return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len,
+                                    out_num_rejected=out_num_rejected)
+                return orig_nsr(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len)
+            n = idx_mapping.shape[0]
+            if (out_num_rejected is not None and out_num_rejected.shape[0] >= n
+                    and out_num_rejected.dtype == num_sampled.dtype
+                    and out_num_rejected.device == num_sampled.device):
+                num_rejected = out_num_rejected[:n]
+            else:
+                num_rejected = torch.empty_like(num_sampled)
+            ext().greedy_verify_fused(target, input_ids, logits_indices, cu, seq_lens, prefill_len, idx_mapping,
+                                      sampled, num_sampled, num_rejected)
+            return num_sampled, num_rejected
 
-    MR.maybe_sample_greedy = maybe_sample_greedy
-    MR.get_num_sampled_and_rejected = get_num_sampled_and_rejected
+        MR.maybe_sample_greedy = maybe_sample_greedy
+        MR.get_num_sampled_and_rejected = get_num_sampled_and_rejected
+        return
+
+    # vLLM 0.35: model_runner.sample imports GV.maybe_sample_greedy directly and GV returns both
+    # num_sampled and num_rejected, so fuse greedy_verify + get_num_sampled_and_rejected in one launch here.
+    from vllm.v1.worker.gpu import input_batch as IB  # noqa: F401
+    if getattr(GV, "_q27_tail_gverify", False):
+        return
+    orig_gv_msg = GV.maybe_sample_greedy
+
+    def maybe_sample_greedy_v035(model, sampler, rejection_sampler, capability_enabled,
+                                 sample_hidden_states, input_batch, grammar_output):
+        if ("gverify" in ACTIVE and capability_enabled and grammar_output is None
+                and not input_batch.has_structured_output_reqs and input_batch.num_reqs > 0
+                and input_batch.num_draft_tokens > 0 and hasattr(model, "get_top_tokens")
+                and rejection_sampler is not None
+                and getattr(rejection_sampler, "synthetic_conditional_rates", None) is None
+                and rejection_sampler.sampler.can_use_sm70_greedy_token_fastpath(input_batch)
+                and rejection_sampler.num_speculative_steps + 1 <= 32
+                and input_batch.input_ids.dtype == torch.int32 and input_batch.logits_indices.dtype == torch.int64
+                and input_batch.cu_num_logits.dtype == torch.int32 and input_batch.seq_lens.dtype == torch.int32
+                and input_batch.idx_mapping.dtype in (torch.int32, torch.int64)):
+            prefill_len = rejection_sampler.sampler.req_states.prefill_len.gpu
+            if (prefill_len.dtype == torch.int32
+                    and input_batch.input_ids.is_contiguous() and input_batch.logits_indices.is_contiguous()
+                    and input_batch.cu_num_logits.is_contiguous() and input_batch.seq_lens.is_contiguous()
+                    and input_batch.idx_mapping.is_contiguous() and prefill_len.is_contiguous()):
+                target_ids = model.get_top_tokens(sample_hidden_states).view(-1)
+                if target_ids.dtype != torch.int64:
+                    target_ids = target_ids.to(torch.int64)
+                if not target_ids.is_contiguous():
+                    target_ids = target_ids.contiguous()
+                n = input_batch.cu_num_logits.shape[0] - 1
+                sampled = torch.empty((n, rejection_sampler.num_speculative_steps + 1), dtype=torch.int64,
+                                      device=target_ids.device)
+                num_sampled = torch.empty(n, dtype=torch.int32, device=target_ids.device)
+                num_rejected = torch.empty(n, dtype=torch.int32, device=target_ids.device)
+                ext().greedy_verify_fused(
+                    target_ids, input_batch.input_ids, input_batch.logits_indices, input_batch.cu_num_logits,
+                    input_batch.seq_lens, prefill_len, input_batch.idx_mapping, sampled, num_sampled, num_rejected)
+                GV.logger.info_once("SM70 greedy MTP verification from TP-local argmax (q27fuse fused).")
+                return GV.SamplerOutput(
+                    sampled_token_ids=sampled, logprobs_tensors=None, num_nans=None,
+                    num_sampled=num_sampled, num_rejected=num_rejected)
+        return orig_gv_msg(model, sampler, rejection_sampler, capability_enabled,
+                           sample_hidden_states, input_batch, grammar_output)
+
+    GV.maybe_sample_greedy = maybe_sample_greedy_v035
+    GV._q27_tail_gverify = True
 
 
 # ---------------------------------------------------------------------------------------------------------- mamba
 def _apply_mamba():
+    import torch
     from vllm.v1.worker.gpu.model_states import mamba_hybrid as MH
     from . import tail_mamba as TM
-    orig_pre = MH.run_mamba_align_precopy
-    orig_post = MH.run_mamba_align_postprocess
+    if hasattr(MH, "run_mamba_align_precopy") and hasattr(MH, "run_mamba_align_postprocess"):
+        orig_pre = MH.run_mamba_align_precopy
+        orig_post = MH.run_mamba_align_postprocess
 
-    def run_mamba_align_precopy(*a, **k):
-        return (TM.run_precopy if "mamba" in ACTIVE else orig_pre)(*a, **k)
+        def run_mamba_align_precopy(*a, **k):
+            return (TM.run_precopy if "mamba" in ACTIVE else orig_pre)(*a, **k)
 
-    def run_mamba_align_postprocess(*a, **k):
-        return (TM.run_postprocess if "mamba" in ACTIVE else orig_post)(*a, **k)
+        def run_mamba_align_postprocess(*a, **k):
+            return (TM.run_postprocess if "mamba" in ACTIVE else orig_post)(*a, **k)
 
-    MH.run_mamba_align_precopy = run_mamba_align_precopy
-    MH.run_mamba_align_postprocess = run_mamba_align_postprocess
+        MH.run_mamba_align_precopy = run_mamba_align_precopy
+        MH.run_mamba_align_postprocess = run_mamba_align_postprocess
+        return
+
+    from vllm.v1.worker import mamba_utils as MU
+    C = MU.MambaSpecDecodeGPUContext
+    if getattr(C, "_q27_tail_mamba", False):
+        return
+    orig_pre = C.run_fused_precopy
+    orig_post = C.run_fused_postprocess_align
+
+    def run_fused_precopy(self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping):
+        if ("mamba" in ACTIVE and self.is_initialized and 0 < num_reqs <= 256
+                and not torch.cuda.is_current_stream_capturing()):
+            TM.run_precopy(self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping)
+            return
+        return orig_pre(self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping)
+
+    def run_fused_postprocess_align(self, num_reqs, num_accepted_tokens_gpu, state_idx_gpu,
+                                    new_num_computed_tokens_gpu, idx_mapping):
+        if ("mamba" in ACTIVE and self.is_initialized and 0 < num_reqs <= 256
+                and not torch.cuda.is_current_stream_capturing()):
+            TM.run_postprocess(self, num_reqs, num_accepted_tokens_gpu, state_idx_gpu,
+                               new_num_computed_tokens_gpu, idx_mapping)
+            return
+        return orig_post(self, num_reqs, num_accepted_tokens_gpu, state_idx_gpu,
+                         new_num_computed_tokens_gpu, idx_mapping)
+
+    C.run_fused_precopy = run_fused_precopy
+    C.run_fused_postprocess_align = run_fused_postprocess_align
+    C._q27_tail_mamba = True
 
 
 # ---------------------------------------------------------------------------------------------------------- rows
@@ -487,25 +604,31 @@ def _apply_rows():
             self._q27_last_rows = (spec_rows.copy(), plain_rows.copy())
         block = triton.next_power_of_2(max(self.max_rows, 16))
         if has_dec_param:
+            bt_ptrs = (
+                block_table_ptrs
+                if (block_table_ptrs is not None and block_table_ptrs.numel() > 0)
+                else getattr(self, "_dummy_bt_ptrs", block_table_ptrs)
+            )
+            num_groups = int(bt_ptrs.numel()) if (bt_ptrs is not None and mamba_block_size > 0) else 0
             has_decode_ckpt = decode_ckpt_slots is not None and mamba_block_size >= 128
             if hasattr(self, "plain_ckpt_slot"):
                 SR._prepare_replay_rows_kernel[(2,)](
                     self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified,
                     self.side, self.spec_replay, self.spec_map, self.spec_ckpt_token, self.spec_ckpt_slot,
-                    self.plain_replay, self.plain_map, self.plain_ckpt_slot, block_table_ptrs, block_table_stride,
+                    self.plain_replay, self.plain_map, self.plain_ckpt_slot, bt_ptrs, block_table_stride,
                     decode_ckpt_slots if has_decode_ckpt else self.spec_ckpt_slot,
                     num_spec, num_plain,
-                    MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(), MAMBA_BLOCK_SIZE=mamba_block_size,
+                    MAX_ROWS=self.max_rows, NUM_GROUPS=num_groups, MAMBA_BLOCK_SIZE=mamba_block_size,
                     BLOCK=block, HAS_DECODE_CKPT=has_decode_ckpt,
                     DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
             else:
                 SR._prepare_replay_rows_kernel[(2,)](
                     self._rows, idx_mapping, query_start_loc, num_computed_tokens, self.accepted, self.verified,
                     self.side, self.spec_replay, self.spec_map, self.spec_ckpt_token, self.spec_ckpt_slot,
-                    self.plain_replay, self.plain_map, block_table_ptrs, block_table_stride,
+                    self.plain_replay, self.plain_map, bt_ptrs, block_table_stride,
                     decode_ckpt_slots if has_decode_ckpt else self.spec_ckpt_slot,
                     num_spec, num_plain,
-                    MAX_ROWS=self.max_rows, NUM_GROUPS=block_table_ptrs.numel(), MAMBA_BLOCK_SIZE=mamba_block_size,
+                    MAX_ROWS=self.max_rows, NUM_GROUPS=num_groups, MAMBA_BLOCK_SIZE=mamba_block_size,
                     BLOCK=block, HAS_DECODE_CKPT=has_decode_ckpt,
                     DECODE_CKPT_MAX_REQS=(decode_ckpt_slots.shape[1] if decode_ckpt_slots is not None else 0))
         else:
@@ -529,32 +652,67 @@ def _apply_h2dc():
     import torch
     from vllm.v1.worker.gpu import model_runner as MR
     from vllm.v1.worker.gpu import input_batch as IB
-    orig = MR.async_copy_to_gpu
+    if hasattr(MR, "async_copy_to_gpu"):
+        orig = MR.async_copy_to_gpu
 
-    def async_copy_to_gpu(x, out=None, device=None):
-        if "h2dc" not in ACTIVE or torch.cuda.is_current_stream_capturing():
-            _h2d_new.clear(); _h2d_out.clear()
-            return orig(x, out=out, device=device)
-        xn = x if isinstance(x, np.ndarray) else x.numpy() if isinstance(x, torch.Tensor) and x.is_cpu else None
-        if xn is None or xn.ndim != 1:
-            return orig(x, out=out, device=device)
-        if out is None:
-            key = (xn.dtype.str, xn.shape[0], str(device))
-            c = _h2d_new.get(key)
-            if c is not None and np.array_equal(c[0], xn):
-                return c[1]
-            t = orig(x, out=None, device=device)
-            _h2d_new[key] = (xn.copy(), t)
-            return t
-        key = (out.data_ptr(), xn.shape[0])
-        c = _h2d_out.get(key)
-        if c is not None and np.array_equal(c, xn) and out.numel() == xn.shape[0]:
-            return out
-        r = orig(x, out=out, device=device)
-        _h2d_out[key] = xn.copy()
-        return r
+        def async_copy_to_gpu(x, out=None, device=None):
+            if "h2dc" not in ACTIVE or torch.cuda.is_current_stream_capturing():
+                _h2d_new.clear(); _h2d_out.clear()
+                return orig(x, out=out, device=device)
+            xn = x if isinstance(x, np.ndarray) else x.numpy() if isinstance(x, torch.Tensor) and x.is_cpu else None
+            if xn is None or xn.ndim != 1:
+                return orig(x, out=out, device=device)
+            if out is None:
+                key = (xn.dtype.str, xn.shape[0], str(device))
+                c = _h2d_new.get(key)
+                if c is not None and np.array_equal(c[0], xn):
+                    return c[1]
+                t = orig(x, out=None, device=device)
+                _h2d_new[key] = (xn.copy(), t)
+                return t
+            key = (out.data_ptr(), xn.shape[0])
+            c = _h2d_out.get(key)
+            if c is not None and np.array_equal(c, xn) and out.numel() == xn.shape[0]:
+                return out
+            r = orig(x, out=out, device=device)
+            _h2d_out[key] = xn.copy()
+            return r
 
-    MR.async_copy_to_gpu = async_copy_to_gpu
+        MR.async_copy_to_gpu = async_copy_to_gpu
+    else:
+        orig = MR.async_tensor_h2d
+
+        def async_tensor_h2d(data, device=None, dtype=None, out=None):
+            if "h2dc" not in ACTIVE or torch.cuda.is_current_stream_capturing():
+                _h2d_new.clear(); _h2d_out.clear()
+                return orig(data, device=device, dtype=dtype, out=out)
+            if isinstance(data, np.ndarray):
+                xn = data
+            elif isinstance(data, torch.Tensor) and data.is_cpu:
+                xn = data.numpy()
+            else:
+                return orig(data, device=device, dtype=dtype, out=out)
+            if xn.ndim != 1:
+                return orig(data, device=device, dtype=dtype, out=out)
+            raw = xn.tobytes()
+            if out is None:
+                key = (xn.shape, xn.dtype.str, str(dtype), str(device))
+                c = _h2d_new.get(key)
+                if c is not None and c[0] == raw:
+                    return c[1]
+                t = orig(data, device=device, dtype=dtype, out=None)
+                _h2d_new[key] = (raw, t)
+                return t
+            key = (out.data_ptr(), tuple(out.shape), str(out.dtype), xn.shape, xn.dtype.str, str(dtype))
+            c = _h2d_out.get(key)
+            if c is not None and c == raw and out.numel() == xn.shape[0]:
+                return out
+            r = orig(data, device=device, dtype=dtype, out=out)
+            _h2d_out[key] = raw
+            return r
+
+        MR.async_tensor_h2d = async_tensor_h2d
+
     orig_dummy = IB.InputBatch.make_dummy            # classmethod, bound to the class
 
     def make_dummy(cls, *a, **k):
@@ -579,11 +737,15 @@ def _apply_accept():
         ctx = getattr(self, "_mamba_ctx", None)
         n = idx_mapping.shape[0]
         can_skip = getattr(self, "_pending_postprocess_can_skip", False)
+        is_align = getattr(self, "prefix_caching", False) or getattr(self, "_align_mode", False)
         if ("accept" in ACTIVE and not already_recorded_accepted and not can_skip
                 and isinstance(num_sampled, torch.Tensor) and num_sampled.dtype == torch.int32
-                and getattr(self, "_align_mode", False) and num_computed_tokens is not None and ctx is not None
-                and ctx.is_initialized and 0 < n <= 256 and idx_mapping.dtype == torch.int32
+                and is_align and num_computed_tokens is not None and ctx is not None
+                and ctx.is_initialized and 0 < n <= 256
+                and idx_mapping.dtype in (torch.int32, torch.int64)
                 and self.num_accepted_tokens_gpu.dtype == torch.int32
+                and getattr(self, "recoverssm", None) is None
+                and not getattr(self, "_use_replayssm_trackers", False)
                 and not torch.cuda.is_current_stream_capturing()):
             rep = getattr(self, "_spec_replay", None)
             if rep is None or rep.accepted.dtype == torch.int32:
@@ -608,45 +770,192 @@ _gm = {}              # "mask": (host bool copy, device tensor); "ar": persisten
 def _apply_gdnmeta():
     import torch
     from vllm.v1.worker.gpu.model_states import mamba_hybrid as MH
-    from vllm.v1.attention.ops import gdn_state as GS
-    orig = MH.compute_common_gdn_attn_metadata
+    if hasattr(MH, "compute_common_gdn_attn_metadata"):
+        from vllm.v1.attention.ops import gdn_state as GS
+        orig = MH.compute_common_gdn_attn_metadata
 
-    def compute_common_gdn_attn_metadata(*, num_decode_draft_tokens_cpu, query_start_loc, query_start_loc_cpu,
-                                         num_spec_state_tokens, legacy_mixed_decode_routing):
-        """1Cat's compute_common_gdn_attn_metadata; for a pure speculative batch the mask H2D and the arange are
-        replaced by a reused device mask (same host values) and a slice of a persistent arange"""
-        nd = num_decode_draft_tokens_cpu
-        kw = dict(num_decode_draft_tokens_cpu=nd, query_start_loc=query_start_loc,
-                  query_start_loc_cpu=query_start_loc_cpu, num_spec_state_tokens=num_spec_state_tokens,
-                  legacy_mixed_decode_routing=legacy_mixed_decode_routing)
-        if ("gdnmeta" not in ACTIVE or num_spec_state_tokens <= 0 or nd is None or nd.ndim != 1
-                or nd.numel() != query_start_loc_cpu.numel() - 1 or torch.cuda.is_current_stream_capturing()):
-            _gm.pop("mask", None)
-            return orig(**kw)
-        masks_cpu = nd >= 0
-        n_spec = int(masks_cpu.sum().item())
-        if n_spec == 0 or int(nd[masks_cpu].sum().item()) == 0:
-            return None
-        qlens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-        if bool((qlens_cpu[~masks_cpu] != 0).any().item()):       # prefill / plain decode rows: 1Cat's path
-            _gm.pop("mask", None)
-            return orig(**kw)
+        def compute_common_gdn_attn_metadata(*, num_decode_draft_tokens_cpu, query_start_loc, query_start_loc_cpu,
+                                             num_spec_state_tokens, legacy_mixed_decode_routing):
+            """1Cat's compute_common_gdn_attn_metadata; for a pure speculative batch the mask H2D and the arange are
+            replaced by a reused device mask (same host values) and a slice of a persistent arange"""
+            nd = num_decode_draft_tokens_cpu
+            kw = dict(num_decode_draft_tokens_cpu=nd, query_start_loc=query_start_loc,
+                      query_start_loc_cpu=query_start_loc_cpu, num_spec_state_tokens=num_spec_state_tokens,
+                      legacy_mixed_decode_routing=legacy_mixed_decode_routing)
+            if ("gdnmeta" not in ACTIVE or num_spec_state_tokens <= 0 or nd is None or nd.ndim != 1
+                    or nd.numel() != query_start_loc_cpu.numel() - 1 or torch.cuda.is_current_stream_capturing()):
+                _gm.pop("mask", None)
+                return orig(**kw)
+            masks_cpu = nd >= 0
+            n_spec = int(masks_cpu.sum().item())
+            if n_spec == 0 or int(nd[masks_cpu].sum().item()) == 0:
+                return None
+            qlens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+            if bool((qlens_cpu[~masks_cpu] != 0).any().item()):       # prefill / plain decode rows: 1Cat's path
+                _gm.pop("mask", None)
+                return orig(**kw)
+            dev = query_start_loc.device
+            last = _gm.get("mask")
+            if last is not None and last[1].device == dev and torch.equal(last[0], masks_cpu):
+                masks = last[1]
+            else:
+                masks = masks_cpu.to(dev, non_blocking=True)
+                _gm["mask"] = (masks_cpu.clone(), masks)
+            size = min(n_spec * (num_spec_state_tokens + 1), int(query_start_loc_cpu[-1].item()))
+            ar = _gm.get("ar")
+            if ar is None or ar.device != dev or ar.numel() < size:
+                ar = _gm["ar"] = torch.arange(max(size, 8192), dtype=torch.int32, device=dev)
+                _gm["e"] = torch.empty(0, dtype=torch.int32, device=dev)
+            return GS.CommonGDNSpecMetadata(
+                num_prefills=0, num_prefill_tokens=0, num_decodes=0, num_decode_tokens=0, num_spec_decodes=n_spec,
+                num_spec_decode_tokens=int(qlens_cpu.sum().item()), spec_query_start_loc=query_start_loc[: n_spec + 1],
+                non_spec_query_start_loc=None, non_spec_query_start_loc_cpu=None, spec_sequence_masks_cpu=masks_cpu,
+                spec_sequence_masks=masks, spec_token_indx=ar[:size], non_spec_token_indx=_gm["e"])
+
+        MH.compute_common_gdn_attn_metadata = compute_common_gdn_attn_metadata
+        return
+
+    # vLLM 0.35: cache spec_sequence_masks H2D + persistent arange spec_token_indx on pure-spec batches in
+    # GDNAttentionMetadataBuilder.build() (eliminating H2D copy + query_lens GPU sub + torch.arange per step).
+    from vllm.v1.attention.backends import gdn_attn as GA
+    B = GA.GDNAttentionMetadataBuilder
+    if getattr(B, "_q27_tail_gdnmeta", False):
+        return
+    orig_build = B.build
+
+    def build_v035(self, common_prefix_len, common_attn_metadata, num_accepted_tokens=None,
+                   num_decode_draft_tokens_cpu=None, fast_build=False):
+        if ("gdnmeta" not in ACTIVE or not self.use_spec_decode or num_decode_draft_tokens_cpu is None
+                or num_accepted_tokens is None or torch.cuda.is_current_stream_capturing()):
+            self._q27_staged_mask = None
+            self._q27_staged_ar_n = 0
+            return orig_build(self, common_prefix_len, common_attn_metadata,
+                              num_accepted_tokens=num_accepted_tokens,
+                              num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+                              fast_build=fast_build)
+        m = common_attn_metadata
+        query_start_loc = m.query_start_loc
+        query_start_loc_cpu = m.query_start_loc_cpu
+        masks_cpu = num_decode_draft_tokens_cpu >= 0
+        num_spec_decodes = int(masks_cpu.sum().item())
+        if num_spec_decodes == 0:
+            self._q27_staged_mask = None
+            self._q27_staged_ar_n = 0
+            return orig_build(self, common_prefix_len, common_attn_metadata,
+                              num_accepted_tokens=num_accepted_tokens,
+                              num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+                              fast_build=fast_build)
+        query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+        if bool((query_lens_cpu[~masks_cpu] != 0).any().item()):
+            self._q27_staged_mask = None
+            self._q27_staged_ar_n = 0
+            return orig_build(self, common_prefix_len, common_attn_metadata,
+                              num_accepted_tokens=num_accepted_tokens,
+                              num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+                              fast_build=fast_build)
+
+        uniform_spec_sequence_length = None
+        spec_query_lens_cpu = query_lens_cpu[masks_cpu]
+        if spec_query_lens_cpu.numel() > 0 and not self._adaptive_verification:
+            first_len = int(spec_query_lens_cpu[0])
+            if first_len > 0 and bool(torch.all(spec_query_lens_cpu == first_len)):
+                uniform_spec_sequence_length = first_len
+        num_spec_decode_tokens = int(query_lens_cpu.sum().item())
+
+        aligned_state_indices = getattr(self, "mamba_aligned_state_indices", None)
+        if aligned_state_indices is not None:
+            block_table_tensor = aligned_state_indices[: m.num_reqs]
+        else:
+            block_table_tensor = GA.mamba_get_block_table_tensor(
+                m.block_table_tensor,
+                m.seq_lens,
+                self.kv_cache_spec,
+                self.vllm_config.cache_config.enable_prefix_caching,
+                self.num_speculative_blocks,
+            )
+
         dev = query_start_loc.device
         last = _gm.get("mask")
         if last is not None and last[1].device == dev and torch.equal(last[0], masks_cpu):
-            masks = last[1]
+            spec_sequence_masks = last[1]
         else:
-            masks = masks_cpu.to(dev, non_blocking=True)
-            _gm["mask"] = (masks_cpu.clone(), masks)
-        size = min(n_spec * (num_spec_state_tokens + 1), int(query_start_loc_cpu[-1].item()))
-        ar = _gm.get("ar")
-        if ar is None or ar.device != dev or ar.numel() < size:
-            ar = _gm["ar"] = torch.arange(max(size, 8192), dtype=torch.int32, device=dev)
-            _gm["e"] = torch.empty(0, dtype=torch.int32, device=dev)
-        return GS.CommonGDNSpecMetadata(
-            num_prefills=0, num_prefill_tokens=0, num_decodes=0, num_decode_tokens=0, num_spec_decodes=n_spec,
-            num_spec_decode_tokens=int(qlens_cpu.sum().item()), spec_query_start_loc=query_start_loc[: n_spec + 1],
-            non_spec_query_start_loc=None, non_spec_query_start_loc_cpu=None, spec_sequence_masks_cpu=masks_cpu,
-            spec_sequence_masks=masks, spec_token_indx=ar[:size], non_spec_token_indx=_gm["e"])
+            spec_sequence_masks = GA.async_tensor_h2d(masks_cpu, device=dev)
+            _gm["mask"] = (masks_cpu.clone(), spec_sequence_masks)
 
-    MH.compute_common_gdn_attn_metadata = compute_common_gdn_attn_metadata
+        spec_token_size = min(num_spec_decodes * (self.num_spec + 1), int(query_start_loc_cpu[-1].item()))
+        ar = _gm.get("ar")
+        if ar is None or ar.device != dev or ar.numel() < spec_token_size:
+            ar = _gm["ar"] = torch.arange(max(spec_token_size, 8192), dtype=torch.int32, device=dev)
+            _gm["e"] = torch.empty(0, dtype=torch.int32, device=dev)
+        spec_token_indx = ar[:spec_token_size]
+        non_spec_token_indx = _gm["e"]
+
+        spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
+        spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+        num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+
+        batch_size = m.num_reqs
+        if self._stage_spec_decode(0, 0, num_spec_decodes, num_spec_decode_tokens):
+            self.spec_state_indices_tensor[:num_spec_decodes].copy_(
+                spec_state_indices_tensor, non_blocking=True
+            )
+            spec_state_indices_tensor = self.spec_state_indices_tensor[:batch_size]
+            if num_spec_decodes < batch_size:
+                spec_state_indices_tensor[num_spec_decodes:].fill_(GA.NULL_BLOCK_ID)
+
+            sm_prev = getattr(self, "_q27_staged_mask", None)
+            if (sm_prev is None or sm_prev[1] != num_spec_decodes or sm_prev[2] != batch_size
+                    or not torch.equal(sm_prev[0], masks_cpu[:num_spec_decodes])):
+                self.spec_sequence_masks[:num_spec_decodes].copy_(
+                    spec_sequence_masks[:num_spec_decodes], non_blocking=True
+                )
+                if num_spec_decodes < batch_size:
+                    self.spec_sequence_masks[num_spec_decodes:batch_size].fill_(False)
+                self._q27_staged_mask = (masks_cpu[:num_spec_decodes].clone(), num_spec_decodes, batch_size)
+            spec_sequence_masks = self.spec_sequence_masks[:batch_size]
+
+            non_spec_token_indx = self.non_spec_token_indx[:0]
+
+            prev_ar_n = getattr(self, "_q27_staged_ar_n", 0)
+            if spec_token_size > prev_ar_n:
+                self.spec_token_indx[:spec_token_size].copy_(spec_token_indx, non_blocking=True)
+                self._q27_staged_ar_n = spec_token_size
+            spec_token_indx = self.spec_token_indx[:spec_token_size]
+
+            self.spec_query_start_loc[: num_spec_decodes + 1].copy_(
+                spec_query_start_loc, non_blocking=True
+            )
+            if num_spec_decodes < batch_size:
+                spec_num_query_tokens = spec_query_start_loc[-1]
+                self.spec_query_start_loc[num_spec_decodes + 1 : batch_size + 1].fill_(spec_num_query_tokens)
+            spec_query_start_loc = self.spec_query_start_loc[: batch_size + 1]
+
+            self.num_accepted_tokens[:num_spec_decodes].copy_(
+                num_accepted_tokens, non_blocking=True
+            )
+            if num_spec_decodes < batch_size:
+                self.num_accepted_tokens[num_spec_decodes:batch_size].fill_(1)
+            num_accepted_tokens = self.num_accepted_tokens[:batch_size]
+
+        return GA.GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=num_spec_decodes,
+            num_spec_decode_tokens=num_spec_decode_tokens,
+            num_actual_tokens=m.num_actual_tokens,
+            spec_query_start_loc=spec_query_start_loc,
+            non_spec_query_start_loc=None,
+            spec_state_indices_tensor=spec_state_indices_tensor,
+            non_spec_state_indices_tensor=None,
+            spec_sequence_masks=spec_sequence_masks,
+            spec_sequence_masks_cpu=masks_cpu,
+            spec_token_indx=spec_token_indx,
+            non_spec_token_indx=non_spec_token_indx,
+            num_accepted_tokens=num_accepted_tokens,
+            uniform_spec_sequence_length=uniform_spec_sequence_length,
+        )
+
+    B.build = build_v035
+    B._q27_tail_gdnmeta = True

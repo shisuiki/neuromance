@@ -29,9 +29,11 @@ Decode attention (apply_attn): full-attention decode (1Cat's shipped E4M3 long-c
 """
 import logging
 import re
+import threading
 import torch
 
 log = logging.getLogger("q27fuse")
+_DP_CTX = threading.local()
 
 
 def _on(knob: str) -> bool:      # [merge] per-feature opt-out knobs of the merged tree (unset = on, 0 = off)
@@ -152,19 +154,31 @@ def apply():
                 hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
                     hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon,
                     self._q27_group)
-            if self.layer_type == "linear_attention":
-                # take the GDN output as a value: passing a preallocated output buffer costs one extra copy kernel per
-                # layer (the buffer crosses the piecewise split at the recurrent core, so inductor must write it)
-                if getattr(self, "_q27_gdn_has_output", True):
-                    out = self.linear_attn(hidden_states=hidden_states, output=None)
+            prev_dp = getattr(_DP_CTX, "allow_attn_dp", False)
+            _DP_CTX.allow_attn_dp = True
+            try:
+                if self.layer_type == "linear_attention":
+                    # take the GDN output as a value: passing a preallocated output buffer costs one extra copy kernel per
+                    # layer (the buffer crosses the piecewise split at the recurrent core, so inductor must write it)
+                    if getattr(self, "_q27_gdn_has_output", True):
+                        out = self.linear_attn(hidden_states=hidden_states, output=None)
+                    else:
+                        out = self.linear_attn(hidden_states)
                 else:
-                    out = self.linear_attn(hidden_states)
-            else:
-                if getattr(self, "_q27_attn_has_output", True) and not getattr(self.self_attn, "_ts_active", False):
-                    out = torch.empty_like(hidden_states)
-                    self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
-                else:
-                    out = self.self_attn(positions=positions, hidden_states=hidden_states)
+                    _skip_prealloc = (
+                        not getattr(self, "_q27_attn_has_output", True)
+                        or getattr(self.self_attn.o_proj, "q27_fp8_dp_attn", False)
+                        or getattr(self.self_attn, "_ts_active", False)
+                        or getattr(self.self_attn, "_k6v4_active", False)
+                        or getattr(self.self_attn, "_k8v4_active", False)
+                    )
+                    if not _skip_prealloc:
+                        out = torch.empty_like(hidden_states)
+                        self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
+                    else:
+                        out = self.self_attn(positions=positions, hidden_states=hidden_states)
+            finally:
+                _DP_CTX.allow_attn_dp = prev_dp
             hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
                 out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon,
                 self._q27_group)
@@ -400,7 +414,14 @@ def apply_fp8():
                 output is None
                 and (
                     getattr(layer, "q27_fp8_dp_mlp", False)
-                    or (getattr(layer, "q27_fp8_dp_attn", False) and torch.compiler.is_compiling())
+                    or (
+                        getattr(_DP_CTX, "allow_attn_dp", False)
+                        and not getattr(layer, "reduce_results", False)
+                        and (
+                            getattr(layer, "q27_fp8_dp_attn", False)
+                            or getattr(layer, "q27_fp8_gdn_dp", False)
+                        )
+                    )
                 )
             )
             _nops = getattr(self, "native_ops", None)

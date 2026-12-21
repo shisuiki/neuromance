@@ -151,7 +151,10 @@ class SamplingStates:
         top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(logits, top_k, top_p)
+        max_top_k: int | None = None
+        if top_k is not None and len(idx_mapping_np) > 0:
+            max_top_k = int(np.max(self.top_k.np[idx_mapping_np]))
+        return apply_top_k_top_p(logits, top_k, top_p, max_top_k=max_top_k)
 
     def masks_logits(self, req_idx: int) -> bool:
         """Whether min-p, top-k or top-p can set some of this request's logits

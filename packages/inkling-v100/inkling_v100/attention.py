@@ -34,6 +34,18 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import KVCacheSpec
 try:
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+except ImportError:
+    try:
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+    except ImportError:
+        KVCacheLayout = None  # type: ignore[assignment,misc]
+try:
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+except ImportError:
+    def eager_break_during_capture(fn):  # type: ignore[misc]
+        return fn
+try:
     from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
     _V035_KV_CONFIG = False
 except ImportError:
@@ -51,7 +63,14 @@ except ImportError:
     _V035_KV_CONFIG = True
 
 from .configs import Inkling2ModelConfig
-from .conv_state import Inkling2ShortConv, InklingConvState, K_STREAM, V_STREAM, conv_metadata
+from .conv_state import (
+    Inkling2ShortConv,
+    InklingConvState,
+    InklingSconvMetadata,
+    K_STREAM,
+    V_STREAM,
+    conv_metadata,
+)
 from .ops.attention_sm70 import (
     MODE_OUT_LSE,
     gate_sink,
@@ -102,12 +121,15 @@ from .ops.attn_rel_k6v4_cuda import (
     rel_k6v4_prefill_wmma_cuda,
 )
 from .ops.attn_rel_ts_qjl2_cuda import (
+    _ACTIVE_OWNERS as _TS_ACTIVE_OWNERS,
     HALF_B as TS_QJL2_HALF_B,
     HOST_PREC_K6V4 as TS_QJL2_HOST_K6V4,
+    SUB_BYTES as TS_QJL2_SUB_BYTES,
     ensure_ts_pool,
     get_pass_seeds as get_ts_pass_seeds,
     get_ts_linear_slots,
     get_ts_stage_ws,
+    install_cow_copy_blocks_hook,
     load_attn_rel_ts_qjl2_ext,
     prec_name as ts_qjl2_prec_name,
     register_ts_owner,
@@ -166,6 +188,9 @@ class Inkling2AttentionMetadata(AttentionMetadata):
     num_prefill_reqs: int = 0
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
+    query_lens_cpu: torch.Tensor | None = None  # [num_reqs] int32 CPU
+    seq_lens_cpu: torch.Tensor | None = None  # [num_reqs] int32 CPU
+    _tok_seq_lens: torch.Tensor | None = None
 
 
 class Inkling2AttentionMetadataBuilder(AttentionMetadataBuilder[Inkling2AttentionMetadata]):
@@ -200,6 +225,17 @@ class Inkling2AttentionMetadataBuilder(AttentionMetadataBuilder[Inkling2Attentio
             n_dec_r, n_pf_r, n_dec_t, n_pf_t = split_decodes_and_prefills(
                 cm, decode_threshold=thresh
             )
+        qsl_cpu = getattr(cm, "query_start_loc_cpu", None)
+        query_lens_cpu = (
+            (qsl_cpu[1:] - qsl_cpu[:-1])
+            if qsl_cpu is not None and qsl_cpu.numel() > 1
+            else None
+        )
+        seq_lens_cpu = getattr(cm, "seq_lens_cpu", None)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = getattr(cm, "seq_lens_cpu_upper_bound", None)
+        if seq_lens_cpu is not None and seq_lens_cpu.numel() > cm.seq_lens.shape[0]:
+            seq_lens_cpu = seq_lens_cpu[: cm.seq_lens.shape[0]]
         return Inkling2AttentionMetadata(
             num_actual_tokens=cm.num_actual_tokens,
             max_query_len=cm.max_query_len,
@@ -211,6 +247,8 @@ class Inkling2AttentionMetadataBuilder(AttentionMetadataBuilder[Inkling2Attentio
             num_prefill_reqs=n_pf_r,
             num_decode_tokens=n_dec_t,
             num_prefill_tokens=n_pf_t,
+            query_lens_cpu=query_lens_cpu,
+            seq_lens_cpu=seq_lens_cpu,
         )
 
 
@@ -261,6 +299,17 @@ class Inkling2AttentionBackend(AttentionBackend):
     @classmethod
     def supports_compute_capability(cls, capability) -> bool:
         return True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        if KVCacheLayout is None:
+            return None
+        return (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLNHC,
+            KVCacheLayout.BLHNC,
+        )
 
 
 def _make_kv_cache_spec(
@@ -582,10 +631,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             )
             for p in range(1, 1 if share_kv else len(self.conv_states))
         )
+        self.num_passes = 1 + len(self.pass_caches)
         if self.use_k8v4:
             register_k8v4_owner(self)
+            install_cow_copy_blocks_hook()
         if self.use_k6v4:
             register_k6v4_owner(self)
+            install_cow_copy_blocks_hook()
         if self.use_ts_qjl2:
             register_ts_owner(self)
         self.k_sconv, self.v_sconv = (
@@ -850,6 +902,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         hd = two_hd // 2
         blk_stride = kv_cache.stride(0)
         plane_elems = block_size * n_kv_heads * hd
+        assert blk_stride >= 2 * plane_elems, (
+            f"Inkling2 _split_kv_cache requires block-compact KV layout "
+            f"(blk_stride={blk_stride} < 2*plane_elems={2 * plane_elems}, "
+            f"shape={tuple(kv_cache.shape)}, stride={tuple(kv_cache.stride())})"
+        )
         base_off = kv_cache.storage_offset()
         k_cache = torch.as_strided(
             kv_cache,
@@ -938,6 +995,43 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             return torch.mm(output, self.wo_ud.weight.t(), out=out)
         return torch.nn.functional.linear(output, self.wo_ud.weight)
 
+    @staticmethod
+    def _token_seq_lens(
+        md: Inkling2AttentionMetadata,
+        conv_md: InklingSconvMetadata,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        cached = md._tok_seq_lens
+        if cached is not None and cached.shape[0] == num_tokens:
+            return cached
+        sl = md.seq_lens if md.seq_lens.dtype == torch.int32 else md.seq_lens.to(torch.int32)
+        if (
+            conv_md.seq_idx is not None
+            and conv_md.seq_idx.numel() >= num_tokens
+            and sl.numel() > 0
+        ):
+            tok_sl = sl[conv_md.seq_idx[:num_tokens]].contiguous()
+        else:
+            q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]
+            n_actual = min(int(md.num_actual_tokens), num_tokens)
+            tsl = torch.repeat_interleave(
+                sl, q_lens.to(torch.int64), output_size=n_actual
+            )
+            if tsl.numel() < num_tokens:
+                tsl = torch.cat(
+                    [
+                        tsl,
+                        torch.zeros(
+                            num_tokens - tsl.numel(),
+                            dtype=torch.int32,
+                            device=sl.device,
+                        ),
+                    ]
+                )
+            tok_sl = tsl[:num_tokens].contiguous()
+        md._tok_seq_lens = tok_sl
+        return tok_sl
+
     def _try_cold_fp16_prefill_wmma(
         self,
         pf_q: torch.Tensor,
@@ -953,6 +1047,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_tokens: int,
         nt: int,
         max_query_len: int,
+        pf_qlens_cpu: torch.Tensor | None = None,
+        pf_slens_cpu: torch.Tensor | None = None,
     ) -> bool:
         """Fast path for cold (past == 0) uniform-length prefill directly from FP16 k_scratch/v_scratch."""
         if (
@@ -966,8 +1062,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_pf = int(cu_q.numel()) - 1
         if num_pf <= 0 or pf_slens.numel() < num_pf:
             return False
-        sl_cpu = pf_slens[:num_pf].cpu()
-        ql_cpu = (cu_q[1:] - cu_q[:-1]).cpu()
+        if pf_slens_cpu is not None and pf_slens_cpu.numel() >= num_pf:
+            sl_cpu = pf_slens_cpu[:num_pf]
+        else:
+            sl_cpu = pf_slens[:num_pf].cpu()
+        if pf_qlens_cpu is not None and pf_qlens_cpu.numel() >= num_pf:
+            ql_cpu = pf_qlens_cpu[:num_pf]
+        else:
+            ql_cpu = (cu_q[1:] - cu_q[:-1]).cpu()
         q0 = int(ql_cpu[0].item())
         if q0 <= 0 or not bool((sl_cpu == ql_cpu).all().item()):
             return False
@@ -1002,6 +1104,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
         return True
 
+    @eager_break_during_capture
     def _attention(
         self,
         positions: torch.Tensor,
@@ -1030,8 +1133,20 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 _q_tmp = torch.empty(q.shape, dtype=q.dtype, device=q.device)
                 _r_tmp = torch.empty(r.shape, dtype=r.dtype, device=r.device)
                 if self.use_ts_qjl2 and pass_idx == 0:
+                    _n_total_pools = max(
+                        1,
+                        sum(
+                            1
+                            if (o.elr_global_kv or not o.pass_caches)
+                            else max(1, len(o.conv_states))
+                            for o in _TS_ACTIVE_OWNERS
+                        ),
+                    )
+                    _hot_floor_mb = (_n_total_pools * 512 * TS_QJL2_SUB_BYTES) / (1 << 20)
                     _extra_mb = 48.0 if self._ts_refine_mode != "off" else 0.0
-                    _res_bytes = int((ts_qjl2_hot_mb_cfg() + 96.0 + _extra_mb) * (1 << 20))
+                    _res_bytes = int(
+                        (max(ts_qjl2_hot_mb_cfg(), _hot_floor_mb) + 96.0 + _extra_mb) * (1 << 20)
+                    )
                     _ts_res = torch.empty((_res_bytes,), dtype=torch.uint8, device=q.device)
                     del _ts_res
                 del _q_tmp, _r_tmp
@@ -1188,13 +1303,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
                 num_ckpt_writes=conv_md.num_ckpt_writes,
             )
-            tok_seq_lens = None
-            if self._ts_recent > 0:
-                q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]
-                tsl = torch.repeat_interleave(md.seq_lens.to(torch.int32), q_lens.to(torch.int64))
-                if tsl.numel() < num_tokens:
-                    tsl = torch.cat([tsl, torch.zeros(num_tokens - tsl.numel(), dtype=torch.int32, device=q.device)])
-                tok_seq_lens = tsl[:num_tokens].contiguous()
+            tok_seq_lens = self._token_seq_lens(md, conv_md, num_tokens) if self._ts_recent > 0 else None
             ts_qjl2_scatter_write_cuda(
                 k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
                 pool=pool, seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
@@ -1239,11 +1348,19 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_q = md.query_start_loc[num_decodes:]
             if num_decodes:
                 cu_q = cu_q - md.num_decode_tokens
+            pf_qlens_cpu = (
+                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
+            )
+            pf_slens_cpu = (
+                md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
+            )
             if not self._try_cold_fp16_prefill_wmma(
                 pf_q, pf_r, k_scratch, v_scratch,
                 gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
                 cu_q, md.seq_lens[num_decodes:],
                 num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
+                pf_qlens_cpu=pf_qlens_cpu,
+                pf_slens_cpu=pf_slens_cpu,
             ):
                 rel_ts_qjl2_prefill_wmma_cuda(
                     pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
@@ -1252,6 +1369,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                     cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
                     num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
                     pool=pool, seed_k=seed_k, seed_v=seed_v,
+                    seq_lens_cpu=pf_slens_cpu,
                 )
             return
 
@@ -1315,13 +1433,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
                 num_ckpt_writes=conv_md.num_ckpt_writes,
             )
-            tok_seq_lens = None
-            if self._k6v4_recent > 0 and pool is not None:
-                q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]
-                tsl = torch.repeat_interleave(md.seq_lens.to(torch.int32), q_lens.to(torch.int64))
-                if tsl.numel() < num_tokens:
-                    tsl = torch.cat([tsl, torch.zeros(num_tokens - tsl.numel(), dtype=torch.int32, device=q.device)])
-                tok_seq_lens = tsl[:num_tokens].contiguous()
+            tok_seq_lens = (
+                self._token_seq_lens(md, conv_md, num_tokens)
+                if (self._k6v4_recent > 0 and pool is not None)
+                else None
+            )
             k6v4_scatter_write_cuda(
                 k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
                 seed_k=seed_k, seed_v=seed_v,
@@ -1361,11 +1477,19 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_q = md.query_start_loc[num_decodes:]
             if num_decodes:
                 cu_q = cu_q - md.num_decode_tokens
+            pf_qlens_cpu = (
+                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
+            )
+            pf_slens_cpu = (
+                md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
+            )
             if not self._try_cold_fp16_prefill_wmma(
                 pf_q, pf_r, k_scratch, v_scratch,
                 gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
                 cu_q, md.seq_lens[num_decodes:],
                 num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
+                pf_qlens_cpu=pf_qlens_cpu,
+                pf_slens_cpu=pf_slens_cpu,
             ):
                 rel_k6v4_prefill_wmma_cuda(
                     pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
@@ -1436,13 +1560,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
                 num_ckpt_writes=conv_md.num_ckpt_writes,
             )
-            tok_seq_lens = None
-            if self._k8v4_recent > 0 and pool is not None:
-                q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]
-                tsl = torch.repeat_interleave(md.seq_lens.to(torch.int32), q_lens.to(torch.int64))
-                if tsl.numel() < num_tokens:
-                    tsl = torch.cat([tsl, torch.zeros(num_tokens - tsl.numel(), dtype=torch.int32, device=q.device)])
-                tok_seq_lens = tsl[:num_tokens].contiguous()
+            tok_seq_lens = (
+                self._token_seq_lens(md, conv_md, num_tokens)
+                if (self._k8v4_recent > 0 and pool is not None)
+                else None
+            )
             k8v4_scatter_write_cuda(
                 k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
                 positions=pos64, token_seq_lens=tok_seq_lens, pool=pool,

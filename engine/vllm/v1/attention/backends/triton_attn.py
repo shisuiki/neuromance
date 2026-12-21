@@ -90,6 +90,12 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # CPU-resident step metadata populated once in build() to avoid per-layer
+    # GPU->CPU syncs in Volta two-stage KV plugins (ts_qjl2/k6v4/k8v4).
+    query_start_loc_cpu: torch.Tensor | None = None
+    seq_lens_cpu: torch.Tensor | None = None
+    has_prefix_context_bool: bool | None = None
+    is_uniform_qlen: bool | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -253,6 +259,23 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
 
+        qsl_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+        sl_cpu = getattr(common_attn_metadata, "seq_lens_cpu", None)
+        sl_cpu_ub = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+        if sl_cpu is None and sl_cpu_ub is not None and max_query_len > 16:
+            # seq_lens_cpu_upper_bound is exact for prefill rows.
+            sl_cpu = sl_cpu_ub
+        has_prefix_ctx: bool | None = None
+        is_uniform_qlen: bool | None = None
+        if qsl_cpu is not None and qsl_cpu.numel() > 1:
+            q_lens_cpu = qsl_cpu[1:] - qsl_cpu[:-1]
+            is_uniform_qlen = bool((q_lens_cpu == max_query_len).all().item())
+            if sl_cpu is not None and sl_cpu.numel() == q_lens_cpu.numel():
+                has_prefix_ctx = bool((sl_cpu > q_lens_cpu).any().item())
+            elif sl_cpu_ub is not None and sl_cpu_ub.numel() == q_lens_cpu.numel():
+                if not bool((sl_cpu_ub > q_lens_cpu).any().item()):
+                    has_prefix_ctx = False
+
         attn_metadata = TritonAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
@@ -266,6 +289,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            query_start_loc_cpu=qsl_cpu,
+            seq_lens_cpu=sl_cpu,
+            has_prefix_context_bool=has_prefix_ctx,
+            is_uniform_qlen=is_uniform_qlen,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]

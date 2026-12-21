@@ -18,7 +18,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -26,7 +30,11 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
-from vllm.forward_context import DPMetadata, get_forward_context
+from vllm.forward_context import (
+    DPMetadata,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -805,18 +813,32 @@ class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 from q4sfuse import ple_bf16 as _ple_uva
 
                 ext = _ple_uva.load_ple_uva_ext()
-                owned = (ids >= start) & (ids < end)
-                local_ids = torch.where(owned, ids - start, 0).contiguous()
-                out_of_range_mask = (~owned).contiguous()
-                ext.ple_uva_gather_ex(
-                    int(layer._uva_weight.data_ptr()),
-                    local_ids,
-                    out_flat,
-                    _ple_uva.MODE_Q8_0,
-                    out_of_range_mask,
-                    _ple_uva.ple_aux_sms(),
-                    _ple_uva.uva_aux_smem_bytes(),
-                )
+                ids_c = ids if ids.is_contiguous() else ids.contiguous()
+                try:
+                    ext.ple_uva_gather_ex(
+                        int(layer._uva_weight.data_ptr()),
+                        ids_c,
+                        out_flat,
+                        _ple_uva.MODE_Q8_0,
+                        None,
+                        _ple_uva.ple_aux_sms(),
+                        _ple_uva.uva_aux_smem_bytes(),
+                        int(start),
+                        int(end),
+                    )
+                except TypeError:
+                    owned = (ids_c >= start) & (ids_c < end)
+                    local_ids = torch.where(owned, ids_c - start, 0).contiguous()
+                    out_of_range_mask = (~owned).contiguous()
+                    ext.ple_uva_gather_ex(
+                        int(layer._uva_weight.data_ptr()),
+                        local_ids,
+                        out_flat,
+                        _ple_uva.MODE_Q8_0,
+                        out_of_range_mask,
+                        _ple_uva.ple_aux_sms(),
+                        _ple_uva.uva_aux_smem_bytes(),
+                    )
                 return
             except Exception:
                 pass
@@ -844,7 +866,11 @@ class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         del layer
-        return embeddings.to(output_dtype)
+        return (
+            embeddings
+            if embeddings.dtype == output_dtype
+            else embeddings.to(output_dtype)
+        )
 
 
 class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
@@ -1056,7 +1082,9 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
                 "and input device"
             )
 
-        flat_ids = input_ids.reshape(-1).long()
+        flat_ids = input_ids.reshape(-1)
+        if flat_ids.dtype != torch.int64:
+            flat_ids = flat_ids.long()
         if flat_ids.numel():
             self.embedding_method.lookup_from_pinned(self, flat_ids, output)
         return output
@@ -1152,6 +1180,39 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         buffer = self._prefetch_buffer
         if buffer is None:
             raise RuntimeError("pinned PLE lookup requires a prior start_prefetch")
+        # Outside piecewise BreakableCUDAGraphCapture (including eager and FULL
+        # CUDA graphs), return the reduced/selected view directly without
+        # allocating a throwaway output buffer and running an extra D2D copy.
+        cap = BreakableCUDAGraphCapture.current()
+        in_piecewise_break = (
+            cap is not None
+            and cap._capturing
+            and not (
+                is_forward_context_available()
+                and get_forward_context().cudagraph_runtime_mode
+                == CUDAGraphMode.FULL
+            )
+        )
+        if not in_piecewise_break:
+            prefetch_stream = self._prefetch_stream
+            if prefetch_stream is None:
+                raise RuntimeError(
+                    "pinned PLE finalize requires a prior start_prefetch"
+                )
+            torch.cuda.current_stream().wait_stream(prefetch_stream)
+            slot_size, slot_offset = self._get_dp_gather_slot(total_tokens)
+            embeddings = buffer[: slot_size * self.etp_data_parallel_size]
+            if self.reduce_results:
+                embeddings = self._reduce_etp_embeddings(embeddings)
+            else:
+                # The outer TP reduce-scatter requires ETP=TP.
+                assert self.etp_data_parallel_size == 1
+            embeddings = self._select_embeddings(
+                embeddings,
+                total_tokens,
+                slot_offset,
+            )
+            return embeddings.flatten(-2)
         # total_tokens counts this DP rank's tokens before SP sharding.
         output = buffer.new_empty((total_tokens, self._output_dim))
         self._finalize_prefetch(buffer, output)

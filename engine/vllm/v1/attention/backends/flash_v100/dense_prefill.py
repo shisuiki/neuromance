@@ -25,6 +25,23 @@ def _get_d256_op():
         return None
 
 
+def uniform_cu_seqlens(cu_seqlens: torch.Tensor | None) -> int | None:
+    """Return the common sequence length if all spans in ``cu_seqlens`` are equal.
+
+    Returns ``None`` if ragged, empty, or unsupported. Avoids GPU sync when a
+    CPU tensor is passed.
+    """
+    if cu_seqlens is None or cu_seqlens.numel() < 2:
+        return None
+    lens = cu_seqlens[1:] - cu_seqlens[:-1]
+    first = int(lens[0].item())
+    if first <= 0:
+        return None
+    if lens.numel() > 1 and not bool((lens == first).all().item()):
+        return None
+    return first
+
+
 def profile_sm70_prefill_workspace(*args: Any, **kwargs: Any) -> None:
     return None
 
@@ -87,7 +104,7 @@ def try_sm70_fa2_d256_prefill(
         or dk != 256
         or h_kv <= 0
         or h_q % h_kv != 0
-        or q_len < 128
+        or q_len < 64
         or k_len < q_len
     ):
         return None

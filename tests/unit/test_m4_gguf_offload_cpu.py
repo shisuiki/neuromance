@@ -247,9 +247,9 @@ def test_gguf_config_dict_qwen4exp_indexed_attention_and_ple(monkeypatch: pytest
 def test_qwen4exp_adapter_expand_and_ple_mapping() -> None:
     """Verify Qwen4ExpAdapter splits merged HC/GDN tensors and maps PLE ngram table (when gguf installed)."""
     pytest.importorskip("gguf")
-    # Ensure repo engine is importable
-    if str(ENGINE_ROOT) not in sys.path:
-        sys.path.insert(0, str(ENGINE_ROOT))
+    # Ensure repo engine is importable (without shadowing installed vllm with compiled _C)
+    if importlib.util.find_spec("vllm") is None and str(ENGINE_ROOT) not in sys.path:
+        sys.path.append(str(ENGINE_ROOT))
     from collections import namedtuple
     from types import SimpleNamespace
 

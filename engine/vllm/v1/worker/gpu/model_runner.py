@@ -1874,9 +1874,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     return greedy_out, greedy_out.num_sampled, greedy_out.num_rejected
 
             sparse_out: Any = None
+            _samples_plain = bool(
+                getattr(self.speculator, "samples_plain_steps", False)
+            )
             if (
                 input_batch.num_reqs > 0
-                and input_batch.num_draft_tokens > 0
+                and (input_batch.num_draft_tokens > 0 or _samples_plain)
                 and self.rejection_sampler is not None
                 and self.speculator is not None
                 and self.masked_token_ids is None

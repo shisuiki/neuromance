@@ -1165,6 +1165,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
         self.same_step_hits = params.same_step_hits
         self.cached_block_ids_this_step: set[int] = set()
+        # NEUROMANCE (RingAPC): when True, retain the sliding-window tail ending
+        # at the latest computed/decoded token position so multi-turn assistant
+        # replies hit prefix cache on the next turn without re-prefill.
+        self.hold_reply_window: bool = False
 
     def cache_blocks(
         self,
@@ -1175,11 +1179,14 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         num_cached_before = self.num_cached_block.get(request.request_id, 0)
+        eff_boundaries = replay_boundaries
+        if self.hold_reply_window and num_tokens > request.num_prompt_tokens:
+            eff_boundaries = [*replay_boundaries, num_tokens]
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval,
-            replay_boundaries=replay_boundaries,
+            replay_boundaries=eff_boundaries,
         )
         if self.same_step_hits:
             return

@@ -3,7 +3,9 @@
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from itertools import islice
+import os
 
 import torch
 from torch import nn
@@ -364,7 +366,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
-            keep_replicated=(self.layer_idx == 0),
+            keep_replicated=(self.layer_idx == 0 or self.ple is not None),
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
@@ -600,10 +602,30 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         else:
             self.topk_indices_buffer = None
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+        self._sm70_uva_embed_requested = False
         if get_pp_group().is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
-                self.vocab_size, config.hidden_size
+            from vllm.platforms.volta import is_volta_gpu
+            from vllm.utils.platform_utils import is_uva_available
+
+            uva_embed_env = (
+                os.environ.get("NEUROMANCE_Q4S_UVA_EMBED", "1").strip().lower()
             )
+            stage_embed_cpu = (
+                uva_embed_env not in ("0", "false", "no", "off")
+                and vllm_config.model_config.dtype == torch.float16
+                and vllm_config.lora_config is None
+                and not getattr(config, "tie_word_embeddings", False)
+                and torch.get_default_device().type != "meta"
+                and is_volta_gpu()
+                and is_uva_available()
+            )
+            self._sm70_uva_embed_requested = stage_embed_cpu
+            with torch.device("cpu") if stage_embed_cpu else nullcontext():
+                self.embed_tokens = VocabParallelEmbedding(
+                    self.vocab_size, config.hidden_size
+                )
+            if stage_embed_cpu and hasattr(self.embed_tokens, "weight"):
+                self.embed_tokens.weight._vllm_keep_on_cpu = True
         else:
             self.embed_tokens = PPMissingLayer()
 
@@ -763,6 +785,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             for hc in all_hcs:
                 hc._hcx_runtime = None
                 hc._hcx_1hop = None
+                hc._hc_1hop_down_inj = None
                 hc._hc_shard_down = None
                 hc._hc_shard_up = None
                 hc.materialize_staged_weights_to_device(device)
@@ -783,7 +806,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 mlp.experts.moe_config.skip_final_all_reduce = True
         self._sm70_partial_hc = True
         self._sm70_hc_prefill_peer = peer
-        sharded_cnt = sum(1 for hc in all_hcs if hc._hc_shard_down is not None)
+        sharded_cnt = sum(
+            1
+            for hc in all_hcs
+            if hc._hc_shard_down is not None or hc._hc_1hop_down_inj is not None
+        )
         if sharded_cnt > 0:
             torch.cuda.empty_cache()
         logger.info_once(
@@ -793,6 +820,71 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self._sm70_hc_prefill_peer is not None,
             sharded_cnt,
             len(all_hcs),
+        )
+
+    def _maybe_enable_sm70_uva_embed(self, device: torch.device) -> None:
+        """Offload `embed_tokens` to pinned-host UVA on Volta (saves ~242.5 MiB/GPU)."""
+        if not isinstance(self.embed_tokens, VocabParallelEmbedding):
+            return
+        w = getattr(self.embed_tokens, "weight", None)
+        if not isinstance(w, torch.Tensor) or w.numel() == 0:
+            return
+        if getattr(self.embed_tokens, "_sm70_uva_host_weight_ptr_gpu", None) is not None:
+            return
+
+        from vllm.platforms import current_platform
+        from vllm.platforms.volta import is_volta_gpu
+        from vllm.utils.platform_utils import is_uva_available
+
+        uva_embed_env = (
+            os.environ.get("NEUROMANCE_Q4S_UVA_EMBED", "1").strip().lower()
+        )
+        eligible = (
+            uva_embed_env not in ("0", "false", "no", "off")
+            and not getattr(self.config, "tie_word_embeddings", False)
+            and not self._has_lora
+            and self._vllm_dtype == torch.float16
+            and w.dtype == torch.float16
+            and w.ndim == 2
+            and is_volta_gpu(device)
+            and is_uva_available()
+        )
+        if not eligible:
+            if w.device.type == "cpu":
+                w.data = w.data.to(device)
+                if hasattr(w, "_vllm_keep_on_cpu"):
+                    w._vllm_keep_on_cpu = False
+            return
+
+        was_cuda = w.is_cuda
+        if w.device.type == "cpu":
+            cpu_src = w.data.contiguous()
+            cpu_pinned = cpu_src if cpu_src.is_pinned() else cpu_src.pin_memory()
+        else:
+            cpu_pinned = torch.empty(
+                w.shape, dtype=w.dtype, device="cpu", pin_memory=True
+            )
+            cpu_pinned.copy_(w.data)
+        with torch.cuda.device(device):
+            uva_view = current_platform.get_accelerator_view_from_cpu_tensor(cpu_pinned)
+        w.data = uva_view
+        w._vllm_is_uva_offloaded = True
+        if hasattr(w, "_vllm_keep_on_cpu"):
+            w._vllm_keep_on_cpu = False
+        # Retain host backing tensor and expose pointer/shape contract for DFly2 Stage C.
+        self.embed_tokens._sm70_uva_host_weight_cpu = cpu_pinned
+        self.embed_tokens._sm70_uva_host_weight_ptr_gpu = torch.tensor(
+            [int(uva_view.data_ptr())], dtype=torch.int64, device=device
+        )
+        self.embed_tokens._sm70_uva_vocab_rows = int(uva_view.shape[0])
+        self.embed_tokens._sm70_uva_hidden_size = int(uva_view.shape[1])
+        if was_cuda:
+            torch.cuda.empty_cache()
+        logger.info_once(
+            "NEUROMANCE SM70 pinned-host UVA embed_tokens enabled "
+            "(shape=%s, %.1f MiB/GPU offloaded to pinned host RAM).",
+            tuple(uva_view.shape),
+            uva_view.nbytes / (1024.0 * 1024.0),
         )
 
     def process_weights_after_loading(self) -> None:
@@ -805,6 +897,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 torch.utils.swap_tensors(
                     buffer, torch.empty_like(buffer, device=device)
                 )
+        self._maybe_enable_sm70_uva_embed(device)
         self._maybe_enable_sm70_partial_hc(device)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

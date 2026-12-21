@@ -18,8 +18,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import os
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -810,11 +811,31 @@ class _RingConvRuntime:
                 if pool is not None and self._anchor_gid is not None:
                     anchor_bt = block_tables[self._anchor_gid]
                     bt_cpu_all = getattr(input_batch, "_block_tables_cpu", None)
-                    anchor_bt_cpu = (
+                    anchor_bt_batch_cpu = (
                         bt_cpu_all[self._anchor_gid]
                         if bt_cpu_all is not None and self._anchor_gid < len(bt_cpu_all)
                         else None
                     )
+                    anchor_bt_slot_cpu = None
+                    if anchor_bt_batch_cpu is None:
+                        bt_obj = _BLOCK_TABLES_BY_DEV.get(_dev_key(self.device))
+                        if bt_obj is not None and self._anchor_gid < len(bt_obj.block_tables):
+                            bt_entry = bt_obj.block_tables[self._anchor_gid]
+                            anchor_bt_slot_cpu = getattr(bt_entry, "np", None)
+                            if anchor_bt_slot_cpu is None:
+                                anchor_bt_slot_cpu = getattr(bt_entry, "cpu", None)
+                            if anchor_bt_slot_cpu is None:
+                                mirror = getattr(bt_obj, "_inkling_bt_cpu", None)
+                                if mirror is not None and self._anchor_gid < len(mirror):
+                                    anchor_bt_slot_cpu = mirror[self._anchor_gid]
+
+                    def _read_anchor_phys_id(batch_row: int, req_slot: int, blk_col: int) -> int:
+                        if anchor_bt_batch_cpu is not None:
+                            return int(anchor_bt_batch_cpu[batch_row, blk_col])
+                        if anchor_bt_slot_cpu is not None:
+                            return int(anchor_bt_slot_cpu[req_slot, blk_col])
+                        return int(anchor_bt[batch_row, blk_col].item())
+
                     anchor_bs = self._anchor_bs
                     stride = self._stride
                     req_ids = input_batch.req_ids
@@ -855,11 +876,7 @@ class _RingConvRuntime:
                                     f"got start={start} for req_id={rid}"
                                 )
                             blk_idx = (start // anchor_bs) - 1
-                            phys_id = (
-                                int(anchor_bt_cpu[r, blk_idx])
-                                if anchor_bt_cpu is not None
-                                else int(anchor_bt[r, blk_idx].item())
-                            )
+                            phys_id = _read_anchor_phys_id(r, rslot, blk_idx)
                             self._restore_slot_checkpoint(pool, rslot, start, phys_id)
 
                         self._slot_req_id[rslot] = rid
@@ -876,11 +893,7 @@ class _RingConvRuntime:
                                 and end <= prev_b_pos + (RING_CONV_SLOTS - 2)
                             ):
                                 prev_blk = prev_b_pos // anchor_bs
-                                prev_phys_id = (
-                                    int(anchor_bt_cpu[r, prev_blk])
-                                    if anchor_bt_cpu is not None
-                                    else int(anchor_bt[r, prev_blk].item())
-                                )
+                                prev_phys_id = _read_anchor_phys_id(r, rslot, prev_blk)
                                 self._post_ring_saves.append((rslot, prev_b_pos, prev_phys_id))
 
                         first_k = (start // stride) + 1
@@ -889,11 +902,7 @@ class _RingConvRuntime:
                             qstart = int(qsl_np[r])
                             while b_pos < end:
                                 blk_i = b_pos // anchor_bs
-                                phys_id = (
-                                    int(anchor_bt_cpu[r, blk_i])
-                                    if anchor_bt_cpu is not None
-                                    else int(anchor_bt[r, blk_i].item())
-                                )
+                                phys_id = _read_anchor_phys_id(r, rslot, blk_i)
                                 if rlen <= RING_MAX_INPLACE_LEN:
                                     self._post_ring_saves.append((rslot, b_pos, phys_id))
                                 else:
@@ -999,7 +1008,12 @@ class _RingConvRuntime:
 
 
 _RING_RUNTIME_BY_DEV: dict[torch.device, _RingConvRuntime] = {}
+_BLOCK_TABLES_BY_DEV: dict[tuple[str, int | None], Any] = {}
 _RING_LOGGED = False
+
+
+def _dev_key(device: torch.device) -> tuple[str, int | None]:
+    return (device.type, device.index)
 
 
 def _ensure_ring_runtime(vllm_config: VllmConfig, device: torch.device) -> _RingConvRuntime:
@@ -1222,9 +1236,19 @@ def _install_ring_apc_engine_core_hooks() -> None:
                 # in normal LRU (instead of eager `reuse_first=True` recycling) so
                 # stride-aligned prompt ends, multi-turn reply ends, and periodic
                 # branching prefixes all hit while preserving high multi-session capacity.
+                try:
+                    from vllm.v1.core.single_type_kv_cache_manager import (
+                        SparseSlidingWindowManager as _SparseSWAMgr,
+                    )
+                except ImportError:
+                    _SparseSWAMgr = ()
                 retention_logged: int | None = None
                 coord_ret = getattr(self.coordinator, "retention_interval", None)
-                for mgr in getattr(self.coordinator, "single_type_managers", ()):
+                single_mgrs = getattr(self.coordinator, "single_type_managers", ())
+                has_sparse_swa = bool(_SparseSWAMgr) and any(
+                    isinstance(m, _SparseSWAMgr) for m in single_mgrs
+                )
+                for mgr in single_mgrs:
                     if hasattr(mgr, "alignment_tokens"):
                         mgr.alignment_tokens = stride
                     if (
@@ -1241,18 +1265,20 @@ def _install_ring_apc_engine_core_hooks() -> None:
                     if reuse_win is not None:
                         if hasattr(mgr, "hold_reply_window"):
                             mgr.hold_reply_window = True
-                        cur_mgr_ret = getattr(mgr, "retention_interval", None)
-                        if cur_mgr_ret in (None, 0):
-                            retention = resolve_ring_apc_retention(stride, int(reuse_win))
-                            if hasattr(mgr, "retention_interval"):
-                                mgr.retention_interval = retention
-                            if hasattr(self.coordinator, "retention_interval") and coord_ret in (
-                                None,
-                                0,
-                            ):
-                                self.coordinator.retention_interval = retention
-                                coord_ret = retention
-                            retention_logged = retention
+                        if not isinstance(mgr, _SparseSWAMgr):
+                            cur_mgr_ret = getattr(mgr, "retention_interval", None)
+                            if cur_mgr_ret in (None, 0):
+                                retention = resolve_ring_apc_retention(stride, int(reuse_win))
+                                if hasattr(mgr, "retention_interval"):
+                                    mgr.retention_interval = retention
+                                if (
+                                    not has_sparse_swa
+                                    and hasattr(self.coordinator, "retention_interval")
+                                    and coord_ret in (None, 0)
+                                ):
+                                    self.coordinator.retention_interval = retention
+                                    coord_ret = retention
+                                retention_logged = retention
                 log.info(
                     "Inkling2 RingAPC EngineCore enabled: stride=%d tok, retention=%s tok, "
                     "anchor_group=%d (bs=%d), core_tracked_slots=%d.",
@@ -1626,13 +1652,65 @@ def install_ring_conv_hook() -> None:
     _install_ring_apc_engine_core_hooks()
     _install_ring_apc_offload_worker_hooks()
 
+    try:
+        from vllm.v1.worker.gpu.block_table import BlockTables as _V035BlockTables
+    except Exception:
+        _V035BlockTables = None
+    if _V035BlockTables is not None and not getattr(
+        _V035BlockTables.append_block_ids, "_inkling_bt_mirror", False
+    ):
+        orig_append_bt = _V035BlockTables.append_block_ids
+
+        def _wrapped_append_block_ids(
+            self, req_index: int, new_block_ids, overwrite: bool
+        ) -> None:
+            starts = [
+                0 if overwrite else int(self.num_blocks.np[i, req_index])
+                for i in range(self.num_kv_cache_groups)
+            ]
+            orig_append_bt(self, req_index, new_block_ids, overwrite)
+            _BLOCK_TABLES_BY_DEV[_dev_key(self.device)] = self
+            mirror = getattr(self, "_inkling_bt_cpu", None)
+            if mirror is None and self.block_tables:
+                if (
+                    getattr(self.block_tables[0], "np", None) is None
+                    and getattr(self.block_tables[0], "cpu", None) is None
+                ):
+                    mirror = [
+                        np.zeros((self.max_num_reqs, bt.gpu.shape[1]), dtype=np.int32)
+                        for bt in self.block_tables
+                    ]
+                    self._inkling_bt_cpu = mirror
+            if mirror is not None:
+                for i in range(self.num_kv_cache_groups):
+                    b_ids = new_block_ids[i]
+                    n = len(b_ids)
+                    if n:
+                        s = starts[i]
+                        if self.redirect_writes_to_null_block:
+                            mirror[i][req_index, s : s + n] = 0
+                        else:
+                            mirror[i][req_index, s : s + n] = b_ids
+
+        _wrapped_append_block_ids._inkling_bt_mirror = True  # type: ignore[attr-defined]
+        _V035BlockTables.append_block_ids = _wrapped_append_block_ids
+
     if getattr(DefaultModelState.prepare_attn, "_inkling_ring_conv", False):
         return
 
     orig_prepare = DefaultModelState.prepare_attn
     orig_add_req = DefaultModelState.add_request
     orig_rm_req = DefaultModelState.remove_request
+    orig_init_kv = getattr(DefaultModelState, "initialize_kv_cache", None)
     orig_exec_model = GPUModelRunner.execute_model
+
+    if callable(orig_init_kv):
+        def _wrapped_init_kv_cache(self, kv_cache_config, block_tables) -> None:
+            if block_tables is not None and hasattr(block_tables, "device"):
+                _BLOCK_TABLES_BY_DEV[_dev_key(block_tables.device)] = block_tables
+            orig_init_kv(self, kv_cache_config, block_tables)
+
+        DefaultModelState.initialize_kv_cache = _wrapped_init_kv_cache
 
     def _wrapped_add_request(self, req_index: int, new_req_data) -> None:
         orig_add_req(self, req_index, new_req_data)

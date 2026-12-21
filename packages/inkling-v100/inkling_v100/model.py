@@ -709,15 +709,14 @@ class Inkling2LoopModel(Inkling2Model):
 
 
 class Inkling2FP32LogitsProcessor(LogitsProcessor):
-    """Ensure FP16 hidden_states @ FP16 lm_head.weight -> FP32 logits before softcap(30.0)."""
+    """Ensure FP16 hidden_states @ FP16/FP8 lm_head.weight -> FP32 logits before softcap(30.0)."""
 
-    def _get_logits(
+    def _apply_head(
         self,
-        hidden_states: torch.Tensor,
         lm_head: ParallelLMHead,
-        embedding_bias: torch.Tensor | None = None,
-        skip_gather: bool = False,
-    ) -> torch.Tensor | None:
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
         if getattr(lm_head, "_fp8_ready", False):
             logits = fp8_qpn8_linear(
                 hidden_states,
@@ -730,19 +729,30 @@ class Inkling2FP32LogitsProcessor(LogitsProcessor):
             )
             if embedding_bias is not None:
                 logits = logits + embedding_bias.float()
-            if skip_gather:
-                return logits
-            logits = self._gather_logits(logits)
-            if logits is not None:
-                logits = logits[..., : self.org_vocab_size]
             return logits
         if hidden_states.dtype == torch.float16 and lm_head.weight.dtype == torch.float16:
-            logits = torch.mm(hidden_states, lm_head.weight.t(), out_dtype=torch.float32)
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.float()
+            return logits.reshape(*hidden_states.shape[:-1], -1)
+        return super()._apply_head(lm_head, hidden_states, embedding_bias)
+
+    def _get_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: ParallelLMHead,
+        embedding_bias: torch.Tensor | None = None,
+        skip_gather: bool = False,
+    ) -> torch.Tensor | None:
+        if getattr(lm_head, "_fp8_ready", False) or (
+            hidden_states.dtype == torch.float16 and lm_head.weight.dtype == torch.float16
+        ):
+            logits = self._apply_head(lm_head, hidden_states, embedding_bias)
             if skip_gather:
                 return logits
-            logits = self._gather_logits(logits)
+            if getattr(lm_head, "tp_size", 1) > 1:
+                logits = self._gather_logits(logits)
             if logits is not None:
                 logits = logits[..., : self.org_vocab_size]
             return logits
@@ -824,6 +834,9 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsEagle3):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     def get_topk_tokens_and_logits(
         self, hidden_states: torch.Tensor, top_k: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -845,12 +858,19 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsEagle3):
             self.lm_head, hidden_states, top_k
         )
 
+    def process_weights_after_loading(self) -> None:
+        """Called by vLLM 0.35's `finalize_model_weights` on target_device."""
+        self.postprocess_weights()
+
     def prepare_loaded_linear_weights(self) -> None:
         """Called by 1Cat-vLLM's `process_weights_after_loading` on target_device."""
         self.postprocess_weights()
 
     def postprocess_weights(self) -> None:
         """Run load-time weight transforms on Inkling2 submodules (idempotent)."""
+        if getattr(self, "_weights_postprocessed", False):
+            return
+        self._weights_postprocessed = True
         for _, module in self.named_modules():
             if module is self:
                 continue

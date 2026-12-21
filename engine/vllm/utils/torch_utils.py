@@ -769,6 +769,45 @@ def create_kv_caches_with_random(
     return key_caches, value_caches
 
 
+_PINNED_STAGING_SLOTS = 8
+_PINNED_STAGING_MAX_ELEMS = 65536
+_PINNED_STAGING_RINGS: dict[tuple[int, torch.dtype], tuple[list[torch.Tensor], int]] = {}
+
+
+def _get_pinned_staging(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor | None:
+    """Return a reusable pinned staging view for small 1D H2D copies.
+
+    Uses an 8-slot ring per thread & dtype so back-to-back async H2D copies
+    never overwrite an in-flight DMA slot while eliminating per-step
+    ``cudaHostAlloc`` overhead in ``async_tensor_h2d``.
+    """
+    if len(shape) != 1:
+        return None
+    n = int(shape[0])
+    if n <= 0 or n > _PINNED_STAGING_MAX_ELEMS:
+        return None
+    import threading
+
+    key = (threading.get_ident(), dtype)
+    entry = _PINNED_STAGING_RINGS.get(key)
+    if entry is None:
+        cap = max(256, 1 << (n - 1).bit_length())
+        slots = [
+            torch.empty(cap, dtype=dtype, device="cpu", pin_memory=True)
+            for _ in range(_PINNED_STAGING_SLOTS)
+        ]
+        _PINNED_STAGING_RINGS[key] = (slots, 1)
+        return slots[0][:n]
+    slots, idx = entry
+    buf = slots[idx]
+    if buf.numel() < n:
+        cap = max(256, 1 << (n - 1).bit_length())
+        buf = torch.empty(cap, dtype=dtype, device="cpu", pin_memory=True)
+        slots[idx] = buf
+    _PINNED_STAGING_RINGS[key] = (slots, (idx + 1) % _PINNED_STAGING_SLOTS)
+    return buf[:n]
+
+
 def async_tensor_h2d(
     data: list | np.ndarray | torch.Tensor,
     device: str | torch.device | None = None,
@@ -783,10 +822,15 @@ def async_tensor_h2d(
     if isinstance(data, torch.Tensor):
         t = data
         if PIN_MEMORY and not t.is_pinned():
-            # Stage in pinned, contiguous buffer to ensure fully async copy.
-            t = torch.empty(
-                t.shape, dtype=dtype or t.dtype, device="cpu", pin_memory=True
-            ).copy_(t)
+            target_dtype = dtype or t.dtype
+            staged = _get_pinned_staging(tuple(t.shape), target_dtype)
+            if staged is not None:
+                t = staged.copy_(t)
+            else:
+                # Stage in pinned, contiguous buffer to ensure fully async copy.
+                t = torch.empty(
+                    t.shape, dtype=target_dtype, device="cpu", pin_memory=True
+                ).copy_(t)
     else:
         t = torch.tensor(data, dtype=dtype, pin_memory=PIN_MEMORY, device="cpu")
     assert t.is_cpu

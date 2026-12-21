@@ -90,7 +90,7 @@ _REFINE_SCORES_WS: dict[tuple[int, int], torch.Tensor] = {}
 _UVA_ASYNC_STATE: dict[int, dict[str, Any]] = {}
 _REFINE_DEDUP_HT_SIZE = 32768
 _REFINE_DEDUP_MAX_UNIQUE = 6144
-_REFINE_SCORES_MAX_M = 128
+_REFINE_SCORES_MAX_M = 512
 _REFINE_SCORES_MAX_W = 2051
 # Per-device static DCP=2 FP32 partial buffers (H_q=8) when vLLM's shared buffer is FP16 or H=12.
 _DCP_H8_BUFS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -2816,6 +2816,14 @@ def _expand_block_topk_to_tokens(
     out_w = block_topk * compress_ratio + compress_ratio - 1
     if out_buf is not None and out_buf.shape[0] >= m and out_buf.shape[1] == out_w:
         out = out_buf[:m]
+    elif block_indices.is_cuda and not torch.cuda.is_current_stream_capturing():
+        dev_idx = block_indices.device.index if block_indices.device.index is not None else 0
+        key = (dev_idx, out_w)
+        ws = _V035_SPARSE_PREFILL_TOK_WS.get(key)
+        if ws is None or ws.shape[0] < m:
+            ws = torch.empty((m, out_w), dtype=torch.int32, device=block_indices.device)
+            _V035_SPARSE_PREFILL_TOK_WS[key] = ws
+        out = ws[:m]
     else:
         out = torch.empty((m, out_w), dtype=torch.int32, device=block_indices.device)
     if m == 0:
@@ -2838,6 +2846,7 @@ def _expand_block_topk_to_tokens(
 
 _V035_PAGE4_WS_CACHE: dict[tuple[int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _V035_FN_PAGE4_WS_CACHE: dict[tuple[int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_V035_SPARSE_PREFILL_TOK_WS: dict[tuple[int, int], torch.Tensor] = {}
 _V035_QSA_GATE_KERNEL_CACHE: Any = None
 
 
@@ -3280,6 +3289,24 @@ def _install_v035(chunk64_ok: bool) -> None:
             self.use_fused_qsa_prepare = False
             self.host_kv_enabled = False
             self._qsa_kv_scales_finalized = True
+            vcfg = kwargs.get("vllm_config") or (args[0] if args else None)
+            if vcfg is None:
+                try:
+                    from vllm.config import get_current_vllm_config_or_none
+
+                    vcfg = get_current_vllm_config_or_none()
+                except Exception:
+                    vcfg = None
+            if vcfg is not None:
+                sc_cfg = getattr(vcfg, "scheduler_config", None)
+                sp_cfg = getattr(vcfg, "speculative_config", None)
+                mc_cfg = getattr(vcfg, "model_config", None)
+                mm_cfg = getattr(mc_cfg, "multimodal_config", None)
+                self._q4s_max_num_seqs = int(getattr(sc_cfg, "max_num_seqs", 16) or 16)
+                self._q4s_num_spec_tokens = int(getattr(sp_cfg, "num_speculative_tokens", 0) or 0)
+                self._q4s_language_model_only = bool(
+                    mm_cfg is None or getattr(mm_cfg, "language_model_only", False)
+                )
 
     def _nvfp4_get_kv_cfg_v035(self: Any, vllm_config: Any) -> Any:
         cfg = orig_get_kv_cfg(self, vllm_config)
@@ -3337,7 +3364,9 @@ def _install_v035(chunk64_ok: bool) -> None:
 
         # Pre-allocate workspaces + CUDA-graph-safe token-index expansion buffer.
         _get_split_workspace(kv_cache.device, state.num_heads)
-        max_cap = 256
+        max_num_seqs = int(getattr(self, "_q4s_max_num_seqs", 16) or 16)
+        num_spec_tokens = int(getattr(self, "_q4s_num_spec_tokens", 0) or 0)
+        max_cap = max(256, max_num_seqs * (1 + num_spec_tokens))
         self._v035_tok_indices_buf = torch.full(
             (max_cap, state.topk_width), -1, dtype=torch.int32, device=kv_cache.device
         )
@@ -3396,12 +3425,30 @@ def _install_v035(chunk64_ok: bool) -> None:
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
+        pos_ok = positions.ndim == 1
+        if not pos_ok and positions.ndim == 2 and positions.shape[0] in (1, 3):
+            if (
+                bool(getattr(self, "_q4s_language_model_only", False))
+                or positions.shape[0] == 1
+                or positions.stride(0) == 0
+                or not bool(getattr(self.rotary_emb, "mrope_section", None))
+            ):
+                pos_ok = True
+            elif torch.cuda.is_current_stream_capturing():
+                try:
+                    from vllm.config.compilation import CUDAGraphMode
+                    from vllm.forward_context import get_forward_context
+
+                    if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
+                        pos_ok = True
+                except Exception:
+                    pass
         if (
             state is None
             or hidden_states.dtype != torch.float16
             or self.head_dim != 256
             or self.num_kv_heads != 1
-            or positions.ndim != 1
+            or not pos_ok
         ):
             return orig_forward(self, positions, hidden_states)
 
@@ -3713,11 +3760,18 @@ def _install_v035(chunk64_ok: bool) -> None:
                 state._pending_host_write_ev = None
 
     try:
-        from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+        from . import breakable_cg as _q4s_bcg
 
-        _nvfp4_run_qsa_v035 = eager_break_during_capture(_nvfp4_run_qsa_v035)
+        _use_q4s_bcg = _q4s_bcg.breakable_cg_enabled()
     except Exception:
-        pass
+        _use_q4s_bcg = False
+    if not _use_q4s_bcg:
+        try:
+            from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+
+            _nvfp4_run_qsa_v035 = eager_break_during_capture(_nvfp4_run_qsa_v035)
+        except Exception:
+            pass
 
     _nvfp4_init_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
     _nvfp4_get_kv_cfg_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
@@ -3745,11 +3799,39 @@ def _install_v035(chunk64_ok: bool) -> None:
 
             @classmethod  # type: ignore[misc]
             def _nvfp4_align_hybrid_block_size(cls: Any, vllm_config: Any, backend_cls: Any) -> None:
-                _orig_align_hybrid(cls, vllm_config, backend_cls)
                 mc = getattr(vllm_config, "model_config", None)
                 cc = getattr(vllm_config, "cache_config", None)
                 if mc is None or cc is None or not _is_q4s_cfg(getattr(mc, "hf_config", None)):
+                    _orig_align_hybrid(cls, vllm_config, backend_cls)
                     return
+
+                # Temporarily override head size so _orig_align_hybrid computes the exact
+                # NVFP4 QSA per-token page size (2 * 148 B = 296 B/tok for 1B uint8 hs=148)
+                # without altering mc.dtype (which Mamba state sizing reads).
+                from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+
+                cache_dt_str = getattr(cc, "cache_dtype", "auto")
+                kv_dt = (
+                    mc.dtype
+                    if cache_dt_str == "auto"
+                    else STR_DTYPE_TO_TORCH_DTYPE.get(cache_dt_str, mc.dtype)
+                )
+                kv_bytes = max(1, int(kv_dt.itemsize))
+                eff_hs = 148 // kv_bytes
+                orig_get_hs = mc.get_head_size
+                spec_cfg = getattr(vllm_config, "speculative_config", None)
+                draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
+                orig_draft_hs = getattr(draft_mc, "get_head_size", None) if draft_mc is not None else None
+                mc.get_head_size = lambda: eff_hs
+                if draft_mc is not None and orig_draft_hs is not None:
+                    draft_mc.get_head_size = lambda: eff_hs
+                try:
+                    _orig_align_hybrid(cls, vllm_config, backend_cls)
+                finally:
+                    mc.get_head_size = orig_get_hs
+                    if draft_mc is not None and orig_draft_hs is not None:
+                        draft_mc.get_head_size = orig_draft_hs
+
                 bs = int(getattr(cc, "block_size", 0) or 0)
                 if bs <= 0:
                     return
@@ -3800,6 +3882,45 @@ def _install_v035(chunk64_ok: bool) -> None:
             _Platform._align_hybrid_block_size = _nvfp4_align_hybrid_block_size  # type: ignore[method-assign]
     except Exception as exc:
         log.debug("q4sfuse.qsa_nvfp4: _align_hybrid_block_size hook skipped (%s)", exc)
+
+    # Clear profiling-time NVFP4 KV views + registry entries during profiling teardown so
+    # determine_available_memory() does not leak the 112.5 MiB profiling KV pool.
+    try:
+        from vllm.v1.worker.gpu import cudagraph_utils as _cgu
+
+        if hasattr(_cgu, "_teardown_profiling_state") and not getattr(
+            _cgu._teardown_profiling_state, "_q4s_nvfp4_wrapped", False
+        ):
+            _orig_teardown = _cgu._teardown_profiling_state
+
+            def _nvfp4_teardown_profiling_state(runner: Any) -> None:
+                layers_iter: list[Any] = []
+                sfc = getattr(
+                    getattr(runner, "compilation_config", None),
+                    "static_forward_context",
+                    None,
+                )
+                if isinstance(sfc, dict):
+                    layers_iter.extend(sfc.values())
+                model = getattr(runner, "model", None)
+                if model is not None:
+                    layers_iter.extend(model.modules())
+                for layer in layers_iter:
+                    st = getattr(layer, "_q4s_nvfp4", None)
+                    if st is not None:
+                        st.host_kv16 = None
+                        Q4S_NVFP4_REGISTRY.pop(st.layer_id, None)
+                        layer._q4s_nvfp4 = None
+                    if hasattr(layer, "_v035_tok_indices_buf"):
+                        layer._v035_tok_indices_buf = None
+                Q4S_NVFP4_REGISTRY.clear()
+                _V035_SPARSE_PREFILL_TOK_WS.clear()
+                _orig_teardown(runner)
+
+            _nvfp4_teardown_profiling_state._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+            _cgu._teardown_profiling_state = _nvfp4_teardown_profiling_state  # type: ignore[assignment]
+    except Exception as exc:
+        log.debug("q4sfuse.qsa_nvfp4: _teardown_profiling_state hook skipped (%s)", exc)
 
     if host_refine_planes() > 0:
         _install_copy_blocks_hook()

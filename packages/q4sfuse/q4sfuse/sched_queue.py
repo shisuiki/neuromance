@@ -450,36 +450,24 @@ def order_waiting_requests(
     tier0_short.sort(key=lambda r: (r["uncached"], r["arrival"], r["idx"]))
     tier1_aged.sort(key=lambda r: (r["arrival"], r["idx"]))
 
-    # Tier 2 LPM grouping inside (wm_penalty, coarse_cost_bucket).
-    # Each prefix group inherits the best (has_no_cache_hit, -group_size, min_eff_cost, arrival)
-    # of its members so shared prefixes execute consecutively before cache eviction.
+    # Keep SJF reordering ONLY for genuine short turns (tier0_short, uncached <= short_tok).
+    # For Tier-2 long prompts (> short_tok), preserve FCFS arrival order across distinct
+    # prefixes (avoiding Panel C shortest-first reversal) while still grouping sibling
+    # requests sharing a prefix hash consecutively around their group's earliest arrival.
     tier2_ordered: list[dict[str, Any]] = []
     if tier2:
-        by_bucket: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        groups: dict[Any, list[dict[str, Any]]] = {}
         for rec in tier2:
-            wm_pen = 0 if rec["above_wm"] else 1
-            bkt = int(rec["eff_cost"] // lpm_bucket)
-            by_bucket.setdefault((wm_pen, bkt), []).append(rec)
-        for bkey in sorted(by_bucket.keys()):
-            items = by_bucket[bkey]
-            groups: dict[Any, list[dict[str, Any]]] = {}
-            for rec in items:
-                pk = rec["prefix_key"]
-                gkey = (0, pk) if pk is not None else (1, rec["idx"])
-                groups.setdefault(gkey, []).append(rec)
-            # Sort each group internally: deepest cache hit first, then shortest uncached, then FCFS.
-            group_entries: list[tuple[tuple[Any, ...], list[dict[str, Any]]]] = []
-            for members in groups.values():
-                members.sort(key=lambda r: (-r["cached"], r["uncached"], r["arrival"], r["idx"]))
-                has_cached = 0 if any(m["cached"] > 0 for m in members) else 1
-                min_eff = min(m["eff_cost"] for m in members)
-                min_arr = min(m["arrival"] for m in members)
-                min_idx = min(m["idx"] for m in members)
-                group_rank = (has_cached, -len(members), min_eff, min_arr, min_idx)
-                group_entries.append((group_rank, members))
-            group_entries.sort(key=lambda x: x[0])
-            for _, members in group_entries:
-                tier2_ordered.extend(members)
+            pk = rec["prefix_key"]
+            gkey = ("p", pk) if pk is not None else ("s", rec["idx"])
+            groups.setdefault(gkey, []).append(rec)
+        ordered_groups: list[tuple[tuple[float, int], list[dict[str, Any]]]] = []
+        for grecs in groups.values():
+            grecs.sort(key=lambda r: (r["arrival"], r["idx"]))
+            ordered_groups.append(((grecs[0]["arrival"], grecs[0]["idx"]), grecs))
+        ordered_groups.sort(key=lambda item: item[0])
+        for _, grecs in ordered_groups:
+            tier2_ordered.extend(grecs)
 
     tier3.sort(key=lambda r: (1 if r["blocked"] else 0, r["est_blocks"], r["arrival"], r["idx"]))
 

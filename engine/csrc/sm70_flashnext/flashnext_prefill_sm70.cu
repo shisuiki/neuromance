@@ -12948,6 +12948,45 @@ __global__ __launch_bounds__(256) void hc_unpack_to_slot_h2048_kernel(
         const int src_idx = (((u0 * 16 + u1) * 2 + u2) * 4 + stream) * 8 + u4;
         dst_up[uv] = __ldg(up_src + src_idx);
       }
+    } else if (pack_mode == 3) {
+      // Unpack directly from 1-hop packed FP16 weights:
+      //   down_src: [65, 8192] halves = wd_fp16[64,8,4,32,8] || inj_w[64,4,32]
+      //   up_src:   wu_fp16[64,8,4,32,8] (interleaved 8-row-per-rank layout)
+      if (v < kDownVecs) {
+        const int r72 = v >> 10;
+        const int c_vec = v & 1023;
+        if (r72 < 64) {
+          const int a = (r72 >> 5) & 1;
+          const int b = r72 & 31;
+          const int lane = ((b & 4) << 2) | ((b >> 3) << 2) | (b & 3);
+          const int f = c_vec & 3;
+          const int e = (c_vec >> 2) & 63;
+          const int d = (c_vec >> 8) & 1;
+          const int c = (c_vec >> 9) & 1;
+          const int acd = (a << 2) | (c << 1) | d;
+          const int src_idx = (((e * 8 + acd) * 4 + f) * 32) + lane;
+          dst_down[v] = __ldg(down_src + src_idx);
+        } else if (r72 == 64) {
+          const int f = c_vec & 3;
+          const int e = (c_vec >> 2) & 63;
+          const int s = (c_vec >> 8) & 3;
+          const int src_idx = 64 * 1024 + (e * 4 + s) * 4 + f;
+          dst_down[v] = __ldg(down_src + src_idx);
+        } else {
+          dst_down[v] = make_uint4(0, 0, 0, 0);
+        }
+      } else {
+        const int uv = v - kDownVecs;
+        const int s = uv >> 14;
+        const int b64 = (uv >> 8) & 63;
+        const int i8 = (uv >> 5) & 7;
+        const int c32 = uv & 31;
+        const int k8 = c32 >> 2;
+        const int k4 = c32 & 3;
+        const int lane = ((i8 & 4) << 2) | (s << 2) | (i8 & 3);
+        const int src_idx = (((b64 * 8 + k8) * 4 + k4) * 32) + lane;
+        dst_up[uv] = __ldg(up_src + src_idx);
+      }
     } else {
       if (v < kDownVecs) {
         const int r72 = v >> 10;
@@ -12992,7 +13031,8 @@ __global__
 __launch_bounds__(256, 3) void hc_p2p_gather_weights_striped_h2048_kernel(
     PeerPtrs4 w_ptrs, const unsigned* __restrict__ ep_ptr, int fixed_slot,
     int local_ctas, int my_rank, int r0, int r1, int r2, int r3,
-    uint4* __restrict__ full_down, uint4* __restrict__ full_up) {
+    uint4* __restrict__ full_down, uint4* __restrict__ full_up,
+    int pack_mode) {
   const int slot =
       (fixed_slot >= 0) ? fixed_slot : static_cast<int>((*ep_ptr - 1u) & 3u);
 
@@ -13032,7 +13072,8 @@ __launch_bounds__(256, 3) void hc_p2p_gather_weights_striped_h2048_kernel(
   const int stride = num_ctas * 256;
   const int tid = cta_idx * 256 + threadIdx.x;
 
-  const int down_vecs = ((j < 3) ? 64 : 68) * 1024;
+  const int down_vecs =
+      (pack_mode == 3) ? (64 * 1024) : (((j < 3) ? 64 : 68) * 1024);
   uint4* dst_d = full_down + j * 64 * 1024;
   int idx = tid;
   const int s3 = stride * 3;
@@ -13051,6 +13092,13 @@ __launch_bounds__(256, 3) void hc_p2p_gather_weights_striped_h2048_kernel(
     for (; idx < down_vecs; idx += stride) {
       dst_d[idx] = p2p_ld_cv_u4(peer_down + idx);
     }
+    if (pack_mode == 3) {
+      uint4* dst_inj = full_down + (256 + j) * 1024;
+      const uint4* src_inj = peer_down + 64 * 1024;
+      for (int i = tid; i < 1024; i += stride) {
+        dst_inj[i] = p2p_ld_cv_u4(src_inj + i);
+      }
+    }
   } else {
     for (; idx + s3 < down_vecs; idx += s4) {
       const uint4 d0 = __ldg(peer_down + idx);
@@ -13065,11 +13113,62 @@ __launch_bounds__(256, 3) void hc_p2p_gather_weights_striped_h2048_kernel(
     for (; idx < down_vecs; idx += stride) {
       dst_d[idx] = __ldg(peer_down + idx);
     }
+    if (pack_mode == 3) {
+      uint4* dst_inj = full_down + (256 + j) * 1024;
+      const uint4* src_inj = peer_down + 64 * 1024;
+      for (int i = tid; i < 1024; i += stride) {
+        dst_inj[i] = __ldg(src_inj + i);
+      }
+    }
   }
 
   constexpr int kUpVecsPerPeer = 4 * 512 * 32;  // 65,536
   int uidx = tid;
-  if (is_peer) {
+  if (pack_mode == 3) {
+    if (is_peer) {
+      for (; uidx + s3 < kUpVecsPerPeer; uidx += s4) {
+        const uint4 u0 = p2p_ld_cv_u4(peer_up + uidx);
+        const uint4 u1 = p2p_ld_cv_u4(peer_up + uidx + stride);
+        const uint4 u2 = p2p_ld_cv_u4(peer_up + uidx + stride * 2);
+        const uint4 u3 = p2p_ld_cv_u4(peer_up + uidx + s3);
+        const int i0 = uidx, i1 = uidx + stride, i2 = uidx + stride * 2,
+                  i3 = uidx + s3;
+        full_up[((i0 >> 14) << 16) | (((i0 >> 8) & 63) << 10) | (j << 8) |
+                (i0 & 255)] = u0;
+        full_up[((i1 >> 14) << 16) | (((i1 >> 8) & 63) << 10) | (j << 8) |
+                (i1 & 255)] = u1;
+        full_up[((i2 >> 14) << 16) | (((i2 >> 8) & 63) << 10) | (j << 8) |
+                (i2 & 255)] = u2;
+        full_up[((i3 >> 14) << 16) | (((i3 >> 8) & 63) << 10) | (j << 8) |
+                (i3 & 255)] = u3;
+      }
+      for (; uidx < kUpVecsPerPeer; uidx += stride) {
+        full_up[((uidx >> 14) << 16) | (((uidx >> 8) & 63) << 10) | (j << 8) |
+                (uidx & 255)] = p2p_ld_cv_u4(peer_up + uidx);
+      }
+    } else {
+      for (; uidx + s3 < kUpVecsPerPeer; uidx += s4) {
+        const uint4 u0 = __ldg(peer_up + uidx);
+        const uint4 u1 = __ldg(peer_up + uidx + stride);
+        const uint4 u2 = __ldg(peer_up + uidx + stride * 2);
+        const uint4 u3 = __ldg(peer_up + uidx + s3);
+        const int i0 = uidx, i1 = uidx + stride, i2 = uidx + stride * 2,
+                  i3 = uidx + s3;
+        full_up[((i0 >> 14) << 16) | (((i0 >> 8) & 63) << 10) | (j << 8) |
+                (i0 & 255)] = u0;
+        full_up[((i1 >> 14) << 16) | (((i1 >> 8) & 63) << 10) | (j << 8) |
+                (i1 & 255)] = u1;
+        full_up[((i2 >> 14) << 16) | (((i2 >> 8) & 63) << 10) | (j << 8) |
+                (i2 & 255)] = u2;
+        full_up[((i3 >> 14) << 16) | (((i3 >> 8) & 63) << 10) | (j << 8) |
+                (i3 & 255)] = u3;
+      }
+      for (; uidx < kUpVecsPerPeer; uidx += stride) {
+        full_up[((uidx >> 14) << 16) | (((uidx >> 8) & 63) << 10) | (j << 8) |
+                (uidx & 255)] = __ldg(peer_up + uidx);
+      }
+    }
+  } else if (is_peer) {
     for (; uidx + s3 < kUpVecsPerPeer; uidx += s4) {
       const uint4 u0 = p2p_ld_cv_u4(peer_up + uidx);
       const uint4 u1 = p2p_ld_cv_u4(peer_up + uidx + stride);
@@ -13142,8 +13241,20 @@ void hc_p2p_unpack_gather_weights_h2048_out(
       w_ptrs, ep_ptr, -1, local_ctas, static_cast<int>(my_rank),
       static_cast<int>(ord0), static_cast<int>(ord1), static_cast<int>(ord2),
       static_cast<int>(ord3), reinterpret_cast<uint4*>(full_down.data_ptr()),
-      reinterpret_cast<uint4*>(full_up.data_ptr()));
+      reinterpret_cast<uint4*>(full_up.data_ptr()),
+      static_cast<int>(pack_mode));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void hc_p2p_unpack_gather_weights_h2048_1hop_out(
+    torch::Tensor full_down, torch::Tensor full_up, torch::Tensor down_shard,
+    torch::Tensor up_shard, int64_t w0, int64_t w1, int64_t w2, int64_t w3,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3, torch::Tensor ep_state,
+    int64_t my_rank, int64_t ord0, int64_t ord1, int64_t ord2, int64_t ord3,
+    bool async_low_sm = false) {
+  hc_p2p_unpack_gather_weights_h2048_out(
+      full_down, full_up, down_shard, up_shard, 3, w0, w1, w2, w3, s0, s1, s2,
+      s3, ep_state, my_rank, ord0, ord1, ord2, ord3, async_low_sm);
 }
 
 // All-4-Stream Fused SM70 Tensor Core HC Up-Projection + Gate Mix -> IPC slot!
@@ -16734,6 +16845,15 @@ TORCH_LIBRARY(vllm_sm70_fn_prefill, m) {
       "int ord3, bool async_low_sm=False) -> ()");
   m.impl("hc_p2p_unpack_gather_weights_h2048", torch::kCUDA,
          &vllm_fn_sm70::hc_p2p::hc_p2p_unpack_gather_weights_h2048_out);
+
+  m.def(
+      "hc_p2p_unpack_gather_weights_h2048_1hop(Tensor(a!) full_down, "
+      "Tensor(b!) full_up, Tensor down_shard, Tensor up_shard, "
+      "int w0, int w1, int w2, int w3, int s0, int s1, int s2, int s3, "
+      "Tensor(c!) ep_state, int my_rank, int ord0, int ord1, int ord2, "
+      "int ord3, bool async_low_sm=False) -> ()");
+  m.impl("hc_p2p_unpack_gather_weights_h2048_1hop", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_unpack_gather_weights_h2048_1hop_out);
 
   m.def(
       "hc_p2p_allgather_topk(Tensor(a!) out_w, Tensor(b!) out_ids, "

@@ -23,6 +23,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 
+try:
+    from vllm.model_executor.layers.sm70_topk_gather import (
+        _try_custom_ar_topk_gather as _try_custom_ar_topk_gather,
+    )
+except Exception:
+    _try_custom_ar_topk_gather = None  # type: ignore[assignment]
+
 logger = init_logger(__name__)
 
 
@@ -34,6 +41,8 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
     torch.topk.
     """
     if not current_platform.is_cuda():
+        return None
+    if not current_platform.has_device_capability(80):
         return None
     if not has_flashinfer():
         logger.info_once(
@@ -259,41 +268,9 @@ class LogitsProcessor(PluggableLayer):
         local_pair = torch.stack(
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
-        if hidden_states.is_cuda:
-            from vllm.platforms.volta import is_volta_gpu
-
-            if is_volta_gpu(hidden_states.device):
-                # 1-hop NVLink P2P top-1 reduction (Q4S HCX runtime).
-                try:
-                    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
-                        current_hcx_runtime,
-                    )
-
-                    hcx = current_hcx_runtime()
-                    if hcx is not None and hcx.enabled:
-                        top1 = hcx.top1(local_pair)
-                        if top1 is not None:
-                            return top1
-                except Exception:
-                    pass
-                # 1-stage CustomAllReduce P2P pair gather (works on Q27 & >64 rows).
-                try:
-                    from vllm.model_executor.layers.sm70_topk_gather import (
-                        _try_custom_ar_topk_gather,
-                    )
-
-                    p2p = _try_custom_ar_topk_gather(
-                        local_max_vals.float().unsqueeze(1).contiguous(),
-                        global_indices.to(torch.int64).unsqueeze(1).contiguous(),
-                        vocab_size=self.org_vocab_size,
-                        tp_size=tp_size,
-                    )
-                    if p2p is not None:
-                        vals, ids = p2p
-                        max_rank_idx = vals.argmax(dim=-1, keepdim=True)
-                        return ids.gather(dim=-1, index=max_rank_idx).squeeze(-1)
-                except Exception:
-                    pass
+        fast_top1 = self._maybe_custom_top1_argmax(local_pair)
+        if fast_top1 is not None:
+            return fast_top1
 
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
@@ -302,6 +279,50 @@ class LogitsProcessor(PluggableLayer):
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)
+
+    def _maybe_custom_top1_argmax(
+        self,
+        local_pair: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Fast Volta NVLink P2P top-1 argmax exchange (HCX 1-hop -> CustomAR P2P)."""
+        if not local_pair.is_cuda:
+            return None
+        from vllm.platforms.volta import is_volta_gpu
+
+        if not is_volta_gpu(local_pair.device):
+            return None
+
+        # 1-hop NVLink P2P top-1 reduction (Q4S HCX runtime).
+        try:
+            from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
+
+            hcx = current_hcx_runtime()
+            if hcx is not None and hcx.enabled:
+                top1 = hcx.top1(local_pair)
+                if top1 is not None:
+                    return top1
+        except Exception:
+            pass
+
+        # 1-stage CustomAllReduce P2P pair gather (Q27, DFly2, and >64 rows).
+        if _try_custom_ar_topk_gather is not None:
+            try:
+                from vllm.distributed import get_tensor_model_parallel_world_size
+
+                tp_size = get_tensor_model_parallel_world_size()
+                p2p = _try_custom_ar_topk_gather(
+                    local_pair[:, 0:1].float().contiguous(),
+                    local_pair[:, 1:2].to(torch.int64).contiguous(),
+                    vocab_size=self.org_vocab_size,
+                    tp_size=tp_size,
+                )
+                if p2p is not None:
+                    vals, ids = p2p
+                    max_rank_idx = vals.argmax(dim=-1, keepdim=True)
+                    return ids.gather(dim=-1, index=max_rank_idx).squeeze(-1)
+            except Exception:
+                pass
+        return None
 
     def get_top_k_tokens(
         self,

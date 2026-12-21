@@ -217,32 +217,43 @@ def _q27_host_sub_bytes() -> tuple[int, bool, str]:
 
 
 def _inkling_host_sub_bytes() -> tuple[int, str]:
-    """Return (host_sub_bytes_per_16tok_per_head, desc) for Inkling TS-QJL2."""
+    """Return (host_sub_bytes_per_16tok_per_head, desc) for Inkling TS-QJL2 (D=128)."""
     if not _env_truthy("INKLING_TS_QJL2", "0"):
         return 0, "off"
     try:
         from inkling_v100.ops import attn_rel_ts_qjl2_cuda as _ink
 
-        if not _ink.ts_qjl2_enabled():
+        if not _ink.ts_qjl2_global_enabled():
             return 0, "off"
-        kp, vp = _ink.ts_host_prec_cfg()
+        kp, vp = _ink.ts_qjl2_host_prec_cfg()
         sub_b = int(_ink.host_sub_bytes(kp, vp))
         return sub_b, f"kp={kp}:vp={vp}:sub={sub_b}"
     except Exception:
         kv_raw = (os.environ.get("INKLING_TS_HOST_KV", "") or "").strip().lower()
+        refine_raw = (os.environ.get("INKLING_TS_REFINE", "") or "").strip().lower()
+        refine_on = refine_raw not in ("", "0", "false", "no", "off", "none")
+        default_b = 8192 if refine_on else 2688
         table = {
-            "": 5376,
-            "k6v4": 5376,
-            "int8": 9216,
-            "i8": 9216,
-            "i8i8": 9216,
-            "i8f16": 12800,
-            "f16i8": 12800,
-            "fp16": 16384,
-            "f16": 16384,
+            "": default_b,
+            "k6v4": 2688,
+            "compact": 2688,
+            "int8": 4608,
+            "i8": 4608,
+            "i8i8": 4608,
+            "q8": 4608,
+            "i8f16": 6400,
+            "k8v16": 6400,
+            "int8_fp16": 6400,
+            "f16i8": 6400,
+            "k16v8": 6400,
+            "fp16_int8": 6400,
+            "fp16": 8192,
+            "f16": 8192,
+            "f16f16": 8192,
+            "half": 8192,
         }
-        sub_b = table.get(kv_raw, 5376)
-        return sub_b, f"kv={kv_raw or 'k6v4'}:sub={sub_b}"
+        sub_b = table.get(kv_raw, default_b)
+        return sub_b, f"kv={kv_raw or ('fp16' if refine_on else 'k6v4')}:sub={sub_b}"
 
 
 def _extract_layer_idx(name: str) -> int:
@@ -647,26 +658,54 @@ def resolve_refine_group(
         from inkling_v100.ops import attn_rel_ts_qjl2_cuda as _ink
 
         owners = list(_ink._ACTIVE_OWNERS)
-        by_idx = {int(getattr(o, "layer_idx", -1)): o for o in owners}
-        by_name = {}
+        by_name: dict[str, tuple[Any, int]] = {}
         for o in owners:
-            ln = getattr(getattr(o, "attn", None), "layer_name", None) or getattr(
-                o, "layer_name", None
-            )
-            if ln:
-                by_name[str(ln)] = o
+            pfx = getattr(o, "prefix", None)
+            if pfx:
+                pfx_s = str(pfx)
+                by_name[pfx_s] = (o, 0)
+                n_passes = int(
+                    getattr(o, "num_passes", 1 + len(getattr(o, "pass_caches", ())))
+                )
+                for p in range(n_passes):
+                    by_name[f"{pfx_s}.pass{p}"] = (o, p)
+                for p_idx, pc in enumerate(getattr(o, "pass_caches", ()), start=1):
+                    pc_pfx = getattr(pc, "prefix", None)
+                    if pc_pfx:
+                        by_name[str(pc_pfx)] = (o, p_idx)
 
         for lname in gs.layer_names:
-            owner = by_name.get(lname) or by_idx.get(_extract_layer_idx(lname))
-            if owner is None:
+            hit = by_name.get(lname)
+            if hit is None:
                 raise RuntimeError(
-                    f"honeycomb_kv: Inkling TS-QJL2 owner not found for {lname!r}"
+                    f"honeycomb_kv: Inkling TS-QJL2 owner not found for {lname!r} "
+                    f"(known={sorted(by_name.keys())})"
                 )
-            pools = getattr(owner, "_ts_pools", None) or {}
-            pool = pools.get(0) or (next(iter(pools.values())) if pools else None)
+            owner, pass_idx = hit
+            eff_pass = (
+                0
+                if (getattr(owner, "elr_global_kv", False) or not getattr(owner, "pass_caches", ()))
+                else pass_idx
+            )
+            pools = getattr(owner, "_ts_pools", None)
+            pool = pools.get(eff_pass) if pools is not None else None
+            if pool is None:
+                # Eager fallback if no CUDA graph capture ran before a warm-ring load
+                _, kvc = owner._pass_cache(pass_idx)
+                kc = None
+                if isinstance(kvc, torch.Tensor) and kvc.numel() > 0:
+                    kc, _ = owner._split_kv_cache(kvc)
+                elif gpu_group_sample_tensor is not None:
+                    kc = torch.empty(
+                        (num_gpu_blocks, gs.vllm_block_size),
+                        dtype=torch.uint8,
+                        device=gpu_group_sample_tensor.device,
+                    )
+                if kc is not None:
+                    pool = _ink.ensure_ts_pool(owner, pass_idx, kc)
             if pool is None:
                 raise RuntimeError(
-                    f"honeycomb_kv: Inkling TS-QJL2 pool not initialized for {lname!r}"
+                    f"honeycomb_kv: Inkling TS-QJL2 pool not initialized for {lname!r} (pass={pass_idx})"
                 )
             raw = pool[0]
             nbytes = int(raw.numel()) * int(raw.element_size())

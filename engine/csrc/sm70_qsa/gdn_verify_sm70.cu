@@ -2274,16 +2274,18 @@ __global__ __launch_bounds__(
     sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, s));
   }
   sq = __shfl_sync(0xffffffffu, sq, 0);
+  const bool is_sigmoid = eps < 0.0f;
+  const float eps_abs = is_sigmoid ? -eps : eps;
   const float mean = __fmul_rn(sq, 1.0f / 128.0f);
-  const float rstd = rsqrtf(__fadd_rn(mean, eps));
-  const float y0 = __fmul_rn(__fmul_rn(__fmul_rn(x0, rstd), w0),
-                             z0 / __fadd_rn(1.0f, expf(-z0)));
-  const float y1 = __fmul_rn(__fmul_rn(__fmul_rn(x1, rstd), w1),
-                             z1 / __fadd_rn(1.0f, expf(-z1)));
-  const float y2 = __fmul_rn(__fmul_rn(__fmul_rn(x2, rstd), w2),
-                             z2 / __fadd_rn(1.0f, expf(-z2)));
-  const float y3 = __fmul_rn(__fmul_rn(__fmul_rn(x3, rstd), w3),
-                             z3 / __fadd_rn(1.0f, expf(-z3)));
+  const float rstd = rsqrtf(__fadd_rn(mean, eps_abs));
+  const float g0 = (is_sigmoid ? 1.0f : z0) / __fadd_rn(1.0f, expf(-z0));
+  const float g1 = (is_sigmoid ? 1.0f : z1) / __fadd_rn(1.0f, expf(-z1));
+  const float g2 = (is_sigmoid ? 1.0f : z2) / __fadd_rn(1.0f, expf(-z2));
+  const float g3 = (is_sigmoid ? 1.0f : z3) / __fadd_rn(1.0f, expf(-z3));
+  const float y0 = __fmul_rn(__fmul_rn(__fmul_rn(x0, rstd), w0), g0);
+  const float y1 = __fmul_rn(__fmul_rn(__fmul_rn(x1, rstd), w1), g1);
+  const float y2 = __fmul_rn(__fmul_rn(__fmul_rn(x2, rstd), w2), g2);
+  const float y3 = __fmul_rn(__fmul_rn(__fmul_rn(x3, rstd), w3), g3);
   const half2 o01 = __floats2half2_rn(y0, y1);
   const half2 o23 = __floats2half2_rn(y2, y3);
   uint2 ov;

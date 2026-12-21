@@ -173,3 +173,70 @@ def test_q27fuse_vllm035_gdnv_and_smallrows_hooks() -> None:
     )
     assert 'not getattr(self, "_q27_v", False)' in gdn_src
     assert "self.verification_update(" in gdn_src
+
+
+def test_fast_small_topk_topp_matches_full_sort() -> None:
+    import torch
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+    torch.manual_seed(42)
+    B, V = 6, 4096
+    logits = torch.randn(B, V, dtype=torch.float32)
+    k = torch.tensor([20, 5, 20, 1, 12, 20], dtype=torch.int32)
+    p = torch.tensor([0.95, 0.9, 1.0, 0.8, 0.5, 0.95], dtype=torch.float32)
+
+    ref = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    fast = apply_top_k_top_p_pytorch(logits.clone(), k, p, max_top_k=20)
+    assert torch.equal(torch.isfinite(ref), torch.isfinite(fast))
+    mask = torch.isfinite(ref)
+    assert torch.allclose(ref[mask], fast[mask], atol=0.0, rtol=0.0)
+
+
+def test_neuromance_parity_wave2_contracts() -> None:
+    # 1. CPU pinning & Tokio thread cap
+    gw = _read("engine/vllm/v1/worker/gpu_worker.py")
+    assert "sched_setaffinity" in gw and "VLLM_V41_PIN_CORES" in gw
+    core = _read("engine/vllm/v1/engine/core.py")
+    assert "sched_setaffinity" in core and "VLLM_V41_PIN_ENGINE" in core
+    rt = _read("engine/rust/src/server/src/runtime.rs")
+    assert "DEFAULT_MAX_REQUEST_WORKER_THREADS: usize = 4;" in rt
+
+    # 2. P2P top-1 + Mamba checkpoint toggle + split_mtp block floor + RingAPC hold_reply_window
+    lp = _read("engine/vllm/model_executor/layers/logits_processor.py")
+    assert "def _maybe_custom_top1_argmax" in lp
+    assert "_try_custom_ar_topk_gather" in lp
+    mamba_abs = _read("engine/vllm/model_executor/layers/mamba/abstract.py")
+    assert "VLLM_MAMBA_DISABLE_PREFILL_CHECKPOINTS" in mamba_abs
+    sched = _read("engine/vllm/v1/core/sched/scheduler.py")
+    assert "self.need_mamba_block_aligned_split" in sched
+    stkm = _read("engine/vllm/v1/core/single_type_kv_cache_manager.py")
+    assert "self.hold_reply_window" in stkm
+
+    # 3. Q4S PLE layer 1 replicated + UVA embed + pack_mode=3 + GDN sigmoid
+    q4m = _read("engine/vllm/models/qwen4_exp/nvidia/model.py")
+    assert "self.ple is not None" in q4m
+    assert "_sm70_uva_host_weight_ptr_gpu" in q4m
+    q4hc = _read("engine/vllm/models/qwen4_exp/nvidia/hyperconnection.py")
+    assert "hc_p2p_unpack_gather_weights_h2048_1hop" in q4hc
+    q4mtp = _read("engine/vllm/models/qwen4_exp/nvidia/mtp.py")
+    assert "prefer_local_argmax_reduction" in q4mtp and "def get_top_tokens" in q4mtp
+
+    # 4. Q27 DirectPush context flag + TS-QJL2 profile_only guard + CoW copy hook
+    q27p = _read("packages/q27fuse/q27fuse/patch.py")
+    assert "allow_attn_dp" in q27p
+    q27ts = _read("packages/q27fuse/q27fuse/ts_qjl2.py")
+    assert "_capture_mem_samples" in q27ts
+
+    # 5. Inkling CoW copy hook + zero-sync repeat_interleave + neuromance-kv D=128 fix
+    ink_cu = _read("packages/inkling-v100/inkling_v100/csrc/attn_rel_ts_qjl2.cu")
+    assert "ts_qjl2_copy_blocks" in ink_cu
+    ink_mod = _read("packages/inkling-v100/inkling_v100/model.py")
+    assert "def process_weights_after_loading" in ink_mod and "def get_top_tokens" in ink_mod
+    rh = _read("packages/neuromance-kv/neuromance_kv/refine_hooks.py")
+    assert "ts_qjl2_global_enabled" in rh and "2688" in rh
+
+    # 6. Core engine TurboQuant Volta wire-up & FlashAttnV100 layouts
+    tq = _read("engine/vllm/v1/attention/backends/turboquant_attn.py")
+    assert "flash_attn_turboquant_decode_paged" in tq
+    fa = _read("engine/vllm/v1/attention/backends/flash_attn_v100.py")
+    assert "def supported_kv_cache_layouts" in fa

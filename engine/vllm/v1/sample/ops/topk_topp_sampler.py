@@ -212,6 +212,8 @@ def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
+    *,
+    max_top_k: int | None = None,
 ) -> torch.Tensor:
     """Apply top-k and/or top-p masking to logits."""
     if p is None and k is None:
@@ -229,7 +231,9 @@ def apply_top_k_top_p(
         return apply_top_k_top_p_cpu(logits, k, p)
 
     is_cpu = current_platform.is_cpu()
-    return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=is_cpu)
+    return apply_top_k_top_p_pytorch(
+        logits, k, p, allow_cpu_sync=is_cpu, max_top_k=max_top_k
+    )
 
 
 def apply_top_k_top_p_pytorch(
@@ -237,11 +241,16 @@ def apply_top_k_top_p_pytorch(
     k: torch.Tensor | None,
     p: torch.Tensor | None,
     allow_cpu_sync: bool = False,
+    *,
+    max_top_k: int | None = None,
 ) -> torch.Tensor:
     """Apply top-k and top-p masks to the logits.
 
     If a top-p is used, this function will sort the logits tensor,
-    which can be slow for large batches.
+    which can be slow for large batches. When ``max_top_k`` is known and small
+    (``<= 1024`` and strictly smaller than ``vocab_size``), select top-``max_top_k``
+    first so we never run a full-vocab sort on platforms without Triton top-k/p
+    (e.g. Volta SM70).
 
     The logits tensor may be updated in-place.
     """
@@ -252,6 +261,35 @@ def apply_top_k_top_p_pytorch(
         if allow_cpu_sync:
             # Avoid sorting vocab for top-k only case.
             return apply_top_k_only(logits, k)
+
+    vocab_size = logits.shape[-1]
+    if (
+        k is not None
+        and max_top_k is not None
+        and 0 < max_top_k <= 1024
+        and max_top_k < vocab_size
+    ):
+        # Fast O(V) top-k pre-filter (avoids 200K-vocab FP32 full sort on SM70).
+        top_vals, top_idx = torch.topk(
+            logits, k=max_top_k, dim=-1, largest=True, sorted=True
+        )
+        # Apply per-row top-k cutoff within [0..max_top_k).
+        ranks = torch.arange(max_top_k, device=logits.device, dtype=torch.int64)
+        top_k_mask = ranks.unsqueeze(0) >= k.to(torch.int64).unsqueeze(1)
+        top_vals = top_vals.masked_fill(top_k_mask, -float("inf"))
+
+        if p is not None:
+            # Flip to ascending so cumsum <= 1 - p matches full-sort top-p exactly.
+            vals_asc = top_vals.flip(-1)
+            probs_asc = vals_asc.softmax(dim=-1)
+            probs_sum = torch.cumsum(probs_asc, dim=-1, out=probs_asc)
+            top_p_mask = probs_sum <= 1.0 - p.unsqueeze(dim=1)
+            top_p_mask[:, -1] = False
+            vals_asc.masked_fill_(top_p_mask, -float("inf"))
+            top_vals = vals_asc.flip(-1)
+
+        logits.fill_(-float("inf"))
+        return logits.scatter_(dim=-1, index=top_idx, src=top_vals)
 
     logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
 

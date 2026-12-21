@@ -1003,16 +1003,24 @@ def _install_runner_hook() -> bool:
     @functools.wraps(orig_capture_model)
     def _wrapped_capture_model(self: Any, *args: Any, **kwargs: Any) -> int:
         # Ensure EP4 GGUF route & prefill scratch buffers cover our largest breakable bucket
-        # BEFORE FULL decode graphs capture their persistent pointers.
+        # BEFORE FULL decode graphs capture their persistent pointers (GGUF quant only; never
+        # during memory profiling runs).
         try:
-            hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
-            if is_q4s_config(hf_cfg):
-                max_b = max(parse_bucket_sizes(), default=0)
-                if max_b > 0:
-                    from . import ep4_moe_gguf as _ep4_gguf
+            if not kwargs.get("profile_only", False):
+                mc = getattr(self.vllm_config, "model_config", None)
+                hf_cfg = getattr(mc, "hf_config", None)
+                model_path_str = str(getattr(mc, "model", "") or "").lower()
+                is_gguf = (
+                    str(getattr(mc, "quantization", "") or "").lower() == "gguf"
+                    or model_path_str.endswith(".gguf")
+                )
+                if is_q4s_config(hf_cfg) and is_gguf:
+                    max_b = max(parse_bucket_sizes(), default=0)
+                    if max_b > 0:
+                        from . import ep4_moe_gguf as _ep4_gguf
 
-                    _ep4_gguf.preallocate_ep4_route_scratch(self.device, max_tokens=max_b)
-                    _ep4_gguf.preallocate_ep4_gguf_prefill_scratch(self.device, max_tokens=max_b)
+                        _ep4_gguf.preallocate_ep4_route_scratch(self.device, max_tokens=max_b)
+                        _ep4_gguf.preallocate_ep4_gguf_prefill_scratch(self.device, max_tokens=max_b)
         except Exception:
             pass
         res = orig_capture_model(self, *args, **kwargs)
@@ -1100,8 +1108,6 @@ def install() -> None:
         return
     _INSTALLED = True
     if breakable_cg_enabled():
-        max_b = max(parse_bucket_sizes(), default=0)
-        if max_b > 0:
-            os.environ.setdefault("Q4S_EP4_GGUF_PREALLOC_TOKENS", str(max_b))
+        os.environ.setdefault("Q4S_EP4_GGUF_PREALLOC_TOKENS", "512")
     _install_blocking_copy_event()
     _install_runner_hook()

@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256)
 k_extract_inputs(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ seq_lens,
-    const int32_t* __restrict__ idx_mapping,
+    const void* __restrict__ idx_mapping,
     const void* __restrict__ positions,
     const __half* __restrict__ last_hidden_states,
     const int32_t* __restrict__ num_sampled,
@@ -148,7 +148,8 @@ k_extract_inputs(
     int32_t* __restrict__ req_slots,
     int num_reqs,
     int b_pad,
-    int max_model_len) {
+    int max_model_len,
+    int idx64) {
   const int b = blockIdx.x;
   const int tid = threadIdx.x;
   if (b >= b_pad) return;
@@ -156,7 +157,9 @@ k_extract_inputs(
   __shared__ int s_row;
   if (tid == 0) {
     if (b < num_reqs) {
-      const int rslot = idx_mapping[b];
+      const int rslot = idx64
+          ? (int)reinterpret_cast<const int64_t*>(idx_mapping)[b]
+          : reinterpret_cast<const int32_t*>(idx_mapping)[b];
       const int q_start = query_start_loc[b];
       const int q_end = query_start_loc[b + 1];
       const int n_rej = num_rejected[b];
@@ -2247,8 +2250,12 @@ void extract_inputs(
     int64_t b_pad,
     int64_t max_model_len) {
   if (b_pad <= 0) return;
+  TORCH_CHECK(idx_mapping.scalar_type() == torch::kInt32 ||
+                  idx_mapping.scalar_type() == torch::kInt64,
+              "extract_inputs: idx_mapping must be int32 or int64");
   const at::cuda::CUDAGuard guard(anchor_tok.device());
   auto stream = at::cuda::getCurrentCUDAStream();
+  const int idx64 = (idx_mapping.scalar_type() == torch::kInt64) ? 1 : 0;
   const bool pos64 = (positions.scalar_type() == torch::kInt64);
   const bool ls64 = (last_sampled.scalar_type() == torch::kInt64);
   const bool np64 = (next_prefill_tokens.scalar_type() == torch::kInt64);
@@ -2257,7 +2264,7 @@ void extract_inputs(
   k_extract_inputs<P, L, N><<<(int)b_pad, 256, 0, stream>>>( \
       query_start_loc.data_ptr<int32_t>(), \
       seq_lens.data_ptr<int32_t>(), \
-      idx_mapping.data_ptr<int32_t>(), \
+      idx_mapping.data_ptr(), \
       positions.data_ptr(), \
       reinterpret_cast<const __half*>(last_hidden_states.data_ptr<at::Half>()), \
       num_sampled.data_ptr<int32_t>(), \
@@ -2269,7 +2276,7 @@ void extract_inputs(
       anchor_pos.data_ptr<int32_t>(), \
       reinterpret_cast<__half*>(prev_hidden.data_ptr<at::Half>()), \
       req_slots.data_ptr<int32_t>(), \
-      (int)num_reqs, (int)b_pad, (int)max_model_len)
+      (int)num_reqs, (int)b_pad, (int)max_model_len, idx64)
   switch (mask) {
     case 0: LAUNCH_EXT(false, false, false); break;
     case 1: LAUNCH_EXT(false, false, true);  break;

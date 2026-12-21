@@ -585,7 +585,19 @@ class Scheduler(SchedulerInterface):
         )
         self._split_mtp_phase_pure = _can_split_phase_pure and (
             _cfg_split_mtp is True
-            or (_cfg_split_mtp is None and vllm_config.model_config.is_hybrid)
+            or (
+                _cfg_split_mtp is None
+                and vllm_config.model_config.is_hybrid
+                and "qwen4_exp"
+                in str(
+                    getattr(
+                        getattr(vllm_config.model_config, "hf_text_config", None),
+                        "model_type",
+                        "",
+                    )
+                    or ""
+                ).lower()
+            )
         )
         self._split_mtp_decode_steps_due = 0
         self._split_mtp_prefill_burst_tokens = 0
@@ -595,16 +607,21 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.split_mtp_prefill_cap,
             self.max_num_scheduled_tokens,
         )
-        _mtype = str(
-            getattr(
-                getattr(vllm_config.model_config, "hf_text_config", None),
-                "model_type",
-                "",
-            )
-            or ""
-        ).lower()
+        # Preserve the block-aligned floor whenever Mamba block-aligned splitting
+        # is active so concurrent_prefill_cap never drops below block_size and
+        # starves >=16K prefills (fixes Q27 C=8 collapse when split_mtp is on).
         self._split_mtp_preserve_block_floor = (
-            not vllm_config.model_config.is_hybrid or "qwen4_exp" in _mtype
+            not vllm_config.model_config.is_hybrid
+            or self.need_mamba_block_aligned_split
+            or "qwen4_exp"
+            in str(
+                getattr(
+                    getattr(vllm_config.model_config, "hf_text_config", None),
+                    "model_type",
+                    "",
+                )
+                or ""
+            ).lower()
         )
         self._balanced_prefill_chunks = os.environ.get(
             "VLLM_BALANCED_PREFILL_CHUNKS", "0"

@@ -428,10 +428,10 @@ class CudaPlatformBase(Platform):
         sc = getattr(vllm_config, "scheduler_config", None)
         max_batched = int(getattr(sc, "max_num_batched_tokens", 0) or 0)
         if max_batched >= 8192:
-            return int(0.20 * (1 << 30))
+            return int(0.14 * (1 << 30))
         if max_batched >= 4096:
-            return int(0.15 * (1 << 30))
-        return int(0.10 * (1 << 30))
+            return int(0.11 * (1 << 30))
+        return int(0.08 * (1 << 30))
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -640,8 +640,8 @@ class CudaPlatformBase(Platform):
         else:
             return [
                 AttentionBackendEnum.FLASH_ATTN,
-                AttentionBackendEnum.TORCH_SDPA,
                 AttentionBackendEnum.TRITON_ATTN,
+                AttentionBackendEnum.TORCH_SDPA,
                 AttentionBackendEnum.FLASHINFER,
             ]
 

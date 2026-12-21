@@ -195,6 +195,8 @@ def _ensure_exact_pool(owner_mod, k_cache: torch.Tensor, max_num_seqs: int = 64)
     n_tot = n_sink + n_rec
     owner_mod._k6v4_n_sink_slots = n_sink
     owner_mod._k6v4_n_rec_slots = n_rec
+    owner_mod._k6v4_num_blocks = num_blocks
+    owner_mod._k6v4_tiles_per_blk = page // TILE
     owner_mod._k6v4_exact_map = torch.full((total_sub,), -1, dtype=torch.int32, device=dev)
     owner_mod._k6v4_exact_owner = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
     owner_mod._k6v4_exact_sig = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
@@ -241,6 +243,63 @@ def _install_prealloc():
 
     M.capture = capture
     M._q27_k6v4_prealloc = True
+
+
+def _install_copy_blocks_hook():
+    """Invalidate ExactVPool exact_map tiles on PartialPrefixCache CoW block copy (prevents stale exact_sig hits)."""
+    try:
+        from vllm.v1.worker import utils as _wu
+    except Exception:  # noqa: BLE001
+        return
+    reg_fn = getattr(_wu, "register_kv_cache_block_copy_hook", None)
+    if not callable(reg_fn) or getattr(_wu, "_q27_k6v4_v035_copy_registered", False):
+        return
+
+    def _invalidate_v035_k6v4_cow(copies, num_blocks: int, storage_ptrs=None) -> None:
+        if not copies or not _ACTIVE_OWNERS:
+            return
+        by_ratio: dict[int, list[int]] = {}
+        for owner in _ACTIVE_OWNERS:
+            em = owner._k6v4_exact_map
+            tpb = int(getattr(owner, "_k6v4_tiles_per_blk", 0))
+            nblks = int(getattr(owner, "_k6v4_num_blocks", 0))
+            if em is None or tpb <= 0 or nblks <= 0:
+                continue
+            if storage_ptrs is not None:
+                kv_raw = getattr(owner.attn, "kv_cache", None)
+                kv_t = kv_raw[0] if isinstance(kv_raw, (list, tuple)) and kv_raw else kv_raw
+                if isinstance(kv_t, torch.Tensor) and kv_t.numel() > 0:
+                    if kv_t.untyped_storage().data_ptr() not in storage_ptrs:
+                        continue
+            ratio = (nblks // num_blocks) if (num_blocks > 0 and nblks % num_blocks == 0) else 1
+            dst_blks = by_ratio.get(ratio)
+            if dst_blks is None:
+                dst_blks = []
+                for item in copies:
+                    s_blk = int(getattr(item, "src_block_id", item[0]))
+                    d_blk = int(getattr(item, "dst_block_id", item[1]))
+                    if d_blk < 0 or s_blk == d_blk:
+                        continue
+                    for r in range(ratio):
+                        dp = d_blk * ratio + r
+                        if dp < nblks:
+                            dst_blks.append(dp)
+                by_ratio[ratio] = dst_blks
+            if not dst_blks:
+                continue
+            if len(dst_blks) <= 8:
+                for dp in dst_blks:
+                    em[dp * tpb : (dp + 1) * tpb].fill_(-1)
+            else:
+                idx = torch.tensor(
+                    [dp * tpb + t for dp in dst_blks for t in range(tpb)],
+                    dtype=torch.int64,
+                    device=em.device,
+                )
+                em.index_fill_(0, idx, -1)
+
+    reg_fn(_invalidate_v035_k6v4_cow)
+    _wu._q27_k6v4_v035_copy_registered = True
 
 
 def _tag_aot_cache(tag: str) -> None:
@@ -320,6 +379,8 @@ def _install_hybrid_block_sizing(mtp_on: bool) -> None:
                 draft_mc.get_head_size = orig_draft_hs
         if cc.block_size and (cc.block_size % TILE) != 0:
             cc.block_size = ((cc.block_size + TILE - 1) // TILE) * TILE
+            if getattr(cc, "mamba_page_size_padded", None) is not None:
+                cc.mamba_page_size_padded = cc.block_size * 2 * HALF_B
         mbs = getattr(cc, "mamba_block_size", None)
         if isinstance(mbs, int) and mbs > 0 and cc.block_size and (mbs % cc.block_size) != 0:
             cc.mamba_block_size = ((mbs + cc.block_size - 1) // cc.block_size) * cc.block_size
@@ -456,19 +517,32 @@ def _make_k6v4_impl_forward(owner_mod):
                     use_route_a = True
                     Q = max_q
                 else:
-                    qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
-                    if qsl_cpu is not None and len(qsl_cpu) == B_bt + 1:
-                        qlens = qsl_cpu[1:] - qsl_cpu[:-1]
-                        if bool(torch.all(qlens == max_q).item()):
+                    uni = getattr(attn_metadata, "is_uniform_qlen", None)
+                    if uni is None:
+                        uni = getattr(attn_metadata, "_q27_is_uniform_qlen", None)
+                    if uni is not None:
+                        if uni:
                             use_route_a = True
                             Q = max_q
                     else:
-                        qsl = attn_metadata.query_start_loc
-                        if len(qsl) == B_bt + 1:
-                            qlens = qsl[1:] - qsl[:-1]
-                            if bool(torch.all(qlens == max_q).item()):
-                                use_route_a = True
-                                Q = max_q
+                        qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+                        if qsl_cpu is not None and len(qsl_cpu) == B_bt + 1:
+                            qlens = qsl_cpu[1:] - qsl_cpu[:-1]
+                            uni = bool(torch.all(qlens == max_q).item())
+                        else:
+                            qsl = attn_metadata.query_start_loc
+                            uni = (
+                                bool(torch.all((qsl[1:] - qsl[:-1]) == max_q).item())
+                                if len(qsl) == B_bt + 1
+                                else False
+                            )
+                        try:
+                            attn_metadata._q27_is_uniform_qlen = uni
+                        except (AttributeError, TypeError):
+                            pass
+                        if uni:
+                            use_route_a = True
+                            Q = max_q
 
         # ---- Route A: 2-Kernel Fused Decode & MTP Verify (Zero Allocations Inside Capture!) ----
         if use_route_a:
@@ -512,19 +586,48 @@ def _make_k6v4_impl_forward(owner_mod):
             return output
 
         # ---- Route B: Cold / Warm / Chunked Prefill ----
-        has_prefix = _kv_layout.has_prefix_context(attn_metadata)
+        has_prefix = getattr(attn_metadata, "has_prefix_context_bool", None)
+        if has_prefix is None:
+            has_prefix = getattr(attn_metadata, "_q27_has_prefix", None)
+            if has_prefix is None:
+                has_prefix = _kv_layout.has_prefix_context(attn_metadata)
+                try:
+                    attn_metadata._q27_has_prefix = has_prefix
+                except (AttributeError, TypeError):
+                    pass
         num_actual = min(int(attn_metadata.num_actual_tokens), N)
         qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
-        qsl = qsl_cpu if qsl_cpu is not None else attn_metadata.query_start_loc.cpu()
-        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl, num_actual)
+        if qsl_cpu is None:
+            qsl_cpu = getattr(attn_metadata, "_q27_qsl_cpu", None)
+            if qsl_cpu is None:
+                qsl_cpu = attn_metadata.query_start_loc.cpu()
+                try:
+                    attn_metadata._q27_qsl_cpu = qsl_cpu
+                except (AttributeError, TypeError):
+                    pass
+        qsl = _kv_layout.normalize_query_start_loc_for_available_tokens(qsl_cpu, num_actual)
         num_seqs = len(qsl) - 1
 
-        # Exact GPU seq_lens (never rely on seq_lens_cpu, which may be an upper bound under async spec!)
         seq_lens_gpu = attn_metadata.seq_lens[:num_seqs].contiguous() if num_seqs > 0 else attn_metadata.seq_lens[:0]
+
+        def _get_seq_lens_cpu():
+            _meta_sl = getattr(attn_metadata, "seq_lens_cpu", None)
+            if _meta_sl is not None and _meta_sl.numel() >= num_seqs:
+                return _meta_sl[:num_seqs]
+            _cached_sl = getattr(attn_metadata, "_q27_seq_lens_cpu", None)
+            if _cached_sl is not None and _cached_sl.numel() >= num_seqs:
+                return _cached_sl[:num_seqs]
+            _sl = seq_lens_gpu.cpu()
+            try:
+                attn_metadata._q27_seq_lens_cpu = _sl
+            except (AttributeError, TypeError):
+                pass
+            return _sl
+
         seq_lens_auth = None
         tok_seq_lens = None
         if recent > 0 and em is not None and num_seqs > 0:
-            seq_lens_auth = seq_lens_gpu.cpu()
+            seq_lens_auth = _get_seq_lens_cpu()
             q_lens_cpu = qsl[1:] - qsl[:-1]
             tsl = torch.repeat_interleave(seq_lens_auth.to(torch.int32), q_lens_cpu.to(torch.int64))
             if tsl.numel() < N:
@@ -670,9 +773,7 @@ def _make_k6v4_impl_forward(owner_mod):
 
         # B2.2: Prefill sequences (q_len > 8) via rotated-space gather_dequant + FA2-d256 + unrot_gate
         if pf_seqs:
-            # Always read authoritative device seq_lens (under async spec decode, attn_metadata.seq_lens_cpu
-            # is an upper bound; slicing k_all/v_all with an upper bound exposes uninitialized NaNs!)
-            seq_lens_cpu = seq_lens_auth if seq_lens_auth is not None else seq_lens_gpu.cpu()
+            seq_lens_cpu = seq_lens_auth if seq_lens_auth is not None else _get_seq_lens_cpu()
             P = len(pf_seqs)
             pb0 = pf_seqs[0][0]
             if pf_seqs[-1][0] - pb0 == P - 1:
@@ -702,7 +803,13 @@ def _make_k6v4_impl_forward(owner_mod):
                 )
 
                 try_fa2 = getattr(_dense_prefill, "try_sm70_fa2_d256_prefill", None)
-                uni_cu = getattr(_dense_prefill, "uniform_cu_seqlens", None)
+                cu_pairs_gpu = None
+                if try_fa2 is not None:
+                    cu_pairs_cpu = torch.zeros((P, 2, 2), dtype=torch.int32)
+                    for p_i, (_, qs, qe) in enumerate(pf_seqs):
+                        cu_pairs_cpu[p_i, 0, 1] = qe - qs
+                        cu_pairs_cpu[p_i, 1, 1] = int(pf_cu_kv_cpu[p_i + 1].item()) - int(pf_cu_kv_cpu[p_i].item())
+                    cu_pairs_gpu = cu_pairs_cpu.to(dev, non_blocking=True)
                 flash_attn_func = None
 
                 for p_i, (_, qs, qe) in enumerate(pf_seqs):
@@ -726,16 +833,13 @@ def _make_k6v4_impl_forward(owner_mod):
                     out_pf_buf = out_pf if out_pf_direct else torch.empty_like(q_pf)
 
                     fa_out = None
-                    if try_fa2 is not None and uni_cu is not None and q_len >= 64:
-                        cu_q_1, cu_k_1 = uni_cu(
-                            q_pf, batch_size=1, query_len=q_len, kv_len=kv_len
-                        )
+                    if try_fa2 is not None and q_len >= 64:
                         fa_out = try_fa2(
                             q_pf.unsqueeze(0),
                             k_all[ks:ke].unsqueeze(0),
                             v_all[ks:ke].unsqueeze(0),
-                            cu_seqlens_q=cu_q_1,
-                            cu_seqlens_k=cu_k_1,
+                            cu_seqlens_q=cu_pairs_gpu[p_i, 0],
+                            cu_seqlens_k=cu_pairs_gpu[p_i, 1],
                             max_seqlen_q=q_len,
                             max_seqlen_k=kv_len,
                             softmax_scale=scale,
@@ -840,6 +944,8 @@ def apply() -> None:
         self._k6v4_exact_cursors = None
         self._k6v4_n_sink_slots = 0
         self._k6v4_n_rec_slots = 0
+        self._k6v4_num_blocks = 0
+        self._k6v4_tiles_per_blk = 0
 
         _ACTIVE_OWNERS.append(self)
 
@@ -920,6 +1026,7 @@ def apply() -> None:
     Qwen3NextAttention.forward = forward
     Qwen3NextAttention._q27_k6v4_patched = True
     _install_prealloc()
+    _install_copy_blocks_hook()
     log.warning(
         "q27fuse.k6v4: patched Qwen3NextAttention (336 B/tok, sinks=%d, recent=%d, mtp=%s)",
         sinks, recent, mtp_on,

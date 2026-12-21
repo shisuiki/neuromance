@@ -143,6 +143,24 @@ class UvaBufferPool:
         return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
 
 
+def _sm70_uva_dev_mirror_enabled() -> bool:
+    import os
+
+    raw = os.environ.get("NEUROMANCE_SM70_UVA_DEV_MIRROR", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    try:
+        return bool(
+            is_uva_available()
+            and getattr(current_platform, "is_volta_device", lambda: False)()
+            and torch.cuda.is_available()
+        )
+    except Exception:
+        return False
+
+
 class UvaBackedTensor:
     def __init__(
         self,
@@ -158,9 +176,31 @@ class UvaBackedTensor:
 
         # Buffers for concurrency
         self.pool = UvaBufferPool(size, dtype, max_concurrency)
-        self.gpu = self.pool.copy_to_uva(self.np)
+        self._dev_buf: torch.Tensor | None = None
+        self._dev_shadow: np.ndarray | None = None
+        self._neuromance_dev_mirror: bool = False
+        if _sm70_uva_dev_mirror_enabled() and self.cpu.nbytes <= (4 << 20):
+            # Mirror small metadata tables into HBM2 on Volta so MRv2 Triton
+            # kernels do not issue PCIe UVA reads on every decode step.
+            self._dev_buf = torch.zeros(size, dtype=dtype, device="cuda")
+            self._dev_shadow = self.np.copy()
+            self._neuromance_dev_mirror = True
+            self.gpu = self._dev_buf
+        else:
+            self.gpu = self.pool.copy_to_uva(self.np)
 
     def copy_to_uva(self, n: int | None = None) -> torch.Tensor:
+        if self._dev_buf is not None:
+            src = self.np[:n] if n is not None else self.np
+            shadow = self._dev_shadow[:n] if n is not None else self._dev_shadow
+            if shadow is None or not np.array_equal(src, shadow):
+                uva = self.pool.copy_to_uva(src)
+                dst = self._dev_buf[:n] if n is not None else self._dev_buf
+                dst.copy_(uva, non_blocking=True)
+                if shadow is not None:
+                    np.copyto(shadow, src)
+            self.gpu = self._dev_buf[:n] if n is not None else self._dev_buf
+            return self.gpu
         # CPU-to-CPU copy
         self.gpu = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
         return self.gpu

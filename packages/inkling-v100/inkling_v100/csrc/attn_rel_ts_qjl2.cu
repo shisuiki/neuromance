@@ -3054,6 +3054,42 @@ k_ink_ts_host_refine_gather_apply(
   }
 }
 
+// =================================================================================================
+// Op 5: k_ts_qjl2_copy_blocks - PartialPrefixCache CoW mirror for the SINGLE Tier-2 host_slab + Tier-1 hot invalidation
+// =================================================================================================
+__global__ void __launch_bounds__(256)
+k_ts_qjl2_copy_blocks(
+    uint8_t* __restrict__ host_slab,
+    int sub_bytes_host,
+    int* __restrict__ hot_map,
+    int* __restrict__ hot_owner,
+    uint64_t* __restrict__ hot_sig,
+    const int* __restrict__ src_blks,
+    const int* __restrict__ dst_blks,
+    int sub_per_blk, int num_blocks) {
+  const int pair_idx = (int)blockIdx.x / sub_per_blk;
+  const int sub_in_blk = (int)blockIdx.x - pair_idx * sub_per_blk;
+  const int src_b = src_blks[pair_idx];
+  const int dst_b = dst_blks[pair_idx];
+  if (src_b < 0 || dst_b < 0 || src_b >= num_blocks || dst_b >= num_blocks || src_b == dst_b) return;
+  const int src_sub = src_b * sub_per_blk + sub_in_blk;
+  const int dst_sub = dst_b * sub_per_blk + sub_in_blk;
+  const int tid = threadIdx.x;
+
+  const uint4* src_p = reinterpret_cast<const uint4*>(host_slab + (int64_t)src_sub * sub_bytes_host);
+  uint4* dst_p = reinterpret_cast<uint4*>(host_slab + (int64_t)dst_sub * sub_bytes_host);
+  const int n_u4 = sub_bytes_host >> 4;
+  for (int i = tid; i < n_u4; i += 256) {
+    dst_p[i] = src_p[i];
+  }
+  if (tid == 0) {
+    const int old_s = atomicExch(&hot_map[dst_sub], -1);
+    if (old_s >= 0 && atomicCAS(&hot_owner[old_s], dst_sub, -1) == dst_sub) {
+      hot_sig[old_s] = 0ULL;
+    }
+  }
+}
+
 }  // namespace
 
 #define DISPATCH_HOST_KV(KP, VP, CALL)                                                  \
@@ -3582,11 +3618,43 @@ void dfly2_ts_qjl2_ctx_attn_forward(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_ts_qjl2_ctx_attn_forward: launch failed");
 }
 
+void ts_qjl2_copy_blocks(
+    torch::Tensor host_slab, torch::Tensor hot_map, torch::Tensor hot_owner, torch::Tensor hot_sig,
+    torch::Tensor src_blks, torch::Tensor dst_blks,
+    int64_t sub_per_blk, int64_t num_blocks,
+    int64_t sub_bytes_host = SUB_BYTES) {
+  const int64_t n_pairs = src_blks.numel();
+  if (n_pairs <= 0 || sub_per_blk <= 0 || num_blocks <= 0) return;
+  TORCH_CHECK(src_blks.is_cuda() && dst_blks.is_cuda() &&
+                  src_blks.is_contiguous() && dst_blks.is_contiguous() &&
+                  src_blks.dtype() == torch::kInt32 && dst_blks.dtype() == torch::kInt32 &&
+                  src_blks.numel() == dst_blks.numel(),
+              "ts_qjl2_copy_blocks: src_blks/dst_blks must be contiguous CUDA int32 tensors of equal length");
+  TORCH_CHECK(sub_bytes_host > 0 && (sub_bytes_host % 16) == 0,
+              "ts_qjl2_copy_blocks: sub_bytes_host must be a positive multiple of 16");
+  const at::cuda::CUDAGuard guard(hot_map.device());
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const int64_t grid = n_pairs * sub_per_blk;
+  k_ts_qjl2_copy_blocks<<<(unsigned)grid, 256, 0, st>>>(
+      host_slab.data_ptr<uint8_t>(), (int)sub_bytes_host,
+      hot_map.data_ptr<int>(), hot_owner.data_ptr<int>(),
+      reinterpret_cast<uint64_t*>(hot_sig.data_ptr<int64_t>()),
+      src_blks.data_ptr<int>(), dst_blks.data_ptr<int>(),
+      (int)sub_per_blk, (int)num_blocks);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "ts_qjl2_copy_blocks: launch failed");
+}
+
 #undef DISPATCH_HOST_KV
 #undef DISPATCH_HOST_UNIFIED
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_mapped_pinned_u8", &alloc_mapped_pinned_u8, "Allocate zero-copy mapped pinned host RAM slab");
+  m.def("ts_qjl2_copy_blocks", &ts_qjl2_copy_blocks,
+        "PartialPrefixCache CoW mirror for the single Tier-2 host_slab + Tier-1 hot invalidation",
+        pybind11::arg("host_slab"), pybind11::arg("hot_map"), pybind11::arg("hot_owner"), pybind11::arg("hot_sig"),
+        pybind11::arg("src_blks"), pybind11::arg("dst_blks"),
+        pybind11::arg("sub_per_blk"), pybind11::arg("num_blocks"),
+        pybind11::arg("sub_bytes_host") = SUB_BYTES);
   m.def("ts_qjl2_scatter_write", &ts_qjl2_scatter_write,
         "Scatter-write Tier-0 VRAM index + unified Host-Slab (K6V4/INT8/FP16) + Tier-1 write-through",
         pybind11::arg("k_in"), pybind11::arg("v_in"),

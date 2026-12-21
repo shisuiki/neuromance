@@ -157,16 +157,14 @@ def dflash_context_fc(
     params_dtype: torch.dtype | None = None,
 ) -> LinearBase:
     """The context projection `fc` (concatenated target aux states -> draft
-    hidden). Every TP rank holds the same rows, so on ROCm with TP > 1 an
-    unquantized fc is column-parallel: each rank loads and computes its slice of
-    the output features, which are all-gathered. A quantized fc stays
-    replicated, as its weight blocks need not align with the TP slices."""
+    hidden). Every TP rank holds the same rows, so when TP > 1 and the
+    per-rank output width is 32-aligned, shard `fc` column-parallel with
+    `gather_output=True` to reduce weight VRAM and prefill workspace."""
     tp_size = get_tensor_model_parallel_world_size()
     if (
-        current_platform.is_rocm()
-        and quant_config is None
-        and tp_size > 1
+        tp_size > 1
         and output_size % tp_size == 0
+        and (output_size // tp_size) % 32 == 0
     ):
         return ColumnParallelLinear(
             input_size,

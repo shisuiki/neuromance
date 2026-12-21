@@ -45,6 +45,17 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 
 
+def _is_gguf_model(model: str | None) -> bool:
+    if not model:
+        return False
+    try:
+        from vllm.transformers_utils.gguf_utils import is_gguf
+
+        return is_gguf(model)
+    except ImportError:
+        return str(model).endswith(".gguf")
+
+
 def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     """Get load config for the speculative draft model."""
     speculative_config = vllm_config.speculative_config
@@ -52,28 +63,53 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
         speculative_config is not None
         and speculative_config.draft_load_config is not None
     ):
-        return speculative_config.draft_load_config
+        draft_load_config = speculative_config.draft_load_config
+        extra = draft_load_config.model_loader_extra_config
+        if isinstance(extra, dict) and "multimodal_safetensors" in extra:
+            extra = {k: v for k, v in extra.items() if k != "multimodal_safetensors"}
+            return replace(draft_load_config, model_loader_extra_config=extra)
+        return draft_load_config
     load_config = vllm_config.load_config
-    if load_config is None or load_config.load_format not in (
-        "ipc_cache",
-        "model_share",
-    ):
+    if load_config is None:
         return load_config
-    kwargs = (
-        # Route the draft to the daemon's draft group.
-        {
-            "model_loader_extra_config": {
-                **load_config.model_loader_extra_config,
-                "is_draft": True,
+
+    extra = dict(load_config.model_loader_extra_config or {})
+    stripped_mm = extra.pop("multimodal_safetensors", None) is not None
+
+    if load_config.load_format in ("ipc_cache", "model_share"):
+        kwargs = (
+            # Route the draft to the daemon's draft group.
+            {
+                "model_loader_extra_config": {
+                    **extra,
+                    "is_draft": True,
+                }
             }
-        }
-        if load_config.load_format == "ipc_cache"
-        and is_draft_model_cacheable(speculative_config)
-        # No daemon draft group for this method; load from disk instead of
-        # hitting the target daemon with a mismatching fingerprint.
-        else {"load_format": "auto", "model_loader_extra_config": {}}
+            if load_config.load_format == "ipc_cache"
+            and is_draft_model_cacheable(speculative_config)
+            # No daemon draft group for this method; load from disk instead of
+            # hitting the target daemon with a mismatching fingerprint.
+            else {"load_format": "auto", "model_loader_extra_config": {}}
+        )
+        return replace(load_config, **kwargs)
+
+    draft_model = (
+        speculative_config.draft_model_config.model
+        if speculative_config is not None
+        and speculative_config.draft_model_config is not None
+        else None
     )
-    return replace(load_config, **kwargs)
+    if load_config.load_format == "gguf" and not _is_gguf_model(draft_model):
+        return replace(
+            load_config,
+            load_format="auto",
+            model_loader_extra_config=extra,
+        )
+
+    if stripped_mm:
+        return replace(load_config, model_loader_extra_config=extra)
+
+    return load_config
 
 
 @instrument(span_name="Initialize model")

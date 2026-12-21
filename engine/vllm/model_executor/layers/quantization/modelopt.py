@@ -864,7 +864,9 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        from vllm.platforms.sm70_marlin import is_sm70_marlin_enabled
+
+        return 70 if is_sm70_marlin_enabled() else 75
 
     @classmethod
     def override_quantization_method(

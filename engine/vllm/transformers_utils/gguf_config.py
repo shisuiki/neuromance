@@ -22,7 +22,167 @@ _ARCHITECTURES = {
     "qwen35": ("qwen3_5_text", "Qwen3_5ForCausalLM"),
     "qwen35moe": ("qwen3_5_moe_text", "Qwen3_5MoeForCausalLM"),
     "qwen4exp": ("qwen4_exp_text", "Qwen4ExpForCausalLM"),
+    "muse-glimmer": ("muse_glimmer_text", "MuseGlimmerForCausalLM"),
 }
+
+
+def _muse_glimmer_config(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Build a MuseGlimmerTextConfig dict from GGUF header metadata."""
+    arch = "muse-glimmer"
+
+    def required(key: str):
+        full_key = f"{arch}.{key}"
+        if full_key not in metadata:
+            raise ValueError(f"Missing required GGUF metadata: {full_key}")
+        return metadata[full_key]
+
+    def positive(key: str) -> int:
+        value = required(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"GGUF {arch}.{key} must be a positive integer")
+        return value
+
+    def optional(key: str, default=None):
+        return metadata.get(f"{arch}.{key}", default)
+
+    hidden = positive("embedding_length")
+    heads = positive("attention.head_count")
+    head_dim = optional("attention.key_length")
+    if head_dim is None:
+        head_dim, remainder = divmod(hidden, heads)
+        if remainder:
+            raise ValueError("GGUF embedding_length is not divisible by head_count")
+    if isinstance(head_dim, bool) or not isinstance(head_dim, int) or head_dim <= 0:
+        raise ValueError("GGUF attention.key_length must be a positive integer")
+
+    nextn = optional("nextn_predict_layers", 0)
+    layers = positive("block_count") - nextn
+    if layers <= 0:
+        raise ValueError("GGUF contains no backbone layers (MTP-only checkpoint)")
+
+    tokens = metadata.get("tokenizer.ggml.tokens")
+    vocab_size = optional("vocab_size", len(tokens) if tokens is not None else None)
+    if not isinstance(vocab_size, int) or vocab_size <= 0:
+        raise ValueError("GGUF requires vocab_size or tokenizer.ggml.tokens")
+
+    rope: dict[str, Any] = {
+        "rope_type": "default",
+        "rope_theta": float(optional("rope.freq_base", 500000.0)),
+    }
+    scaling = optional("rope.scaling.type", "none")
+    if scaling not in ("none", "linear", "yarn"):
+        raise ValueError(
+            f"GGUF RoPE scaling {scaling!r} needs an explicit --hf-config-path"
+        )
+    if scaling != "none":
+        rope.update(rope_type=scaling, factor=required("rope.scaling.factor"))
+        if (original := optional("rope.scaling.original_context_length")) is not None:
+            rope["original_max_position_embeddings"] = original
+    rotary_dim = optional("rope.dimension_count", head_dim)
+    rope["partial_rotary_factor"] = rotary_dim / head_dim
+
+    sliding_window = optional(
+        "attention.sliding_window", optional("sliding_window", 2048)
+    )
+    pattern = optional(
+        "attention.sliding_window_pattern", optional("sliding_window_pattern", 4)
+    )
+    if isinstance(pattern, (list, tuple)):
+        if len(pattern) not in (layers, layers + nextn):
+            raise ValueError(
+                "GGUF sliding_window_pattern length does not match block_count"
+            )
+        layer_types = [
+            entry
+            if isinstance(entry, str)
+            else ("sliding_attention" if bool(entry) else "full_attention")
+            for entry in pattern[:layers]
+        ]
+    elif isinstance(pattern, int) and not isinstance(pattern, bool) and pattern > 0:
+        layer_types = [
+            "full_attention" if (i + 1) % pattern == 0 else "sliding_attention"
+            for i in range(layers)
+        ]
+    else:
+        raise ValueError(f"Invalid Muse-Glimmer sliding_window_pattern: {pattern!r}")
+
+    rope_theta = float(rope["rope_theta"])
+    layer_rope_theta = [
+        rope_theta if lt == "sliding_attention" else 0.0 for lt in layer_types
+    ]
+
+    output_multiplier = float(
+        optional(
+            "logit_scale",
+            optional("output_multiplier", 0.1961161345243454),
+        )
+    )
+    softcap_raw = optional(
+        "final_logit_softcapping", optional("final_logit_softcap", 20.0)
+    )
+    final_logit_softcapping = (
+        float(softcap_raw)
+        if softcap_raw is not None and float(softcap_raw) > 0.0
+        else None
+    )
+
+    config: dict[str, Any] = {
+        "model_type": "muse_glimmer_text",
+        "architectures": ["MuseGlimmerForCausalLM"],
+        "hidden_size": hidden,
+        "intermediate_size": positive("feed_forward_length"),
+        "num_hidden_layers": layers,
+        "num_attention_heads": heads,
+        "num_key_value_heads": optional("attention.head_count_kv", heads),
+        "head_dim": head_dim,
+        "max_position_embeddings": positive("context_length"),
+        "vocab_size": vocab_size,
+        "rms_norm_eps": float(required("attention.layer_norm_rms_epsilon")),
+        "post_norm_eps": float(
+            optional("attention.post_norm_eps", optional("post_norm_eps", 1e-8))
+        ),
+        "qk_scale_factor": float(
+            optional("attention.qk_scale_factor", optional("qk_scale_factor", 3.87))
+        ),
+        "output_multiplier": output_multiplier,
+        "final_logit_softcapping": final_logit_softcapping,
+        "sliding_window": sliding_window,
+        "layer_types": layer_types,
+        "layer_rope_theta": layer_rope_theta,
+        "rope_theta": rope_theta,
+        "rope_parameters": rope,
+        "partial_rotary_factor": rotary_dim / head_dim,
+        "hidden_activation": "silu",
+        "hidden_act": "silu",
+        "torch_dtype": "float16",
+        "tie_word_embeddings": False,
+        "gguf_architecture": arch,
+        "num_nextn_predict_layers": nextn,
+    }
+    for key in ("bos", "eos", "padding"):
+        token_id = metadata.get(f"tokenizer.ggml.{key}_token_id")
+        if token_id is not None:
+            config[f"{'pad' if key == 'padding' else key}_token_id"] = token_id
+    return config
+
+
+_CUSTOM_CONFIG_BUILDERS = {
+    "muse-glimmer": _muse_glimmer_config,
+}
+
+
+def _register_fallback_configs() -> None:
+    try:
+        from vllm.transformers_utils.configs.muse_glimmer import (
+            register_muse_glimmer_configs,
+        )
+    except ImportError:
+        return
+
+    register_muse_glimmer_configs()
+
+
+_register_fallback_configs()
 
 
 class _MetadataReader(FastFieldsReader):
@@ -50,6 +210,8 @@ def gguf_config_dict(metadata: dict[str, Any]) -> dict[str, Any]:
             f"No native GGUF config adapter for architecture {arch!r}. "
             "Provide --hf-config-path with an explicit model config."
         )
+    if arch in _CUSTOM_CONFIG_BUILDERS:
+        return _CUSTOM_CONFIG_BUILDERS[arch](metadata)
     model_type, implementation = _ARCHITECTURES[arch]
 
     def required(key: str):
@@ -255,6 +417,15 @@ def gguf_config_from_metadata(metadata: dict[str, Any]) -> PretrainedConfig:
         from transformers import Qwen4ExpTextConfig
 
         return Qwen4ExpTextConfig(**config_dict)
+    if model_type == "muse_glimmer_text":
+        try:
+            from transformers import MuseGlimmerTextConfig
+        except ImportError:
+            from vllm.transformers_utils.configs.muse_glimmer import (
+                MuseGlimmerTextConfig,
+            )
+
+        return MuseGlimmerTextConfig(**config_dict)
     return AutoConfig.for_model(model_type, **config_dict)
 
 

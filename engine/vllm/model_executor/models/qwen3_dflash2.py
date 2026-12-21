@@ -344,7 +344,12 @@ def _dflash2_score_edges_kernel(
         other=0.0,
     )
     weighted = predecessors.to(tl.float32) * hidden[None, :].to(tl.float32)
-    edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
+    if successors.dtype == tl.float16:
+        edges = tl.dot(
+            weighted, tl.trans(successors.to(tl.float32)), input_precision="ieee"
+        )
+    else:
+        edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
     tl.store(
         output_ptr + (position * TOP_K + k[:, None]) * TOP_K + k[None, :],
         unary[None, :].to(tl.float32) + edges.to(tl.float32),
@@ -459,8 +464,9 @@ def _score_edges_reference(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
+    weighted = predecessors.float() * hidden.float()[:, :, None]
     return unary_logits.float()[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
+        "blpr,blcr->blpc", weighted, successors.float()
     )
 
 

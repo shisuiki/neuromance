@@ -33,6 +33,7 @@ adapter/projection stack.
 
 import bisect
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from itertools import islice
@@ -42,7 +43,17 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
+from transformers import BatchFeature
+
+try:
+    from transformers import MuseGlimmerConfig
+except ImportError:
+    from vllm.transformers_utils.configs.muse_glimmer import MuseGlimmerConfig
+
+try:
+    from transformers import MuseGlimmerProcessor
+except ImportError:
+    MuseGlimmerProcessor = None  # type: ignore[misc, assignment]
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -68,6 +79,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.vision_affine import VisionAffineLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -119,7 +131,145 @@ def _text_config(config):
 
 
 def _muse_glimmer_has_vision(config) -> bool:
-    return hasattr(config, "vision_config")
+    return hasattr(config, "vision_config") and config.vision_config is not None
+
+
+def _get_video_compression_ratio(config) -> int:
+    vision_config = getattr(config, "vision_config", config)
+    ratio = getattr(
+        vision_config,
+        "video_compression_ratio",
+        getattr(config, "video_compression_ratio", 1),
+    )
+    return int(ratio) if ratio else 1
+
+
+def _build_muse_glimmer_mapper(*, split_vision_qkv: bool = False) -> WeightsMapper:
+    stacked: dict[str, tuple[str, Any]]
+    if split_vision_qkv:
+        # Keep quantized vision attention Q/K/V projections split while still
+        # merging language-model `.self_attn.{q,k,v}_proj` into `.qkv_proj`.
+        stacked = {
+            ".self_attn.q_proj": (".self_attn.qkv_proj", "q"),
+            ".self_attn.k_proj": (".self_attn.qkv_proj", "k"),
+            ".self_attn.v_proj": (".self_attn.qkv_proj", "v"),
+            ".gate_proj": (".gate_up_proj", 0),
+            ".up_proj": (".gate_up_proj", 1),
+        }
+    else:
+        stacked = {
+            ".q_proj": (".qkv_proj", "q"),
+            ".k_proj": (".qkv_proj", "k"),
+            ".v_proj": (".qkv_proj", "v"),
+            ".gate_proj": (".gate_up_proj", 0),
+            ".up_proj": (".gate_up_proj", 1),
+        }
+    return WeightsMapper(
+        orig_to_new_substr={
+            "vision_tower.patch_embedder.position_embedding_table.weight": (
+                "vision_tower.positional_embedding_vlm"
+            ),
+            "vision_tower.patch_embedder.patch_embedding.": (
+                "vision_tower.conv1_linear."
+            ),
+            "vision_tower.layers.": "vision_tower.transformer.",
+            "vision_adapter.fc1.": "vision_adapter.c_fc.",
+            "vision_adapter.fc2.": "vision_adapter.c_proj.",
+            ".norm1.": ".ln_1.",
+            ".norm2.": ".ln_2.",
+            ".attn.proj.": ".attn.o_proj.",
+            ".attn.out_proj.": ".attn.o_proj.",
+            ".mlp.fc1.": ".mlp.c_fc.",
+            ".mlp.fc2.": ".mlp.c_proj.",
+            ".self_attn.gate_proj": ".self_attn.output_gate_proj",
+        },
+        orig_to_new_prefix={
+            "model.rotary_emb.": None,
+            "model.language_model.": "model.",
+            "language_model.": "model.",
+            "model.vision_tower.": "vision_encoder.",
+            "vision_tower.": "vision_encoder.",
+            "model.vision_encoder.": "vision_encoder.",
+            "model.vision_adapter.": "vision_adapter.",
+            "model.vision_projection.": "vision_projection.",
+            "model.perception_emb_norm.": "perception_emb_norm.",
+        },
+        orig_to_new_stacked=stacked,
+    )
+
+
+def _inspect_quantized_vision_shard(
+    vllm_config: VllmConfig,
+) -> dict[str, tuple[str | None, bool, int]] | None:
+    """Lazily inspect `multimodal_safetensors` header keys to detect native
+    INT4/INT8 quantized vision modules without reading tensor payloads."""
+    load_config = getattr(vllm_config, "load_config", None)
+    extra = getattr(load_config, "model_loader_extra_config", None) or {}
+    mm_path = extra.get("multimodal_safetensors")
+    if (
+        not isinstance(mm_path, str)
+        or not mm_path.endswith(".safetensors")
+        or not os.path.isfile(mm_path)
+    ):
+        return None
+
+    from safetensors import safe_open
+
+    mapper = _build_muse_glimmer_mapper(split_vision_qkv=True)
+    vision_prefixes = ("vision_encoder.", "vision_adapter.", "vision_projection.")
+    mapped_dtypes: dict[str, str] = {}
+    mapped_shapes: dict[str, list[int]] = {}
+    with safe_open(mm_path, framework="pt", device="cpu") as reader:
+        for raw_key in reader.keys():
+            mapped = mapper.map_name(raw_key)
+            if mapped is None or not mapped.startswith(vision_prefixes):
+                continue
+            tensor_slice = reader.get_slice(raw_key)
+            mapped_dtypes[mapped] = tensor_slice.get_dtype()
+            mapped_shapes[mapped] = list(tensor_slice.get_shape())
+
+    has_quant = any(
+        key.endswith(".weight_packed")
+        or (key.endswith(".weight") and dtype == "I8")
+        for key, dtype in mapped_dtypes.items()
+    )
+    if not has_quant:
+        return None
+
+    modules: set[str] = set()
+    for key in mapped_dtypes:
+        for suffix in (".weight_packed", ".weight", ".weight_scale", ".weight_min", ".bias"):
+            if key.endswith(suffix):
+                modules.add(key.removesuffix(suffix))
+                break
+
+    info: dict[str, tuple[str | None, bool, int]] = {}
+    for mod in modules:
+        has_bias = f"{mod}.bias" in mapped_dtypes
+        if f"{mod}.weight_packed" in mapped_dtypes:
+            packed_shape = mapped_shapes[f"{mod}.weight_packed"]
+            scale_shape = mapped_shapes.get(f"{mod}.weight_scale")
+            group_size = (
+                (packed_shape[1] * 2) // scale_shape[1]
+                if scale_shape is not None and len(scale_shape) >= 2 and scale_shape[1] > 0
+                else 32
+            )
+            info[mod] = ("int4_affine", has_bias, group_size)
+        elif (
+            mapped_dtypes.get(f"{mod}.weight") == "I8"
+            and f"{mod}.weight_scale" in mapped_dtypes
+        ):
+            weight_shape = mapped_shapes[f"{mod}.weight"]
+            scale_shape = mapped_shapes[f"{mod}.weight_scale"]
+            group_size = (
+                weight_shape[1] // scale_shape[1]
+                if len(scale_shape) >= 2 and scale_shape[1] > 0
+                else 32
+            )
+            info[mod] = ("int8_symmetric", has_bias, group_size)
+        else:
+            info[mod] = (None, has_bias, 32)
+    return info
 
 
 def _has_size_hint(overrides: ImageDummyOptions | VideoDummyOptions | None) -> bool:
@@ -191,8 +341,10 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
     def get_default_tok_params(self) -> TokenizeParams:
         return super().get_default_tok_params().with_kwargs(add_special_tokens=False)
 
-    def get_hf_processor(self, **kwargs: object) -> MuseGlimmerProcessor:
-        return self.ctx.get_hf_processor(MuseGlimmerProcessor, **kwargs)
+    def get_hf_processor(self, **kwargs: object):
+        if MuseGlimmerProcessor is not None:
+            return self.ctx.get_hf_processor(MuseGlimmerProcessor, **kwargs)
+        return self.ctx.get_hf_processor(**kwargs)
 
     def get_mm_max_tokens_per_item(
         self,
@@ -361,9 +513,13 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
             video_kwargs,
             video_options,
         )
+        video_compression = _get_video_compression_ratio(self.info.get_hf_config())
+        video_pool_factor = 2 if video_compression == 4 else 1
         video_size = _get_canvas_with_most_tokens(
             tokens_per_group,
-            int(video_kwargs["patch_size"]) * int(video_kwargs["merge_size"]),
+            int(video_kwargs["patch_size"])
+            * int(video_kwargs["merge_size"])
+            * video_pool_factor,
             video_options,
             int(video_kwargs["max_video_frame_tokens"]),
         )
@@ -451,7 +607,10 @@ class MuseGlimmerMultiModalProcessor(
             grid_thw = out_mm_kwargs["video"][item_idx]["video_grid_thw"].data
             assert isinstance(grid_thw, torch.Tensor)
             num_groups = int(grid_thw[0])
-            tokens_per_group = int(grid_thw[1:].prod()) // merge_length
+            video_compression = 4 if _get_video_compression_ratio(config) == 4 else 1
+            tokens_per_group = int(grid_thw[1:].prod()) // (
+                merge_length * video_compression
+            )
 
             video_processor = processor.video_processor
             temporal_patch_size = int(video_processor.temporal_patch_size)
@@ -495,6 +654,8 @@ class MuseGlimmerVisionAttention(nn.Module):
         hidden_size: int,
         num_heads: int,
         prefix: str = "",
+        quantized_vision: bool = False,
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None = None,
     ) -> None:
         super().__init__()
         if hidden_size % num_heads:
@@ -507,23 +668,75 @@ class MuseGlimmerVisionAttention(nn.Module):
             1 if self.use_data_parallel else get_tensor_model_parallel_world_size()
         )
         self.num_heads = divide(num_heads, self.tp_size)
+        self.use_quantized_qkv = quantized_vision
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size=hidden_size,
-            head_size=self.head_dim,
-            total_num_heads=num_heads,
-            total_num_kv_heads=num_heads,
-            bias=True,
-            prefix=f"{prefix}.qkv_proj",
-            disable_tp=self.use_data_parallel,
-        )
-        self.o_proj = RowParallelLinear(
-            input_size=hidden_size,
-            output_size=hidden_size,
-            bias=True,
-            prefix=f"{prefix}.o_proj",
-            disable_tp=self.use_data_parallel,
-        )
+        if quantized_vision:
+            col_tp_dim = None if self.use_data_parallel else 0
+            row_tp_dim = None if self.use_data_parallel else 1
+
+            def _make_proj(
+                name: str,
+                default_scheme: Literal["int4_affine", "int8_symmetric"],
+                tp_dim: int | None,
+            ) -> nn.Module:
+                full_prefix = f"{prefix}.{name}"
+                scheme: str | None
+                if vision_quant_info is not None and full_prefix in vision_quant_info:
+                    scheme, has_bias, group_size = vision_quant_info[full_prefix]
+                else:
+                    scheme, has_bias, group_size = default_scheme, True, 32
+                if scheme in ("int4_affine", "int8_symmetric"):
+                    return VisionAffineLinear(
+                        hidden_size,
+                        hidden_size,
+                        scheme,  # type: ignore[arg-type]
+                        bias=has_bias,
+                        group_size=group_size,
+                        tp_dim=tp_dim,
+                        prefix=full_prefix,
+                    )
+                if tp_dim == 0:
+                    return ColumnParallelLinear(
+                        hidden_size,
+                        hidden_size,
+                        bias=has_bias,
+                        gather_output=False,
+                        prefix=full_prefix,
+                        return_bias=False,
+                        disable_tp=self.use_data_parallel,
+                    )
+                if tp_dim == 1:
+                    return RowParallelLinear(
+                        hidden_size,
+                        hidden_size,
+                        bias=has_bias,
+                        prefix=full_prefix,
+                        return_bias=False,
+                        disable_tp=self.use_data_parallel,
+                    )
+                return nn.Linear(hidden_size, hidden_size, bias=has_bias)
+
+            self.q_proj = _make_proj("q_proj", "int4_affine", col_tp_dim)
+            self.k_proj = _make_proj("k_proj", "int4_affine", col_tp_dim)
+            self.v_proj = _make_proj("v_proj", "int8_symmetric", col_tp_dim)
+            self.o_proj = _make_proj("o_proj", "int4_affine", row_tp_dim)
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size=hidden_size,
+                head_size=self.head_dim,
+                total_num_heads=num_heads,
+                total_num_kv_heads=num_heads,
+                bias=True,
+                prefix=f"{prefix}.qkv_proj",
+                disable_tp=self.use_data_parallel,
+            )
+            self.o_proj = RowParallelLinear(
+                input_size=hidden_size,
+                output_size=hidden_size,
+                bias=True,
+                prefix=f"{prefix}.o_proj",
+                disable_tp=self.use_data_parallel,
+            )
         self.attn = MMEncoderAttention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -545,14 +758,26 @@ class MuseGlimmerVisionAttention(nn.Module):
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        qkv = qkv.view(
-            hidden_states.shape[0],
-            3,
-            self.num_heads,
-            self.head_dim,
-        )
-        query, key, value = qkv.unbind(1)
+        if self.use_quantized_qkv:
+            num_tokens = hidden_states.shape[0]
+            query = self.q_proj(hidden_states).view(
+                num_tokens, self.num_heads, self.head_dim
+            )
+            key = self.k_proj(hidden_states).view(
+                num_tokens, self.num_heads, self.head_dim
+            )
+            value = self.v_proj(hidden_states).view(
+                num_tokens, self.num_heads, self.head_dim
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            qkv = qkv.view(
+                hidden_states.shape[0],
+                3,
+                self.num_heads,
+                self.head_dim,
+            )
+            query, key, value = qkv.unbind(1)
         query, key = self.apply_rotary_emb(
             torch.stack([query, key]).contiguous(),
             rotary_pos_emb_cos,
@@ -571,18 +796,122 @@ class MuseGlimmerVisionAttention(nn.Module):
             sequence_lengths=sequence_lengths,
         )
         output = output.reshape(hidden_states.shape[0], -1)
+        if self.use_quantized_qkv:
+            return self.o_proj(output)
         output, _ = self.o_proj(output)
         return output
 
 
 class MuseGlimmerVisionMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        prefix: str = "",
+        quantized_vision: bool = False,
+        use_data_parallel: bool = False,
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None = None,
+    ) -> None:
         super().__init__()
-        self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=True)
-        self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
+        if quantized_vision:
+            fc_prefix = f"{prefix}.c_fc"
+            proj_prefix = f"{prefix}.c_proj"
+            if vision_quant_info is not None and fc_prefix in vision_quant_info:
+                fc_scheme, fc_bias, fc_gs = vision_quant_info[fc_prefix]
+            else:
+                fc_scheme, fc_bias, fc_gs = "int4_affine", True, 32
+            if vision_quant_info is not None and proj_prefix in vision_quant_info:
+                proj_scheme, proj_bias, proj_gs = vision_quant_info[proj_prefix]
+            else:
+                proj_scheme, proj_bias, proj_gs = "int8_symmetric", True, 32
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.c_proj(F.gelu(self.c_fc(hidden_states)))
+            tp_size = (
+                1 if use_data_parallel else get_tensor_model_parallel_world_size()
+            )
+            can_tp = (
+                not use_data_parallel
+                and tp_size > 1
+                and intermediate_size % tp_size == 0
+                and (intermediate_size // tp_size) % proj_gs == 0
+            )
+            fc_tp_dim = 0 if can_tp else None
+            proj_tp_dim = 1 if can_tp else None
+
+            if fc_scheme in ("int4_affine", "int8_symmetric"):
+                self.c_fc: nn.Module = VisionAffineLinear(
+                    hidden_size,
+                    intermediate_size,
+                    fc_scheme,  # type: ignore[arg-type]
+                    bias=fc_bias,
+                    group_size=fc_gs,
+                    tp_dim=fc_tp_dim,
+                    prefix=fc_prefix,
+                )
+            elif fc_tp_dim == 0:
+                self.c_fc = ColumnParallelLinear(
+                    hidden_size,
+                    intermediate_size,
+                    bias=fc_bias,
+                    gather_output=False,
+                    prefix=fc_prefix,
+                    return_bias=False,
+                    disable_tp=use_data_parallel,
+                )
+            else:
+                self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=fc_bias)
+
+            if proj_scheme in ("int4_affine", "int8_symmetric"):
+                self.c_proj: nn.Module = VisionAffineLinear(
+                    intermediate_size,
+                    hidden_size,
+                    proj_scheme,  # type: ignore[arg-type]
+                    bias=proj_bias,
+                    group_size=proj_gs,
+                    tp_dim=proj_tp_dim,
+                    prefix=proj_prefix,
+                )
+            elif proj_tp_dim == 1:
+                self.c_proj = RowParallelLinear(
+                    intermediate_size,
+                    hidden_size,
+                    bias=proj_bias,
+                    prefix=proj_prefix,
+                    return_bias=False,
+                    disable_tp=use_data_parallel,
+                )
+            else:
+                self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=proj_bias)
+        else:
+            self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=True)
+            self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
+
+    def forward(
+        self, hidden_states: torch.Tensor, *, fp32_compute: bool = False
+    ) -> torch.Tensor:
+        if not fp32_compute:
+            return self.c_proj(F.gelu(self.c_fc(hidden_states)))
+
+        x = hidden_states.float()
+        if isinstance(self.c_fc, VisionAffineLinear):
+            mid = self.c_fc(x, compute_dtype=torch.float32)
+        elif isinstance(self.c_fc, nn.Linear):
+            mid = F.linear(
+                x,
+                self.c_fc.weight.float(),
+                self.c_fc.bias.float() if self.c_fc.bias is not None else None,
+            )
+        else:
+            mid = self.c_fc(hidden_states).float()
+        mid = F.gelu(mid)
+        if isinstance(self.c_proj, VisionAffineLinear):
+            return self.c_proj(mid, compute_dtype=torch.float32)
+        if isinstance(self.c_proj, nn.Linear):
+            return F.linear(
+                mid,
+                self.c_proj.weight.float(),
+                self.c_proj.bias.float() if self.c_proj.bias is not None else None,
+            )
+        return self.c_proj(mid.to(hidden_states.dtype)).float()
 
 
 class MuseGlimmerVisionBlock(nn.Module):
@@ -592,6 +921,8 @@ class MuseGlimmerVisionBlock(nn.Module):
         num_heads: int,
         intermediate_size: int,
         prefix: str = "",
+        quantized_vision: bool = False,
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None = None,
     ) -> None:
         super().__init__()
         self.ln_1 = nn.LayerNorm(hidden_size)
@@ -599,9 +930,18 @@ class MuseGlimmerVisionBlock(nn.Module):
             hidden_size,
             num_heads,
             prefix=f"{prefix}.attn",
+            quantized_vision=quantized_vision,
+            vision_quant_info=vision_quant_info,
         )
         self.ln_2 = nn.LayerNorm(hidden_size)
-        self.mlp = MuseGlimmerVisionMLP(hidden_size, intermediate_size)
+        self.mlp = MuseGlimmerVisionMLP(
+            hidden_size,
+            intermediate_size,
+            prefix=f"{prefix}.mlp",
+            quantized_vision=quantized_vision,
+            use_data_parallel=self.attn.use_data_parallel,
+            vision_quant_info=vision_quant_info,
+        )
 
     def forward(
         self,
@@ -611,26 +951,72 @@ class MuseGlimmerVisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
+        *,
+        fp32_residual: bool = False,
     ) -> torch.Tensor:
         batch_size, seq_len, hidden_size = hidden_states.shape
         flattened = hidden_states.view(batch_size * seq_len, hidden_size)
-        flattened = flattened + self.attn(
-            self.ln_1(flattened),
+        if not fp32_residual:
+            flattened = flattened + self.attn(
+                self.ln_1(flattened),
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                cu_seqlens,
+                max_seqlen,
+                sequence_lengths,
+            )
+            flattened = flattened + self.mlp(self.ln_2(flattened))
+            return flattened.view(batch_size, seq_len, hidden_size)
+
+        # Final ViT layers can exceed FP16 max (65504, e.g. ~2e5 in layer 49
+        # before ln_post re-normalizes). Keep attention in native FP16 for
+        # TRITON_ATTN compatibility while accumulating residual & MLP in FP32.
+        attn_dtype = self.ln_1.weight.dtype
+        resid = flattened.float()
+        h1 = F.layer_norm(
+            resid,
+            (hidden_size,),
+            self.ln_1.weight.float(),
+            self.ln_1.bias.float() if self.ln_1.bias is not None else None,
+            self.ln_1.eps,
+        ).to(attn_dtype)
+        attn_out = self.attn(
+            h1,
             rotary_pos_emb_cos,
             rotary_pos_emb_sin,
             cu_seqlens,
             max_seqlen,
             sequence_lengths,
         )
-        flattened = flattened + self.mlp(self.ln_2(flattened))
-        return flattened.view(batch_size, seq_len, hidden_size)
+        resid = resid + attn_out.float()
+        h2 = F.layer_norm(
+            resid,
+            (hidden_size,),
+            self.ln_2.weight.float(),
+            self.ln_2.bias.float() if self.ln_2.bias is not None else None,
+            self.ln_2.eps,
+        )
+        resid = resid + self.mlp(h2, fp32_compute=True)
+        return resid.view(batch_size, seq_len, hidden_size)
 
 
 class MuseGlimmerVisionEncoder(nn.Module):
-    def __init__(self, config: MuseGlimmerConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        config: MuseGlimmerConfig,
+        prefix: str = "",
+        quantized_vision: bool = False,
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None = None,
+    ) -> None:
         super().__init__()
+        outer_config = config
         out_hidden_size = config.out_hidden_size
         config = config.vision_config
+        self.config = config
+        self._outer_use_ij_pos_encoding = getattr(
+            outer_config, "use_ij_pos_encoding", False
+        )
+        self.video_compression_ratio = _get_video_compression_ratio(outer_config)
         hidden_size = config.hidden_size
         patch_dim = config.patch_temporal * 3 * config.patch_size**2
         self.hidden_size = hidden_size
@@ -660,6 +1046,8 @@ class MuseGlimmerVisionEncoder(nn.Module):
                     config.num_attention_heads,
                     config.intermediate_size,
                     prefix=f"{prefix}.transformer.{layer_idx}",
+                    quantized_vision=quantized_vision,
+                    vision_quant_info=vision_quant_info,
                 )
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -700,9 +1088,12 @@ class MuseGlimmerVisionEncoder(nn.Module):
     def _get_pos_emb_layout(
         self, grid_height: int, grid_width: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        grid_height, grid_width = grid_width, grid_height
+        # Muse-Glimmer 1.0 sampled the position grid with `meshgrid(..., indexing="xy")`,
+        # swapping height and width; Muse-Glimmer 1.5 fixes this with `use_ij_pos_encoding=True`.
+        if not getattr(
+            self.config, "use_ij_pos_encoding", self._outer_use_ij_pos_encoding
+        ):
+            grid_height, grid_width = grid_width, grid_height
         h_grid = (np.arange(grid_height, dtype=np.float32) + np.float32(0.5)) * (
             np.float32(self.pos_emb_height / grid_height)
         ) - np.float32(0.5)
@@ -846,13 +1237,18 @@ class MuseGlimmerVisionEncoder(nn.Module):
         return cu_seqlens, max_seqlen, sequence_lengths
 
     def forward(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+        is_video: bool = False,
     ) -> torch.Tensor:
         device = self.conv1_linear.weight.device
         dtype = self.conv1_linear.weight.dtype
         has_sparse_layers = any(
             layer_type != "full_attention" for layer_type in self.layer_types
         )
+        apply_video_pool = is_video and self.video_compression_ratio == 4
+        pool_factor = 2 if apply_video_pool else 1
 
         # Each temporal group of an image or video is encoded independently
         grids = [
@@ -875,18 +1271,23 @@ class MuseGlimmerVisionEncoder(nn.Module):
         window_orders: list[np.ndarray] = []
         sparse_seq_lens: list[int] = []
         offset = 0
+        shuffle_offset = 0
         for grid in grids:
             grid_height, grid_width = grid
-            if grid_height % self.merge_size or grid_width % self.merge_size:
+            required_div = self.merge_size * pool_factor
+            if grid_height % required_div or grid_width % required_div:
                 raise ValueError(
-                    "MuseGlimmer vision grid must be divisible by the merge size"
+                    "MuseGlimmer vision grid must be divisible by "
+                    f"merge_size * pool_factor ({required_div})"
                 )
+            out_height = grid_height // pool_factor
+            out_width = grid_width // pool_factor
             if grid not in layouts:
                 rows, cols = np.divmod(np.arange(grid_height * grid_width), grid_width)
                 layouts[grid] = (
                     rows + 1,
                     cols + 1,
-                    self._get_pixel_shuffle_order(grid_height, grid_width),
+                    self._get_pixel_shuffle_order(out_height, out_width),
                     self._get_sparse_permutation(grid_height, grid_width)
                     if has_sparse_layers
                     else None,
@@ -894,12 +1295,13 @@ class MuseGlimmerVisionEncoder(nn.Module):
             height, width, shuffle_order, sparse_layout = layouts[grid]
             heights.append(height)
             widths.append(width)
-            shuffle_orders.append(offset + shuffle_order)
+            shuffle_orders.append(shuffle_offset + shuffle_order)
             if sparse_layout is not None:
                 window_order, seq_lens = sparse_layout
                 window_orders.append(offset + window_order)
                 sparse_seq_lens.extend(seq_lens)
             offset += grid_height * grid_width
+            shuffle_offset += out_height * out_width
 
         pixel_values = pixel_values.to(device=device, dtype=dtype)
         # Per group: one matmul over the whole call is not bit-identical on all GPUs.
@@ -941,7 +1343,14 @@ class MuseGlimmerVisionEncoder(nn.Module):
             if sparse_seq_lens
             else None
         )
-        for layer_type, block in zip(self.layer_types, self.transformer):
+        fp32_tail_start = (
+            max(0, len(self.transformer) - 2)
+            if dtype == torch.float16
+            else len(self.transformer)
+        )
+        for layer_idx, (layer_type, block) in enumerate(
+            zip(self.layer_types, self.transformer)
+        ):
             attention_metadata = (
                 global_attention_metadata
                 if layer_type == "full_attention"
@@ -954,12 +1363,40 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 rotary_pos_emb_cos,
                 rotary_pos_emb_sin,
                 *attention_metadata,
+                fp32_residual=(layer_idx >= fp32_tail_start),
             )
 
         hidden_states = hidden_states.squeeze(0)
         if inverse is not None:
             hidden_states = hidden_states[inverse]
-        hidden_states = self.ln_post(hidden_states)
+        if hidden_states.dtype != dtype:
+            hidden_states = F.layer_norm(
+                hidden_states.float(),
+                (self.hidden_size,),
+                self.ln_post.weight.float(),
+                self.ln_post.bias.float() if self.ln_post.bias is not None else None,
+                self.ln_post.eps,
+            ).to(dtype)
+        else:
+            hidden_states = self.ln_post(hidden_states)
+        if apply_video_pool:
+            pooled_groups = [
+                group_hs.view(
+                    grid_height // 2,
+                    2,
+                    grid_width // 2,
+                    2,
+                    self.hidden_size,
+                )
+                .float()
+                .mean(dim=(1, 3))
+                .to(hidden_states.dtype)
+                .reshape(-1, self.hidden_size)
+                for group_hs, (grid_height, grid_width) in zip(
+                    hidden_states.split(global_seq_lens), grids
+                )
+            ]
+            hidden_states = torch.cat(pooled_groups, dim=0)
         return self._pixel_shuffle_downsample(
             hidden_states,
             async_tensor_h2d(np.concatenate(shuffle_orders), device=device),
@@ -967,14 +1404,47 @@ class MuseGlimmerVisionEncoder(nn.Module):
 
 
 class MuseGlimmerVisionAdapter(nn.Module):
-    def __init__(self, config: MuseGlimmerConfig) -> None:
+    def __init__(
+        self,
+        config: MuseGlimmerConfig,
+        prefix: str = "vision_adapter",
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None = None,
+    ) -> None:
         super().__init__()
-        self.c_fc = nn.Linear(
-            config.out_hidden_size, config.projector_hidden_size, bias=False
+        self.c_fc = self._make_linear(
+            config.out_hidden_size,
+            config.projector_hidden_size,
+            f"{prefix}.c_fc",
+            vision_quant_info,
         )
-        self.c_proj = nn.Linear(
-            config.projector_hidden_size, config.projector_hidden_size, bias=False
+        self.c_proj = self._make_linear(
+            config.projector_hidden_size,
+            config.projector_hidden_size,
+            f"{prefix}.c_proj",
+            vision_quant_info,
         )
+
+    @staticmethod
+    def _make_linear(
+        in_features: int,
+        out_features: int,
+        full_prefix: str,
+        vision_quant_info: Mapping[str, tuple[str | None, bool, int]] | None,
+    ) -> nn.Module:
+        if vision_quant_info is not None and full_prefix in vision_quant_info:
+            scheme, has_bias, group_size = vision_quant_info[full_prefix]
+            if scheme in ("int4_affine", "int8_symmetric"):
+                return VisionAffineLinear(
+                    in_features,
+                    out_features,
+                    scheme,  # type: ignore[arg-type]
+                    bias=has_bias,
+                    group_size=group_size,
+                    tp_dim=None,
+                    prefix=full_prefix,
+                )
+            return nn.Linear(in_features, out_features, bias=has_bias)
+        return nn.Linear(in_features, out_features, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return F.gelu(self.c_proj(F.gelu(self.c_fc(hidden_states))))
@@ -1207,6 +1677,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         # MuseGlimmer normalizes token embeddings with a weightless RMSNorm instead of
         # Gemma's sqrt(hidden_size) multiplier.
@@ -1317,43 +1789,7 @@ class MuseGlimmerForCausalLM(
     # rule must precede the ``post_attn_norm`` -> ``post_attention_layernorm``
     # rule so the latter's output is not re-captured by the former (regex rules
     # apply as a single forward pass).
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "model.vision_tower.patch_embedder.position_embedding_table.weight": (
-                "model.vision_tower.positional_embedding_vlm"
-            ),
-            "model.vision_tower.layers.": "model.vision_tower.transformer.",
-            ".norm1.": ".ln_1.",
-            ".norm2.": ".ln_2.",
-            ".attn.proj.": ".attn.o_proj.",
-            ".mlp.fc1.": ".mlp.c_fc.",
-            ".mlp.fc2.": ".mlp.c_proj.",
-            ".self_attn.gate_proj": ".self_attn.output_gate_proj",
-        },
-        orig_to_new_prefix={
-            "model.rotary_emb.": None,
-            "model.language_model.": "model.",
-            "language_model.": "model.",
-            "model.vision_tower.patch_embedder.patch_embedding.": (
-                "model.vision_tower.conv1_linear."
-            ),
-            "model.vision_tower.": "vision_encoder.",
-            "vision_tower.": "vision_encoder.",
-            "model.vision_encoder.": "vision_encoder.",
-            "model.vision_adapter.fc1.": "model.vision_adapter.c_fc.",
-            "model.vision_adapter.fc2.": "model.vision_adapter.c_proj.",
-            "model.vision_adapter.": "vision_adapter.",
-            "model.vision_projection.": "vision_projection.",
-            "model.perception_emb_norm.": "perception_emb_norm.",
-        },
-        orig_to_new_stacked={
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
-            ".gate_proj": (".gate_up_proj", 0),
-            ".up_proj": (".gate_up_proj", 1),
-        },
-    )
+    hf_to_vllm_mapper = _build_muse_glimmer_mapper(split_vision_qkv=False)
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1387,18 +1823,54 @@ class MuseGlimmerForCausalLM(
         self.vision_encoder: MuseGlimmerVisionEncoder | None
         self.vision_adapter: MuseGlimmerVisionAdapter | None
         self.perception_emb_norm: RMSNorm | None
+        self.has_quantized_vision = False
         if self.has_vision:
+            vision_quant_info = _inspect_quantized_vision_shard(vllm_config)
+            self.has_quantized_vision = vision_quant_info is not None
+            if self.has_quantized_vision:
+                self.hf_to_vllm_mapper = _build_muse_glimmer_mapper(
+                    split_vision_qkv=True
+                )
             with self._mark_tower_model(vllm_config, {"image", "video"}):
+                vision_prefix = maybe_prefix(prefix, "vision_encoder")
+                adapter_prefix = maybe_prefix(prefix, "vision_adapter")
+                proj_prefix = maybe_prefix(prefix, "vision_projection")
                 self.vision_encoder = MuseGlimmerVisionEncoder(
                     config,
-                    prefix=maybe_prefix(prefix, "vision_encoder"),
+                    prefix=vision_prefix,
+                    quantized_vision=self.has_quantized_vision,
+                    vision_quant_info=vision_quant_info,
                 )
-                self.vision_adapter = MuseGlimmerVisionAdapter(config)
-                self.vision_projection = nn.Linear(
-                    config.projector_hidden_size,
-                    text_config.hidden_size,
-                    bias=False,
+                self.vision_adapter = MuseGlimmerVisionAdapter(
+                    config,
+                    prefix=adapter_prefix,
+                    vision_quant_info=vision_quant_info,
                 )
+                proj_entry = (
+                    vision_quant_info.get(proj_prefix)
+                    if vision_quant_info is not None
+                    else None
+                )
+                if proj_entry is not None and proj_entry[0] in (
+                    "int4_affine",
+                    "int8_symmetric",
+                ):
+                    self.vision_projection: nn.Module | None = VisionAffineLinear(
+                        config.projector_hidden_size,
+                        text_config.hidden_size,
+                        proj_entry[0],  # type: ignore[arg-type]
+                        bias=proj_entry[1],
+                        group_size=proj_entry[2],
+                        tp_dim=None,
+                        prefix=proj_prefix,
+                    )
+                else:
+                    proj_bias = proj_entry[1] if proj_entry is not None else False
+                    self.vision_projection = nn.Linear(
+                        config.projector_hidden_size,
+                        text_config.hidden_size,
+                        bias=proj_bias,
+                    )
                 self.perception_emb_norm = RMSNorm(
                     text_config.hidden_size,
                     eps=text_config.rms_norm_eps,
@@ -1460,6 +1932,7 @@ class MuseGlimmerForCausalLM(
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,
+        is_video: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         if (
             self.vision_encoder is None
@@ -1468,12 +1941,19 @@ class MuseGlimmerForCausalLM(
             or self.perception_emb_norm is None
         ):
             raise ValueError("This MuseGlimmer checkpoint has no vision tower")
-        features = self.vision_encoder(pixel_values, grid_thw)
+        features = self.vision_encoder(pixel_values, grid_thw, is_video=is_video)
         features = self.vision_adapter(features)
         features = self.vision_projection(features)
         features = self.perception_emb_norm(features)
         merge_length = self.vision_encoder.merge_size**2
-        return features.split((grid_thw.prod(-1) // merge_length).tolist())
+        compression = (
+            4
+            if is_video and self.vision_encoder.video_compression_ratio == 4
+            else 1
+        )
+        return features.split(
+            (grid_thw.prod(-1) // (merge_length * compression)).tolist()
+        )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)
@@ -1484,7 +1964,9 @@ class MuseGlimmerForCausalLM(
             if key == "pixel_values" and image_input is not None:
                 embeddings.extend(
                     self._encode_pixel_values(
-                        image_input["pixel_values"], image_input["image_grid_thw"]
+                        image_input["pixel_values"],
+                        image_input["image_grid_thw"],
+                        is_video=False,
                     )
                 )
             elif key == "pixel_values_videos" and video_input is not None:
@@ -1492,6 +1974,7 @@ class MuseGlimmerForCausalLM(
                     self._encode_pixel_values(
                         video_input["pixel_values_videos"],
                         video_input["video_grid_thw"],
+                        is_video=True,
                     )
                 )
         return embeddings
@@ -1510,7 +1993,10 @@ class MuseGlimmerForCausalLM(
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
-        logits = logits * self.output_multiplier
+        if logits.dtype != torch.float32:
+            logits = logits.to(torch.float32)
+        if self.output_multiplier != 1.0:
+            logits = logits * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
             logits = cap * torch.tanh(logits / cap)

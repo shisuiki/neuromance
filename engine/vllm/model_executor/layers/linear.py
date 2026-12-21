@@ -913,6 +913,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             start_idx = self.tp_rank * shard_size
             if loaded_shard_id is not None:
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+                if self.tp_size > 1:
+                    loaded_weight = loaded_weight.clone()
                 param.shard_id.append(loaded_shard_id)
                 param.shard_id_map[loaded_shard_id] = len(param.data_container)
                 param.data_container.append(loaded_weight)
@@ -1384,6 +1386,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                 )
                 start_idx = shard_rank * shard_size
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+                if self.tp_size > 1:
+                    loaded_weight = loaded_weight.clone()
                 param.shard_id.append(loaded_shard_id)
                 param.shard_id_map[loaded_shard_id] = len(param.data_container)
                 param.data_container.append(loaded_weight)

@@ -65,6 +65,9 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "Lfm3OmniConfig": "vllm.transformers_utils.configs.lfm3_omni",
     "Lfm3VlConfig": "vllm.transformers_utils.configs.lfm3_vl",
     "Lfm3VlVisionConfig": "vllm.transformers_utils.configs.lfm3_vl",
+    "MuseGlimmerTextConfig": "vllm.transformers_utils.configs.muse_glimmer",
+    "MuseGlimmerVisionConfig": "vllm.transformers_utils.configs.muse_glimmer",
+    "MuseGlimmerConfig": "vllm.transformers_utils.configs.muse_glimmer",
     "MuseSparkTextConfig": "vllm.transformers_utils.configs.muse_spark",
     "MuseSparkVisionConfig": "vllm.transformers_utils.configs.muse_spark",
     "MuseSparkAudioConfig": "vllm.transformers_utils.configs.muse_spark",
@@ -150,6 +153,9 @@ __all__ = [
     "Lfm3OmniConfig",
     "Lfm3VlConfig",
     "Lfm3VlVisionConfig",
+    "MuseGlimmerTextConfig",
+    "MuseGlimmerVisionConfig",
+    "MuseGlimmerConfig",
     "MuseSparkTextConfig",
     "MuseSparkVisionConfig",
     "MuseSparkAudioConfig",
@@ -179,6 +185,15 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name in (
+        "MuseGlimmerConfig",
+        "MuseGlimmerTextConfig",
+        "MuseGlimmerVisionConfig",
+    ):
+        import transformers
+
+        if hasattr(transformers, name):
+            return getattr(transformers, name)
     if name in _CLASS_TO_MODULE:
         module_name = _CLASS_TO_MODULE[name]
         module = importlib.import_module(module_name)

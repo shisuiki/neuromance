@@ -1517,7 +1517,17 @@ class ModelConfig:
             self.quantization = cast(me_quant.QuantizationMethods, self.quantization)
 
         # Parse quantization method from the HF model config, if available.
-        quant_cfg = self.model_arch_config.quantization_config
+        # When loading a GGUF backbone with an external --hf-config-path (e.g.,
+        # pairing a GGUF text model with an INT4 HF multimodal config), ignore
+        # the HF config's text quantization_config so GGUF quantization wins.
+        from vllm.transformers_utils.gguf_utils import is_gguf
+
+        if is_gguf(self.model) and self.quantization in (None, "gguf"):
+            quant_cfg = None
+            if self.quantization is None:
+                self.quantization = "gguf"
+        else:
+            quant_cfg = self.model_arch_config.quantization_config
 
         if quant_cfg is not None:
             quant_method = quant_cfg["quant_method"]

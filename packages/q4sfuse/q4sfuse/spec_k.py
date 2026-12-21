@@ -124,7 +124,12 @@ def _patch_greedy() -> None:
         return
     if getattr(GV, "_q4s_spec_k", False) or getattr(GV, "_q27_spec_k", False):
         return
-    orig = MR.maybe_sample_greedy
+    orig = getattr(MR, "maybe_sample_greedy", None)
+    if orig is None:
+        # Vendored vLLM 0.35+ sm70_greedy_verify.maybe_sample_greedy already
+        # handles multi-request non-spec greedy decode natively.
+        GV._q4s_spec_k = True
+        return
 
     def maybe_sample_greedy(
         model,

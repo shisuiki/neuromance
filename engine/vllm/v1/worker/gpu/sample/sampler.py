@@ -130,6 +130,25 @@ class Sampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
+    def can_use_sm70_greedy_token_fastpath(self, input_batch: InputBatch) -> bool:
+        """Whether TP-local argmax is exact for every request in ``input_batch``."""
+        if (
+            self.compute_nans
+            or self.return_sampling_mask
+            or self.trace_replay_state is not None
+        ):
+            return False
+        req_indices = input_batch.idx_mapping_np
+        if req_indices.size == 0:
+            return False
+        if not np.all(self.sampling_states.temperature.np[req_indices] == 0.0):
+            return False
+        if self.get_logprobs_dims(req_indices) is not None:
+            return False
+        if np.any(self.may_mask_logits[req_indices]):
+            return False
+        return not np.any(self.penalties_state.use_penalty[req_indices])
+
     def __call__(
         self,
         logits: torch.Tensor,

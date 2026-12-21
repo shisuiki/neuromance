@@ -241,18 +241,23 @@ def apply_top1():
                 or torch.cuda.is_current_stream_capturing()):
             return prev(self, lm_head, hidden_states, embedding_bias)
         ca = tail._regtop1_comm(self, rows) if "regtop1" in tail.ACTIVE else None
+        _maybe_sync = getattr(LP, "_maybe_sync_top1_all_gather", None)
+        _maybe_dump = getattr(self, "_maybe_dump_top_token_margin", None)
+        _top1_exch = getattr(self, "_top1_exchange", None)
         if ca is not None:
             staging = ca.buffer_ptrs[ca.rank]
             hc.top1(hidden_states, out_ptr=staging)
             local_pair = tail.ext().from_ptr(staging, 2 * rows, hidden_states.new_empty(0, dtype=torch.float32)).view(rows, 2)
-            LP._maybe_sync_top1_all_gather(self, local_pair)
+            if _maybe_sync is not None:
+                _maybe_sync(self, local_pair)
             _log_once("top1r", "q27fuse head: greedy top-1 from fp8_head.cu into the registered staging buffer "
                       "(first call %d rows)", rows)
-            if self._top1_exchange is None:
+            if _top1_exch is None and hasattr(ca, "_native") and hasattr(ca._native, "top1_argmax"):
                 try:
                     out = torch.empty((rows,), dtype=torch.int64, device=hidden_states.device)
                     ca._native.top1_argmax(ca._ptr, local_pair.reshape(-1), out, 0, 0)
-                    self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, out)
+                    if _maybe_dump is not None:
+                        _maybe_dump(lm_head, hidden_states, embedding_bias, out)
                     return out
                 except Exception as e:
                     log.warning("q27fuse head: registered top-1 failed (%r); copy mode from now on", e)
@@ -261,19 +266,42 @@ def apply_top1():
         else:
             local_pair = hc.top1(hidden_states)
             _log_once("top1", "q27fuse head: greedy top-1 from fp8_head.cu (first call %d rows)", rows)
-        LP._maybe_sync_top1_all_gather(self, local_pair)
-        if self._top1_exchange is not None:
-            exchanged = self._top1_exchange(local_pair)
+        if _maybe_sync is not None:
+            _maybe_sync(self, local_pair)
+        if _top1_exch is not None:
+            exchanged = _top1_exch(local_pair)
             if exchanged is not None:
                 return exchanged
-        custom = self._maybe_custom_top1_argmax(local_pair)
-        if custom is not None:
-            self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, custom)
-            return custom
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1).view(rows, tp, 2)
+        _custom_top1 = getattr(self, "_maybe_custom_top1_argmax", None)
+        if _custom_top1 is not None:
+            custom = _custom_top1(local_pair)
+            if custom is not None:
+                if _maybe_dump is not None:
+                    _maybe_dump(lm_head, hidden_states, embedding_bias, custom)
+                return custom
+        # NEUROMANCE vLLM 0.35+: SM70 HCX top1x or P2P CustomAllReduce topk gather
+        try:
+            from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
+
+            hcx = current_hcx_runtime()
+            if hcx is not None:
+                top = hcx.top1(local_pair)
+                if top is not None:
+                    if _maybe_dump is not None:
+                        _maybe_dump(lm_head, hidden_states, embedding_bias, top)
+                    return top
+        except Exception:
+            pass
+        _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
+        gathered = _try_ca_gather(local_pair, tp) if _try_ca_gather is not None else None
+        if gathered is None:
+            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1).view(rows, tp, 2)
+        else:
+            gathered = gathered.view(rows, tp, 2)
         top = gathered[:, :, 1].gather(dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(-1)
         top = top.to(torch.int64)
-        self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, top)
+        if _maybe_dump is not None:
+            _maybe_dump(lm_head, hidden_states, embedding_bias, top)
         return top
 
     P.get_top_tokens = get_top_tokens

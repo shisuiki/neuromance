@@ -598,9 +598,12 @@ def qsa_prepare(
     section = mrope_section if mrope_section is not None else (0, 0, 0)
 
     # Native Volta (sm_70) fused pre-indexer + QSA prep (0 emulated instructions).
+    from vllm.platforms.volta import is_volta_gpu
+
     if (
         not main_nvfp4
         and not is_2d_positions
+        and is_volta_gpu(q.device.index)
         and main_head_dim == 256
         and head_dim == 128
         and num_main_kv_heads == 1
@@ -611,6 +614,10 @@ def qsa_prepare(
         and q.dtype == torch.float16
         and k.dtype == torch.float16
         and q_out.dtype == torch.float16
+        and q_norm_weight.dtype == torch.float16
+        and k_norm_weight.dtype == torch.float16
+        and main_q_norm_weight.dtype == torch.float16
+        and main_k_norm_weight.dtype == torch.float16
         and state_cache.dtype == torch.float16
         and compressed_cache.dtype == torch.float16
         and main_qkv.stride(0) % 8 == 0
@@ -639,7 +646,7 @@ def qsa_prepare(
                     )
                     main_gate_out = main_qkv[
                         :, : 2 * num_main_q_heads * main_head_dim
-                    ].view(num_tokens, num_main_q_heads, 2, main_head_dim)[:, :, 1, :]
+                    ].unflatten(-1, (num_main_q_heads, 2, main_head_dim))[:, :, 1, :]
                     torch.ops.vllm_sm70_qsa_indexer.pre_indexer_and_prep(
                         main_qkv,
                         cos_sin_cache,
@@ -782,4 +789,106 @@ def qsa_prepare(
     return main_q_out, main_gate_out
 
 
-__all__ = ["qsa_prepare"]
+def qsa_pre_indexer(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    eps: float,
+    q_out: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_slots: torch.Tensor,
+    state_block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_cache: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    k_work_metadata: torch.Tensor,
+    *,
+    compress_ratio: int,
+    mrope_section: tuple[int, int, int] | None,
+    rope_pos_offset: int | None,
+    skip_q: bool = False,
+) -> bool:
+    """Single-launch SM70 CUDA indexer prepare (Q-norm+RoPE + K-compress + state ring).
+
+    Returns True if executed natively, False if caller should fall back.
+    """
+    num_tokens = k.shape[0]
+    if num_tokens == 0:
+        return True
+    num_q_heads, head_dim = q_out.shape[1:]
+    is_k_mrope = bool(mrope_section)
+    cache_has_rope_pos = rope_pos_offset is not None
+    section = mrope_section if mrope_section is not None else (0, 0, 0)
+
+    from vllm.platforms.volta import is_volta_gpu
+
+    if not (
+        is_volta_gpu(k.device.index)
+        and head_dim == 128
+        and 1 <= num_q_heads <= 8
+        and q.dtype == torch.float16
+        and k.dtype == torch.float16
+        and q_out.dtype == torch.float16
+        and state_cache.dtype == torch.float16
+        and compressed_cache.dtype == torch.float16
+        and q_norm_weight.dtype == torch.float16
+        and k_norm_weight.dtype == torch.float16
+        and q_norm_weight.is_contiguous()
+        and k_norm_weight.is_contiguous()
+        and cos_sin_cache.is_contiguous()
+        and cos_sin_cache.dtype in (torch.float16, torch.float32)
+        and k_work_metadata.is_contiguous()
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and q_out.stride(-1) == 1
+        and state_cache.stride(-1) == 1
+        and compressed_cache.stride(-1) == 1
+    ):
+        return False
+
+    from vllm.platforms.sm70_qsa import (
+        ensure_sm70_qsa_loaded,
+        is_sm70_qsa_enabled,
+    )
+
+    if not is_sm70_qsa_enabled():
+        return False
+    ensure_sm70_qsa_loaded()
+    if not (
+        hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "qsa_pre_indexer_sm70_out")
+    ):
+        return False
+
+    torch.ops._C.qsa_pre_indexer_sm70_out(
+        q,
+        k,
+        positions,
+        positions,
+        cos_sin_cache,
+        q_norm_weight,
+        k_norm_weight,
+        float(eps),
+        q_out,
+        state_cache,
+        state_slots,
+        state_block_table,
+        query_start_loc,
+        logical_positions,
+        compressed_cache,
+        compressed_slots,
+        k_work_metadata,
+        int(compress_ratio),
+        int(section[1]),
+        int(section[2]),
+        is_k_mrope,
+        cache_has_rope_pos,
+        bool(skip_q),
+    )
+    return True
+
+
+__all__ = ["qsa_pre_indexer", "qsa_prepare"]

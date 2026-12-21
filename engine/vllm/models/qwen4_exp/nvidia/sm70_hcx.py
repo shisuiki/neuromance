@@ -297,38 +297,75 @@ class Sm70HcxRuntime:
         secondary: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m = partial.shape[0]
-        hidden_out = torch.empty_like(hidden)
-        block = partial.new_empty((m, partial.shape[1]))
-        injection_out = partial.new_empty((m, INJ))
+        p0_c = partial.contiguous()
+        p1_c = None if secondary is None else secondary.contiguous()
+        h_c = hidden.contiguous()
+        inj_c = injection.contiguous()
+        hidden_out = torch.empty_like(h_c)
+        block = p0_c.new_empty((m, p0_c.shape[1]))
+        injection_out = p0_c.new_empty((m, INJ))
         wd_fp16, inj_w, wu_fp16, wu_empty = packed_1hop
-        torch.ops._C.sm70_hcx_h2048_1hop_out(
-            partial.contiguous(),
-            None if secondary is None else secondary.contiguous(),
-            hidden.contiguous(),
-            injection.contiguous(),
-            norm_weight,
-            float(eps),
-            wd_fp16,
-            inj_w,
-            wu_fp16,
-            wu_empty,
-            hidden_out,
-            block,
-            injection_out,
-            self.sq,
-            self.dpart,
-            self.bar,
-            self.seq,
-            self.ar_sentinel,
-            self.lora_sentinel,
-            self.hb_sentinel,
-            self.logical_rank,
-            None,
-            None,
-            None,
-            -1,
-            False,
-        )
+        op = torch.ops._C.sm70_hcx_h2048_1hop_out
+        if m <= 64:
+            op(
+                p0_c,
+                p1_c,
+                h_c,
+                inj_c,
+                norm_weight,
+                float(eps),
+                wd_fp16,
+                inj_w,
+                wu_fp16,
+                wu_empty,
+                hidden_out,
+                block,
+                injection_out,
+                self.sq,
+                self.dpart,
+                self.bar,
+                self.seq,
+                self.ar_sentinel,
+                self.lora_sentinel,
+                self.hb_sentinel,
+                self.logical_rank,
+                None,
+                None,
+                None,
+                -1,
+                False,
+            )
+            return hidden_out, block, injection_out
+        for s in range(0, m, 64):
+            e = min(s + 64, m)
+            op(
+                p0_c[s:e],
+                None if p1_c is None else p1_c[s:e],
+                h_c[s:e],
+                inj_c[s:e],
+                norm_weight,
+                float(eps),
+                wd_fp16,
+                inj_w,
+                wu_fp16,
+                wu_empty,
+                hidden_out[s:e],
+                block[s:e],
+                injection_out[s:e],
+                self.sq,
+                self.dpart,
+                self.bar,
+                self.seq,
+                self.ar_sentinel,
+                self.lora_sentinel,
+                self.hb_sentinel,
+                self.logical_rank,
+                None,
+                None,
+                None,
+                -1,
+                False,
+            )
         return hidden_out, block, injection_out
 
     def top1(self, pairs: torch.Tensor) -> torch.Tensor | None:

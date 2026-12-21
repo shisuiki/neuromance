@@ -1066,7 +1066,20 @@ def _maybe_qsa_prefill_cublas_sm70(
         )
         return True
 
-    qsl = query_start_loc.tolist()
+    qsl = None
+    try:
+        from vllm.forward_context import get_forward_context
+
+        fc = get_forward_context()
+        qsl_key = (int(query_start_loc.data_ptr()), num_reqs)
+        cached = getattr(fc, "_sm70_qsa_prefill_qsl", None)
+        if cached is not None and cached[0] == qsl_key:
+            qsl = cached[1]
+        else:
+            qsl = query_start_loc[: num_reqs + 1].tolist()
+            fc._sm70_qsa_prefill_qsl = (qsl_key, qsl)
+    except Exception:
+        qsl = query_start_loc[: num_reqs + 1].tolist()
     base = int(qsl[0])
     for r in range(num_reqs):
         r0 = int(qsl[r]) - base

@@ -95,7 +95,10 @@ def try_mtp_fp16_projection(
         and config.get("BLOCK_SIZE_K") == 64
         and config.get("num_warps") == 4
         and A.is_cuda
-        and current_platform.is_device_capability(70)
+        and (
+            current_platform.is_device_capability(70)
+            or getattr(current_platform, "is_volta_device", lambda: False)()
+        )
         and _sm70_mtp_moe_fp16_shape_supported(
             A, B, C, topk_weights, expert_ids, top_k, mul_routed_weight
         )

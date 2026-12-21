@@ -398,7 +398,7 @@ class GatedResidual(nn.Module):
             self._hcx_runtime is not None
             and self._hcx_1hop is not None
             and prev_injection is not None
-            and 1 <= rows <= 64
+            and 1 <= rows <= 256
             and p0.dtype == torch.float16
             and hidden_states.dtype == torch.float16
         ):

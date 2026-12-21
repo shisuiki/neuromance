@@ -206,6 +206,18 @@ class BreakableCUDAGraphCapture:
         if getattr(BreakableCUDAGraphCapture._tls, "active", None) is not None:
             raise RuntimeError("Nested BreakableCUDAGraphCapture is not supported")
         BreakableCUDAGraphCapture._tls.active = self
+        self._vllm_bcg_cls = None
+        self._prev_vllm_bcg = None
+        try:
+            from vllm.compilation.breakable_cudagraph import (
+                BreakableCUDAGraphCapture as _VllmBCG,
+            )
+
+            self._vllm_bcg_cls = _VllmBCG
+            self._prev_vllm_bcg = getattr(_VllmBCG._tls, "active", None)
+            _VllmBCG._tls.active = self
+        except Exception:
+            pass
         self._begin_segment()
         return self
 
@@ -214,13 +226,18 @@ class BreakableCUDAGraphCapture:
             if exc_type is None:
                 self._end_segment()
             elif self._capturing and self._current_graph is not None:
-                try:
-                    self._current_graph.capture_end()
-                except Exception:
-                    pass
+                g = self._current_graph
                 self._current_graph = None
                 self._capturing = False
+                try:
+                    g.capture_end()
+                except Exception:
+                    pass
         finally:
+            if self._vllm_bcg_cls is not None:
+                self._vllm_bcg_cls._tls.active = self._prev_vllm_bcg
+                self._vllm_bcg_cls = None
+                self._prev_vllm_bcg = None
             BreakableCUDAGraphCapture._tls.active = None
 
     def _begin_segment(self) -> None:
@@ -237,11 +254,12 @@ class BreakableCUDAGraphCapture:
         if not self._capturing:
             return
         assert self._current_graph is not None
-        self._current_graph.capture_end()
-        self.segments.append(self._current_graph.replay)
-        self._num_graphs += 1
+        g = self._current_graph
         self._current_graph = None
         self._capturing = False
+        g.capture_end()
+        self.segments.append(g.replay)
+        self._num_graphs += 1
 
     def add_eager(
         self,
@@ -326,16 +344,6 @@ def _install_blocking_copy_event() -> bool:
 
 def _install_eager_break_hooks() -> bool:
     """Install break-point hooks on Qwen4 PLE, GDN recurrent core, and QSA core."""
-    try:
-        import vllm.compilation.breakable_cudagraph as _native_bcg
-
-        if hasattr(_native_bcg, "BreakableCUDAGraphWrapper"):
-            log.info(
-                "q4sfuse.breakable_cg: native vLLM BreakableCUDAGraph detected; skipping legacy patch"
-            )
-            return False
-    except ImportError:
-        pass
     ok_ple = _hook_ple_break()
     ok_gdn = _hook_gdn_break()
     ok_qsa = _hook_qsa_break()
@@ -428,25 +436,92 @@ def _hook_gdn_break() -> bool:
         from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as _gdn_mod
     except Exception:
         return False
-    orig_core = getattr(_gdn_mod, "_qwen_gdn_run_recurrent_core", None)
-    if orig_core is None:
-        return False
     if getattr(_gdn_mod, "_q4s_breakable_gdn_patched", False):
         return True
+    orig_core = getattr(_gdn_mod, "_qwen_gdn_run_recurrent_core", None)
+    if orig_core is not None:
 
-    @functools.wraps(orig_core)
-    def _breakable_gdn_core(
+        @functools.wraps(orig_core)
+        def _breakable_gdn_core(
+            self: Any,
+            *,
+            mixed_qkv: torch.Tensor,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            core_attn_out: torch.Tensor,
+            layer_name: Any,
+            conv_state_cache: torch.Tensor | None = None,
+            ssm_state_cache: torch.Tensor | None = None,
+            z: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            rt = BreakableRuntimeState.current()
+            cap = BreakableCUDAGraphCapture.current()
+            if cap is not None and cap._capturing:
+                w_qkv = _weak_ref_tensor(mixed_qkv)
+                w_b = _weak_ref_tensor(b)
+                w_a = _weak_ref_tensor(a)
+                w_out = _weak_ref_tensor(core_attn_out)
+                w_z = _weak_ref_tensor(z) if z is not None else None
+                layer_ref = self
+
+                def _replay_gdn() -> None:
+                    cur = BreakableRuntimeState.current()
+                    assert cur is not None
+                    n = cur.num_actual_tokens
+                    out_slice = w_out[:n]
+                    ret = orig_core(
+                        layer_ref,
+                        mixed_qkv=w_qkv[:n],
+                        b=w_b[:n],
+                        a=w_a[:n],
+                        core_attn_out=out_slice,
+                        layer_name=layer_name,
+                        conv_state_cache=conv_state_cache,
+                        ssm_state_cache=ssm_state_cache,
+                        z=w_z[:n] if w_z is not None else None,
+                    )
+                    if ret is not None and ret.data_ptr() != out_slice.data_ptr():
+                        out_slice.copy_(ret)
+                    if n < w_out.shape[0]:
+                        w_out[n:].zero_()
+
+                cap.add_eager(_replay_gdn, run_during_capture=False)
+                return core_attn_out
+            if rt is not None and rt.dummy_skip:
+                return core_attn_out
+            return orig_core(
+                self,
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+                layer_name=layer_name,
+                conv_state_cache=conv_state_cache,
+                ssm_state_cache=ssm_state_cache,
+                z=z,
+            )
+
+        _gdn_mod._qwen_gdn_run_recurrent_core = _breakable_gdn_core
+        _gdn_mod._q4s_breakable_gdn_patched = True
+        return True
+
+    # vLLM 0.35+: hook QwenGatedDeltaNetAttention._forward_core and _forward_core_fused_norm_packed.
+    GdnCls = getattr(_gdn_mod, "QwenGatedDeltaNetAttention", None)
+    if GdnCls is None:
+        return False
+    orig_fc = getattr(GdnCls, "_forward_core", None)
+    orig_fcp = getattr(GdnCls, "_forward_core_fused_norm_packed", None)
+    if orig_fc is None:
+        return False
+
+    @functools.wraps(orig_fc)
+    def _breakable_v035_forward_core(
         self: Any,
-        *,
         mixed_qkv: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
-        layer_name: Any,
-        conv_state_cache: torch.Tensor | None = None,
-        ssm_state_cache: torch.Tensor | None = None,
-        z: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> None:
         rt = BreakableRuntimeState.current()
         cap = BreakableCUDAGraphCapture.current()
         if cap is not None and cap._capturing:
@@ -454,47 +529,70 @@ def _hook_gdn_break() -> bool:
             w_b = _weak_ref_tensor(b)
             w_a = _weak_ref_tensor(a)
             w_out = _weak_ref_tensor(core_attn_out)
-            w_z = _weak_ref_tensor(z) if z is not None else None
             layer_ref = self
 
-            def _replay_gdn() -> None:
+            def _replay_gdn_v035() -> None:
                 cur = BreakableRuntimeState.current()
                 assert cur is not None
                 n = cur.num_actual_tokens
-                out_slice = w_out[:n]
-                ret = orig_core(
+                orig_fc(
                     layer_ref,
                     mixed_qkv=w_qkv[:n],
                     b=w_b[:n],
                     a=w_a[:n],
-                    core_attn_out=out_slice,
-                    layer_name=layer_name,
-                    conv_state_cache=conv_state_cache,
-                    ssm_state_cache=ssm_state_cache,
-                    z=w_z[:n] if w_z is not None else None,
+                    core_attn_out=w_out[:n],
                 )
-                if ret is not None and ret.data_ptr() != out_slice.data_ptr():
-                    out_slice.copy_(ret)
                 if n < w_out.shape[0]:
                     w_out[n:].zero_()
 
-            cap.add_eager(_replay_gdn, run_during_capture=False)
-            return core_attn_out
+            cap.add_eager(_replay_gdn_v035, run_during_capture=False)
+            return
         if rt is not None and rt.dummy_skip:
-            return core_attn_out
-        return orig_core(
-            self,
-            mixed_qkv=mixed_qkv,
-            b=b,
-            a=a,
-            core_attn_out=core_attn_out,
-            layer_name=layer_name,
-            conv_state_cache=conv_state_cache,
-            ssm_state_cache=ssm_state_cache,
-            z=z,
-        )
+            core_attn_out.zero_()
+            return
+        orig_fc(self, mixed_qkv=mixed_qkv, b=b, a=a, core_attn_out=core_attn_out)
 
-    _gdn_mod._qwen_gdn_run_recurrent_core = _breakable_gdn_core
+    GdnCls._forward_core = _breakable_v035_forward_core  # type: ignore[method-assign]
+
+    if orig_fcp is not None:
+
+        @functools.wraps(orig_fcp)
+        def _breakable_v035_forward_core_packed(
+            self: Any,
+            mixed_qkvz: torch.Tensor,
+            ba: torch.Tensor,
+            core_attn_out: torch.Tensor,
+        ) -> None:
+            rt = BreakableRuntimeState.current()
+            cap = BreakableCUDAGraphCapture.current()
+            if cap is not None and cap._capturing:
+                w_qkvz = _weak_ref_tensor(mixed_qkvz)
+                w_ba = _weak_ref_tensor(ba)
+                w_out = _weak_ref_tensor(core_attn_out)
+                layer_ref = self
+
+                def _replay_gdn_packed_v035() -> None:
+                    cur = BreakableRuntimeState.current()
+                    assert cur is not None
+                    n = cur.num_actual_tokens
+                    orig_fcp(
+                        layer_ref,
+                        mixed_qkvz=w_qkvz[:n],
+                        ba=w_ba[:n],
+                        core_attn_out=w_out[:n],
+                    )
+                    if n < w_out.shape[0]:
+                        w_out[n:].zero_()
+
+                cap.add_eager(_replay_gdn_packed_v035, run_during_capture=False)
+                return
+            if rt is not None and rt.dummy_skip:
+                core_attn_out.zero_()
+                return
+            orig_fcp(self, mixed_qkvz=mixed_qkvz, ba=ba, core_attn_out=core_attn_out)
+
+        GdnCls._forward_core_fused_norm_packed = _breakable_v035_forward_core_packed  # type: ignore[method-assign]
+
     _gdn_mod._q4s_breakable_gdn_patched = True
     return True
 
@@ -516,11 +614,12 @@ def _hook_qsa_break() -> bool:
         self: Any,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: torch.Tensor | None,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
         output: torch.Tensor,
         output_gate: torch.Tensor | None,
+        *extra: Any,
     ) -> None:
         rt = BreakableRuntimeState.current()
         cap = BreakableCUDAGraphCapture.current()
@@ -531,7 +630,8 @@ def _hook_qsa_break() -> bool:
             w_k = _weak_ref_tensor(key)
             w_v = _weak_ref_tensor(value)
             w_out = _weak_ref_tensor(output)
-            w_gate = _weak_ref_tensor(output_gate) if output_gate is not None else None
+            w_gate = _weak_ref_tensor(output_gate)
+            w_extra = tuple(_weak_ref_tensor(x) for x in extra)
             layer_ref = self
 
             def _replay_qsa() -> None:
@@ -540,13 +640,14 @@ def _hook_qsa_break() -> bool:
                 n = cur.num_actual_tokens
                 orig_run_qsa(
                     layer_ref,
-                    w_hs[:n],
+                    _slice_leading(w_hs, n),
                     _slice_positions(w_pos, n),
-                    w_q[:n],
-                    w_k[:n],
-                    w_v[:n],
+                    _slice_leading(w_q, n),
+                    _slice_leading(w_k, n),
+                    _slice_leading(w_v, n),
                     w_out[:n],
-                    w_gate[:n] if w_gate is not None else None,
+                    _slice_leading(w_gate, n),
+                    *(_slice_leading(x, n) for x in w_extra),
                 )
                 if n < w_out.shape[0]:
                     w_out[n:].zero_()
@@ -556,7 +657,9 @@ def _hook_qsa_break() -> bool:
         if rt is not None and rt.dummy_skip:
             output.zero_()
             return
-        orig_run_qsa(self, hidden_states, positions, query, key, value, output, output_gate)
+        orig_run_qsa(
+            self, hidden_states, positions, query, key, value, output, output_gate, *extra
+        )
 
     QsaCls._run_qsa = _breakable_run_qsa  # type: ignore[method-assign]
     QsaCls._q4s_breakable_patched = True
@@ -684,12 +787,17 @@ class BreakablePrefillRunner:
                 "ngram_context": dummy_extra.get("ngram_context"),
             }
             if self.eager_backbone is not None:
-                call_kwargs["deepstack_input_embeds"] = None
-                call_kwargs["hc_sequence_parallel"] = False
+                import inspect
+
+                fwd_params = inspect.signature(self.eager_backbone.forward).parameters
+                if "deepstack_input_embeds" in fwd_params:
+                    call_kwargs["deepstack_input_embeds"] = None
+                if "hc_sequence_parallel" in fwd_params:
+                    call_kwargs["hc_sequence_parallel"] = False
                 target_fn = self.eager_backbone.forward
             else:
                 target_fn = self.model
-            bd = BatchDescriptor(num_tokens=b, has_lora=False)
+            bd = BatchDescriptor(num_tokens=b)
             return target_fn, call_kwargs, bd
 
         # 1. Warmup all buckets outside graph_capture (initializes cuBLAS / custom ops / scratch)
@@ -893,7 +1001,7 @@ def _install_runner_hook() -> bool:
     orig_capture_model = RunnerCls.capture_model
 
     @functools.wraps(orig_capture_model)
-    def _wrapped_capture_model(self: Any) -> int:
+    def _wrapped_capture_model(self: Any, *args: Any, **kwargs: Any) -> int:
         # Ensure EP4 GGUF route & prefill scratch buffers cover our largest breakable bucket
         # BEFORE FULL decode graphs capture their persistent pointers.
         try:
@@ -907,8 +1015,18 @@ def _install_runner_hook() -> bool:
                     _ep4_gguf.preallocate_ep4_gguf_prefill_scratch(self.device, max_tokens=max_b)
         except Exception:
             pass
-        res = orig_capture_model(self)
+        res = orig_capture_model(self, *args, **kwargs)
         try:
+            if kwargs.get("profile_only", False):
+                return res
+            cc = getattr(self.vllm_config, "compilation_config", None)
+            cg_mode = getattr(cc, "cudagraph_mode", None)
+            if cg_mode is not None and getattr(cg_mode, "has_piecewise_cudagraphs", lambda: False)():
+                log.info(
+                    "q4sfuse.breakable_cg: native piecewise CUDA graphs active (%s); skipping",
+                    cg_mode,
+                )
+                return res
             hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
             if not is_q4s_config(hf_cfg):
                 return res
@@ -932,7 +1050,10 @@ def _install_runner_hook() -> bool:
                     cap_ctx = get_cap_ctx()
                 except Exception:
                     cap_ctx = None
-            uses_mm_embeds = bool(getattr(self, "supports_mm_inputs", False))
+            uses_mm_embeds = bool(
+                getattr(self, "supports_mm_inputs", False)
+                or getattr(getattr(self, "model_state", None), "supports_mm_inputs", False)
+            )
             runner = BreakablePrefillRunner(
                 model=self.model,
                 vllm_config=self.vllm_config,

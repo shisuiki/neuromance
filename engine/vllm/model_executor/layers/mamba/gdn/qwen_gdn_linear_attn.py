@@ -1226,7 +1226,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # prefix-cache grid bounds the states emitted.
                 self.requires_grid_checkpoint_alignment = True
             elif (
-                self.gdn_prefill_backend in ("triton", "aiter_flydsl")
+                self.gdn_prefill_backend in ("triton", "aiter_flydsl", "flashqla_sm70")
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
@@ -1288,11 +1288,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.enable_fused_gdn_spec_decode = (
             self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
         )
-        # Preload NEUROMANCE native SM70 GDN spec-verify kernel before graph capture.
+        # Preload NEUROMANCE native SM70 GDN kernels (spec-verify, fused
+        # verify+gated-RMSNorm, native spec conv1d, and standalone gated RMSNorm)
+        # before CUDA graph capture.
         self._sm70_gdn_verify_enabled = False
+        self._sm70_gdn_verify_gated_norm_enabled = False
+        self._sm70_gdn_conv_spec_enabled = False
+        self._sm70_gdn_rmsnorm_gated_enabled = False
         if (
-            self.speculative_config is not None
-            and self.gdn_prefill_backend == "flashqla_sm70"
+            self.gdn_prefill_backend == "flashqla_sm70"
             and self.head_k_dim == 128
             and self.head_v_dim == 128
             and self.beta_scale == 1.0
@@ -1305,16 +1309,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
                 if is_sm70_qsa_enabled():
                     ensure_sm70_qsa_loaded()
-                    if hasattr(torch.ops, "_C") and hasattr(
-                        torch.ops._C, "sm70_gdn_verify_out"
-                    ):
-                        self._sm70_gdn_verify_enabled = True
-                        logger.info_once(
-                            "NEUROMANCE SM70 CUDA GDN spec-verify kernel enabled "
-                            "(sm70_gdn_verify_out)."
-                        )
+                    if hasattr(torch.ops, "_C"):
+                        if hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out"):
+                            self._sm70_gdn_rmsnorm_gated_enabled = True
+                        if self.speculative_config is not None and hasattr(
+                            torch.ops._C, "sm70_gdn_verify_out"
+                        ):
+                            self._sm70_gdn_verify_enabled = True
+                            self._sm70_gdn_verify_gated_norm_enabled = hasattr(
+                                torch.ops._C, "sm70_gdn_verify_gated_norm_out"
+                            )
+                            self._sm70_gdn_conv_spec_enabled = hasattr(
+                                torch.ops._C, "sm70_gdn_causal_conv1d_spec_out"
+                            )
+                            logger.info_once(
+                                "NEUROMANCE SM70 CUDA GDN spec-verify enabled "
+                                "(fused_norm=%s, native_conv=%s).",
+                                self._sm70_gdn_verify_gated_norm_enabled,
+                                self._sm70_gdn_conv_spec_enabled,
+                            )
             except Exception as exc:
-                logger.debug("SM70 GDN spec-verify preload skipped: %s", exc)
+                logger.debug("SM70 GDN kernel preload skipped: %s", exc)
         if self.speculative_config is not None:
             logger.info_once(
                 "GDN spec decode kernel: %s",
@@ -1923,7 +1938,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
-        if use_fused_gdn_spec_decode:
+        use_sm70_fused_norm_packed = (
+            self._sm70_gdn_rmsnorm_gated_enabled
+            and not self.gqa_interleaved_layout
+            and hidden_states.dtype == torch.float16
+            and self.head_v_dim == 128
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and self.norm.bias is None
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and getattr(self.out_proj, "input_scale", None) is None
+        )
+        if use_fused_gdn_spec_decode or use_sm70_fused_norm_packed:
             # Uninitialized like the non-fused path below.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -2937,7 +2964,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if spec_in_place
                 else core_attn_out.new_empty(num_spec_tokens, *core_attn_out.shape[1:])
             )
-            qkv_c = mixed_qkv_spec if mixed_qkv_spec.is_contiguous() else mixed_qkv_spec.contiguous()
+            qkv_c = (
+                mixed_qkv_spec
+                if (
+                    mixed_qkv_spec.stride(1) == 1
+                    and mixed_qkv_spec.stride(0) % 4 == 0
+                    and mixed_qkv_spec.data_ptr() % 8 == 0
+                )
+                else mixed_qkv_spec.contiguous()
+            )
             a_c = a_spec if a_spec.stride(-1) == 1 else a_spec.contiguous()
             b_c = b_spec if b_spec.stride(-1) == 1 else b_spec.contiguous()
             cu_c = spec_query_start_loc[: num_spec_decodes + 1]
@@ -3088,19 +3123,41 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 last_recurrent_state = fused_prefill_pool
             elif attn_metadata.checkpoint is not None:
-                core_attn_out_non_spec, last_recurrent_state = (
-                    self._forward_triton_prefill_with_checkpoints(
-                        query_non_spec,
-                        key_non_spec,
-                        value_non_spec,
-                        g_non_spec,
-                        beta_non_spec,
-                        attn_metadata,
-                        ssm_state=ssm_state,
-                        conv_state=conv_state,
-                        conv_input=conv_input_non_spec,
+                if self.gdn_prefill_backend == "flashqla_sm70":
+                    prefill_out = None
+                    if spec_sequence_masks is None:
+                        prefill_out = core_attn_out[
+                            num_decode_tokens:num_actual_tokens
+                        ].unsqueeze(0)
+                    core_attn_out_non_spec, last_recurrent_state = (
+                        self._forward_flashqla_prefill_with_checkpoints(
+                            query_non_spec,
+                            key_non_spec,
+                            value_non_spec,
+                            g_non_spec,
+                            beta_non_spec,
+                            attn_metadata,
+                            ssm_state=ssm_state,
+                            conv_state=conv_state,
+                            conv_input=conv_input_non_spec,
+                            core_attn_out=prefill_out,
+                        )
                     )
-                )
+                    prefill_in_place = prefill_out is not None
+                else:
+                    core_attn_out_non_spec, last_recurrent_state = (
+                        self._forward_triton_prefill_with_checkpoints(
+                            query_non_spec,
+                            key_non_spec,
+                            value_non_spec,
+                            g_non_spec,
+                            beta_non_spec,
+                            attn_metadata,
+                            ssm_state=ssm_state,
+                            conv_state=conv_state,
+                            conv_input=conv_input_non_spec,
+                        )
+                    )
             elif fused_prefill is not None:
                 # One FlyDSL kernel for l2norm, prepare, state scan and output.
                 assert fused_prefill_pool is not None
@@ -3124,7 +3181,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # they follow the peeled decodes when there are no spec decodes.
                 prefill_out = None
                 if (
-                    self.gdn_prefill_backend == "aiter_flydsl"
+                    self.gdn_prefill_backend in ("aiter_flydsl", "flashqla_sm70")
                     and spec_sequence_masks is None
                 ):
                     prefill_out = core_attn_out[
@@ -3231,52 +3288,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out.index_copy_(
                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
             )
-        elif use_sm70_spec_verify:
-            assert mixed_qkv_spec is not None
-            assert spec_state_indices_tensor is not None
-            assert spec_query_start_loc is not None
-            num_spec_decodes = attn_metadata.num_spec_decodes
-            num_spec_tokens = mixed_qkv_spec.size(0)
-            spec_in_place = mixed_qkv_non_spec is None
-            spec_out = (
-                core_attn_out[:num_spec_tokens]
-                if spec_in_place
-                else core_attn_out.new_empty(num_spec_tokens, *core_attn_out.shape[1:])
-            )
-            qkv_c = mixed_qkv_spec if mixed_qkv_spec.is_contiguous() else mixed_qkv_spec.contiguous()
-            a_c = a_spec if a_spec.stride(-1) == 1 else a_spec.contiguous()
-            b_c = b_spec if b_spec.stride(-1) == 1 else b_spec.contiguous()
-            cu_c = spec_query_start_loc[: num_spec_decodes + 1]
-            if not cu_c.is_contiguous():
-                cu_c = cu_c.contiguous()
-            idx_c = spec_state_indices_tensor
-            per_request = int(idx_c.shape[1]) if idx_c.ndim == 2 else 1
-            local_k_heads = self.num_k_heads // self.tp_size
-            local_v_heads = self.num_v_heads // self.tp_size
-            torch.ops._C.sm70_gdn_verify_out(
-                qkv_c,
-                a_c,
-                b_c,
-                self.A_log,
-                self.dt_bias,
-                ssm_state,
-                spec_out,
-                cu_c,
-                idx_c,
-                num_accepted_tokens,
-                local_k_heads,
-                local_v_heads,
-                self.head_k_dim**-0.5,
-                1,
-                None,
-                None,
-                None,
-                per_request if num_spec_decodes > 1 else max(1, min(16, num_spec_tokens)),
-                None,
-                None,
-                None,
-            )
-            core_attn_out_spec, last_recurrent_state = spec_out.unsqueeze(0), ssm_state
         elif spec_sequence_masks is not None:
             if not spec_in_place:
                 assert core_attn_out_spec is not None
@@ -3496,6 +3507,214 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state=checkpoint_state[first:],
             checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
         )
+        self._checkpoint_exporter.export(
+            checkpoint,
+            raw_qkv=conv_input,
+            conv_state=conv_state,
+            recurrent_checkpoint=checkpoint_state,
+            recurrent_state=ssm_state,
+            cu_seqlens=attn_metadata.non_spec_query_start_loc,
+        )
+        return core_out, final_state
+
+    def _forward_flashqla_prefill_with_checkpoints(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+        *,
+        ssm_state: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_input: torch.Tensor | None,
+        core_attn_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """SM70 FlashQLA varlen prefill with internal prefix-cache checkpoint export.
+
+        Avoids scheduler-level chunk splitting by splitting only the GDN recurrence
+        at each sequence's internal checkpoint offset (Pass 1 emits checkpoint_state,
+        Pass 2 continues from checkpoint_state to final_state). All dense/MoE/QSA
+        projections run once per request instead of 3-4 times.
+        """
+        from flash_qla.ops.gated_delta_rule.chunk.sm70 import (
+            chunk_gated_delta_rule_fwd_sm70_vlk_varlen,
+        )
+
+        checkpoint = attn_metadata.checkpoint
+        assert checkpoint is not None
+        assert attn_metadata.prefill_state_indices is not None
+        assert attn_metadata.prefill_has_initial_state is not None
+        assert attn_metadata.non_spec_query_start_loc is not None
+        assert attn_metadata.prefill_query_start_loc is not None
+        assert conv_input is not None
+
+        initial_state = gather_initial_states(
+            ssm_state,
+            attn_metadata.prefill_state_indices,
+            attn_metadata.prefill_has_initial_state,
+        )
+        num_rows = checkpoint.checkpoint_offsets.shape[0]
+        (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+            self._checkpoint_buffer_spec
+        )
+        checkpoint_state = checkpoint_state[:num_rows]
+        num_prefills = initial_state.shape[0]
+        first = num_rows - num_prefills
+
+        offsets = (
+            checkpoint.offsets[first:]
+            if checkpoint.offsets is not None
+            else checkpoint.checkpoint_offsets[first:].tolist()
+        )
+        q_lens = (
+            checkpoint.query_lens[first:]
+            if checkpoint.query_lens is not None
+            else torch.diff(attn_metadata.prefill_query_start_loc).tolist()
+        )
+        scale = float(k.shape[-1] ** -0.5)
+        device = q.device
+
+        if (
+            core_attn_out is not None
+            and core_attn_out.dtype == v.dtype
+            and core_attn_out.is_contiguous()
+            and core_attn_out.numel() >= v.numel()
+        ):
+            core_out = core_attn_out.view(-1)[: v.numel()].view(v.shape)
+        else:
+            core_out = torch.empty_like(v)
+
+        split_seqs = [
+            s for s in range(num_prefills) if 0 < offsets[s] < q_lens[s]
+        ]
+
+        if not split_seqs:
+            cu = attn_metadata.prefill_query_start_loc
+            if cu.dtype != torch.int32 or not cu.is_contiguous():
+                cu = cu.to(torch.int32).contiguous()
+            _, final_state = chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+                q=q.contiguous(),
+                k=k.contiguous(),
+                v=v.contiguous(),
+                g=g.contiguous(),
+                beta=beta.contiguous(),
+                cu_seqlens=cu,
+                scale=scale,
+                initial_state=initial_state.contiguous(),
+                output_final_state=True,
+                validate_cu_seqlens=False,
+                gate_is_exp=False,
+                output=core_out,
+            )
+            assert final_state is not None
+            checkpoint_state[first:].copy_(final_state)
+        elif num_prefills == 1:
+            off = int(offsets[0])
+            seq_len = int(q_lens[0])
+            cu1 = torch.tensor([0, off], dtype=torch.int32, device=device)
+            _, state1 = chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+                q=q[:, :off].contiguous(),
+                k=k[:, :off].contiguous(),
+                v=v[:, :off].contiguous(),
+                g=g[:, :off].contiguous(),
+                beta=beta[:, :off].contiguous(),
+                cu_seqlens=cu1,
+                scale=scale,
+                initial_state=initial_state.contiguous(),
+                output_final_state=True,
+                validate_cu_seqlens=False,
+                gate_is_exp=False,
+                output=core_out[:, :off],
+            )
+            assert state1 is not None
+            checkpoint_state[first : first + 1].copy_(state1)
+            cu2 = torch.tensor([0, seq_len - off], dtype=torch.int32, device=device)
+            _, final_state = chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+                q=q[:, off:].contiguous(),
+                k=k[:, off:].contiguous(),
+                v=v[:, off:].contiguous(),
+                g=g[:, off:].contiguous(),
+                beta=beta[:, off:].contiguous(),
+                cu_seqlens=cu2,
+                scale=scale,
+                initial_state=state1.contiguous(),
+                output_final_state=True,
+                validate_cu_seqlens=False,
+                gate_is_exp=False,
+                output=core_out[:, off:],
+            )
+            assert final_state is not None
+        else:
+            starts = [0]
+            for seq_len in q_lens:
+                starts.append(starts[-1] + int(seq_len))
+            cu1_list = [0]
+            idx1_chunks: list[torch.Tensor] = []
+            for s in range(num_prefills):
+                l1 = int(offsets[s]) if 0 < offsets[s] < q_lens[s] else int(q_lens[s])
+                cu1_list.append(cu1_list[-1] + l1)
+                idx1_chunks.append(
+                    torch.arange(
+                        starts[s], starts[s] + l1, dtype=torch.int64, device=device
+                    )
+                )
+            idx1 = torch.cat(idx1_chunks)
+            cu1 = torch.tensor(cu1_list, dtype=torch.int32, device=device)
+            out1, state1 = chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+                q=q.index_select(1, idx1).contiguous(),
+                k=k.index_select(1, idx1).contiguous(),
+                v=v.index_select(1, idx1).contiguous(),
+                g=g.index_select(1, idx1).contiguous(),
+                beta=beta.index_select(1, idx1).contiguous(),
+                cu_seqlens=cu1,
+                scale=scale,
+                initial_state=initial_state.contiguous(),
+                output_final_state=True,
+                validate_cu_seqlens=False,
+                gate_is_exp=False,
+            )
+            assert state1 is not None
+            core_out[0].index_copy_(0, idx1, out1[0])
+            checkpoint_state[first:].copy_(state1)
+            final_state = state1.clone()
+
+            cu2_list = [0]
+            idx2_chunks: list[torch.Tensor] = []
+            for s in split_seqs:
+                off = int(offsets[s])
+                seq_len = int(q_lens[s])
+                cu2_list.append(cu2_list[-1] + (seq_len - off))
+                idx2_chunks.append(
+                    torch.arange(
+                        starts[s] + off,
+                        starts[s] + seq_len,
+                        dtype=torch.int64,
+                        device=device,
+                    )
+                )
+            idx2 = torch.cat(idx2_chunks)
+            cu2 = torch.tensor(cu2_list, dtype=torch.int32, device=device)
+            split_idx_t = torch.tensor(split_seqs, dtype=torch.int64, device=device)
+            init2 = state1.index_select(0, split_idx_t).contiguous()
+            out2, state2 = chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
+                q=q.index_select(1, idx2).contiguous(),
+                k=k.index_select(1, idx2).contiguous(),
+                v=v.index_select(1, idx2).contiguous(),
+                g=g.index_select(1, idx2).contiguous(),
+                beta=beta.index_select(1, idx2).contiguous(),
+                cu_seqlens=cu2,
+                scale=scale,
+                initial_state=init2,
+                output_final_state=True,
+                validate_cu_seqlens=False,
+                gate_is_exp=False,
+            )
+            assert state2 is not None
+            core_out[0].index_copy_(0, idx2, out2[0])
+            final_state.index_copy_(0, split_idx_t, state2)
+
         self._checkpoint_exporter.export(
             checkpoint,
             raw_qkv=conv_input,
@@ -3856,9 +4075,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         mixed_qkv, output_gate_flat = mixed_qkvz.split(
             [qkv_size, self.value_dim // self.tp_size], dim=-1
         )
-        output_gate = output_gate_flat.reshape(
-            output_gate_flat.size(0), -1, self.head_v_dim
-        )
+        local_v_heads = self.num_v_heads // self.tp_size
+        output_gate = output_gate_flat.unflatten(-1, (local_v_heads, self.head_v_dim))
         b, a = self.split_ba(ba)
         self._forward_core_fused_norm(
             mixed_qkv=mixed_qkv,
@@ -3866,6 +4084,177 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             a=a,
             output_gate=output_gate,
             core_attn_out=core_attn_out,
+        )
+
+    def _can_use_sm70_spec_verify_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        output_gate: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> bool:
+        if not self._sm70_gdn_verify_gated_norm_enabled or self.use_replayssm:
+            return False
+        if (
+            attn_metadata.spec_sequence_masks is None
+            or attn_metadata.num_prefills != 0
+            or attn_metadata.num_decodes != 0
+            or attn_metadata.num_spec_decodes <= 0
+            or attn_metadata.num_actual_tokens <= 0
+        ):
+            return False
+        state_indices = attn_metadata.spec_state_indices_tensor
+        if (
+            state_indices is None
+            or attn_metadata.spec_query_start_loc is None
+            or mixed_qkv.dtype != torch.float16
+            or output_gate.dtype != torch.float16
+            or self.kv_cache[1].dtype != torch.float32
+        ):
+            return False
+        per_request = int(state_indices.shape[1]) if state_indices.ndim == 2 else 1
+        local_v_heads = self.num_v_heads // self.tp_size
+        return (
+            per_request <= 16
+            and attn_metadata.num_actual_tokens <= attn_metadata.num_spec_decodes * 16
+            and attn_metadata.num_spec_decodes * local_v_heads <= 4096
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+        )
+
+    def _forward_core_sm70_spec_verify_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> None:
+        state_indices = attn_metadata.spec_state_indices_tensor
+        cu_seqlens = attn_metadata.spec_query_start_loc
+        num_accepted_tokens = attn_metadata.num_accepted_tokens
+        assert state_indices is not None
+        assert cu_seqlens is not None
+
+        num_requests = attn_metadata.num_spec_decodes
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        ssm_state = self.kv_cache[1]
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        qkv_spec = mixed_qkv[:num_actual_tokens]
+        spec_out = core_attn_out[:num_actual_tokens]
+        cu_c = cu_seqlens[: num_requests + 1]
+        if not cu_c.is_contiguous():
+            cu_c = cu_c.contiguous()
+
+        use_native_conv = (
+            self._sm70_gdn_conv_spec_enabled
+            and self.conv1d.bias is None
+            and self.activation in ("silu", "swish")
+            and self.conv_kernel_size == 4
+            and conv_weights.dtype == torch.float16
+            and conv_state.dtype == torch.float16
+            and num_accepted_tokens is not None
+            and state_indices.dtype == torch.int32
+            and num_accepted_tokens.dtype == torch.int32
+            and cu_c.dtype == torch.int32
+            and (num_actual_tokens % num_requests) == 0
+            and 1 <= (num_actual_tokens // num_requests) <= 16
+            and conv_state.size(2) >= (num_actual_tokens // num_requests) + 2
+            and qkv_spec.stride(1) == 1
+            and spec_out.is_contiguous()
+        )
+        if use_native_conv:
+            assert num_accepted_tokens is not None
+            acc_c = num_accepted_tokens[:num_requests]
+            if not acc_c.is_contiguous():
+                acc_c = acc_c.contiguous()
+            torch.ops._C.sm70_gdn_causal_conv1d_spec_out(
+                qkv_spec,
+                conv_weights,
+                conv_state,
+                state_indices[:num_requests, 0],
+                acc_c,
+                cu_c,
+                spec_out,
+            )
+        else:
+            qkv_spec = causal_conv1d_update(
+                qkv_spec,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=state_indices[:num_requests, 0],
+                num_accepted_tokens=num_accepted_tokens,
+                query_start_loc=cu_c,
+                max_query_len=state_indices.size(-1),
+                validate_data=False,
+            )
+
+        qkv_c = (
+            qkv_spec
+            if (
+                qkv_spec.stride(1) == 1
+                and qkv_spec.stride(0) % 4 == 0
+                and qkv_spec.data_ptr() % 8 == 0
+            )
+            else qkv_spec.contiguous()
+        )
+        a_spec = a[:num_actual_tokens]
+        b_spec = b[:num_actual_tokens]
+        a_c = a_spec if a_spec.stride(-1) == 1 else a_spec.contiguous()
+        b_c = b_spec if b_spec.stride(-1) == 1 else b_spec.contiguous()
+        z_spec = output_gate[:num_actual_tokens]
+        z_c = (
+            z_spec
+            if (
+                z_spec.stride(2) == 1
+                and z_spec.stride(1) == 128
+                and z_spec.stride(0) % 4 == 0
+                and z_spec.data_ptr() % 8 == 0
+            )
+            else z_spec.contiguous()
+        )
+        per_request = int(state_indices.shape[1]) if state_indices.ndim == 2 else 1
+        local_k_heads = self.num_k_heads // self.tp_size
+        local_v_heads = self.num_v_heads // self.tp_size
+        norm_eps = (
+            -float(self.norm.eps)
+            if self.norm.activation == "sigmoid"
+            else float(self.norm.eps)
+        )
+        torch.ops._C.sm70_gdn_verify_gated_norm_out(
+            qkv_c,
+            a_c,
+            b_c,
+            self.A_log,
+            self.dt_bias,
+            ssm_state,
+            spec_out,
+            cu_c,
+            state_indices,
+            num_accepted_tokens,
+            local_k_heads,
+            local_v_heads,
+            self.head_k_dim**-0.5,
+            1,
+            None,
+            None,
+            None,
+            per_request if num_requests > 1 else max(1, min(16, num_actual_tokens)),
+            None,
+            None,
+            None,
+            z_c,
+            self.norm.weight,
+            norm_eps,
         )
 
     def _can_use_fused_gdn_mtp_decode(
@@ -3933,6 +4322,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
+        if self._can_use_sm70_spec_verify_fused_norm(
+            mixed_qkv, output_gate, attn_metadata
+        ):
+            self._forward_core_sm70_spec_verify_fused_norm(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                output_gate=output_gate,
+                core_attn_out=core_attn_out,
+                attn_metadata=attn_metadata,
+            )
+            return
         if (
             self._can_use_fused_gdn_mtp_decode(attn_metadata)
             and attn_metadata.num_prefills == 0
@@ -3953,11 +4354,36 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
         )
         num_actual_tokens = attn_metadata.num_actual_tokens
-        self._rms_norm_gated_cuda(
-            core_attn_out[:num_actual_tokens],
-            output_gate[:num_actual_tokens],
-            core_attn_out[:num_actual_tokens],
-        )
+        if num_actual_tokens > 0:
+            x_act = core_attn_out[:num_actual_tokens]
+            z_act = output_gate[:num_actual_tokens]
+            if (
+                self._sm70_gdn_rmsnorm_gated_enabled
+                and x_act.dtype == torch.float16
+                and z_act.dtype == torch.float16
+                and x_act.is_contiguous()
+                and self.norm.activation in ("silu", "swish")
+                and self.norm.weight.dtype in (torch.float16, torch.float32)
+            ):
+                z_c = (
+                    z_act
+                    if (
+                        z_act.stride(2) == 1
+                        and z_act.stride(1) == 128
+                        and z_act.stride(0) % 4 == 0
+                        and z_act.data_ptr() % 8 == 0
+                    )
+                    else z_act.contiguous()
+                )
+                torch.ops._C.sm70_gdn_rmsnorm_gated_out(
+                    x_act,
+                    z_c,
+                    self.norm.weight,
+                    x_act,
+                    float(self.norm.eps),
+                )
+            else:
+                self._rms_norm_gated_cuda(x_act, z_act, x_act)
 
 
 @eager_break_during_capture

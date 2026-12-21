@@ -181,9 +181,24 @@ def load_or_build(cfile: str, dense_fn, w8: torch.Tensor, s8: torch.Tensor, dev)
     return out
 
 
+def _reconstruct_dense_rows(head, w8: torch.Tensor, s8: torch.Tensor, V: int, dev) -> torch.Tensor:
+    """Reconstruct exact FP16 head rows [V, 5120] on cache miss."""
+    try:
+        from vllm.model_executor.models.qwen3_5_mtp_sm70_head import _hot_rows
+
+        return _hot_rows(head, torch.arange(V, device=dev, dtype=torch.int64))
+    except ImportError:
+        out = torch.empty((V, HD), dtype=torch.float16, device=dev)
+        for b in range(0, V, 8192):
+            e = min(b + 8192, V)
+            out[b:e] = (
+                w8[b:e].view(torch.float8_e4m3fn).float() * s8[b:e, None]
+            ).half()
+        return out
+
+
 def prepare(head, vllm_config, rerank: str):
     """codes, rowf (and the rerank rows) for this rank's shard; cached on disk"""
-    from vllm.model_executor.models.qwen3_5_mtp_sm70_head import _hot_rows
     dev = head.weight.device
     start = head.shard_indices.org_vocab_start_index
     end = head.shard_indices.org_vocab_end_index
@@ -200,7 +215,7 @@ def prepare(head, vllm_config, rerank: str):
     # the rows 1Cat reranks against (its _hot_rows: the head's own kernel on identity blocks); only built on a cache miss
     # ([head] with the unified head, _hot_rows runs our fp8_head.cu logits kernel, so the build-time check below also
     # proves that kernel's weights equal fp16(checkpoint code x scale))
-    out = load_or_build(cfile, lambda: _hot_rows(head, torch.arange(V, device=dev, dtype=torch.int64)), w8, s8, dev)
+    out = load_or_build(cfile, lambda: _reconstruct_dense_rows(head, w8, s8, V, dev), w8, s8, dev)
     if hc is not None and rerank == "fp8" and out["exact_fp8"]:          # [head] no second FP8 copy
         del w8, s8
         out.update(rerank="fp8q", hc=hc, start=start)
@@ -213,9 +228,9 @@ def prepare(head, vllm_config, rerank: str):
         out["w8"], out["s8"] = w8, s8
         out.pop("dense", None)
     else:
-        del w8, s8
         if "dense" not in out:
-            out["dense"] = _hot_rows(head, torch.arange(V, device=dev, dtype=torch.int64))
+            out["dense"] = _reconstruct_dense_rows(head, w8, s8, V, dev)
+        del w8, s8
     out["rerank"] = rerank
     out["start"] = start
     torch.cuda.empty_cache()
@@ -299,6 +314,15 @@ class ScreenHead(torch.nn.Module):
     @property
     def quant_method(self):
         return self
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            head = self._modules.get("head")
+            if head is not None and hasattr(head, name):
+                return getattr(head, name)
+            raise
 
     def apply(self, layer, x, bias=None):
         return self.head.quant_method.apply(self.head, x, bias)

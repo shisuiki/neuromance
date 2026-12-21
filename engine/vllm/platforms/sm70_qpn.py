@@ -232,6 +232,20 @@ def _sm70_fp8_qpn8_linear_impl(
     m = x.shape[0]
     if m == 0:
         return
+    if group_scales.dtype == torch.float16:
+        from vllm.model_executor.kernels.linear.qpn import fp8 as qpn_fp8
+
+        qpn_fp8.dispatch_channel_rows(
+            out,
+            x,
+            codes,
+            group_scales,
+            split_k,
+            accumulator_chains,
+            prefetch_codes,
+            gated_silu,
+        )
+        return
     qpn_ops = ensure_sm70_qpn_loaded()
     k = x.shape[1]
     n_pad = codes.shape[1]
@@ -544,6 +558,17 @@ def prepare_fp8_layer_for_sm70_qpn8(
     layer._sm70_fp8_qpn8_split_k = int(cfg[0])
     layer._sm70_fp8_qpn8_nacc = int(cfg[1])
     layer._sm70_fp8_qpn8_prefetch = bool(cfg[2])
+    if not block_quant:
+        # Expose 1Cat-compatible QPN8 metadata so Volta plugins (q27fuse) can
+        # reuse the exact same packed codes and fp16 group scales with 0 extra bytes.
+        layer.sm70_fp8_qpn8 = True
+        layer.sm70_fp8_turbomind = True
+        layer.sm70_fp8_batch_tm = False
+        if scale_name != "weight_scale_inv":
+            layer.weight_scale_inv = getattr(layer, scale_name)
+        layer.sm70_fp8_qpn8_split_k = int(cfg[0])
+        layer.sm70_fp8_qpn8_nacc = int(cfg[1])
+        layer.sm70_fp8_qpn8_prefetch = bool(cfg[2])
     logger.info_once(
         "SM70 FP8 QPN8 native Volta kernels active (single weight layout: "
         "QPN8 decode M<=64, shared-workspace cuBLAS prefill M>64)."

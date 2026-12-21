@@ -150,7 +150,7 @@ def packed_topk_reason(
         return "requires_sm70_cuda"
     if tp_size not in (2, 4):
         return "unmeasured_tp_size"
-    if values.ndim != 2 or not 1 <= values.shape[0] <= 64:
+    if values.ndim != 2 or not 1 <= values.shape[0] <= 256:
         return "unmeasured_row_count"
     if not 1 <= values.shape[1] <= 128:
         return "unmeasured_candidate_count"

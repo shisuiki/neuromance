@@ -979,8 +979,23 @@ class Q27DFly2Speculator(_SpeculatorBase):
                 custom = lp._maybe_custom_top1_argmax(pairs)
                 if custom is not None:
                     return custom
-            from vllm.distributed import tensor_model_parallel_all_gather
-            gathered = tensor_model_parallel_all_gather(pairs, dim=-1).view(B, self.tp_size, 2)
+            try:
+                from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
+
+                hcx = current_hcx_runtime()
+                if hcx is not None:
+                    top = hcx.top1(pairs)
+                    if top is not None:
+                        return top
+            except Exception:
+                pass
+            from vllm.model_executor.layers import logits_processor as LP
+            _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
+            gathered = _try_ca_gather(pairs, self.tp_size) if _try_ca_gather is not None else None
+            if gathered is None:
+                from vllm.distributed import tensor_model_parallel_all_gather
+                gathered = tensor_model_parallel_all_gather(pairs, dim=-1)
+            gathered = gathered.view(B, self.tp_size, 2)
             return gathered[:, :, 1].gather(dim=-1, index=gathered[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(-1).to(torch.int64)
         if hasattr(self.target_lm, "get_top_tokens"):
             return self.target_lm.get_top_tokens(h_corr)

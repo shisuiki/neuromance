@@ -42,6 +42,7 @@ def ensure_sm70_comm_loaded() -> Any:
         sources = [
             comm_dir / "sm70_comm_bindings.cpp",
             comm_dir / "sm70_ring_collectives.cu",
+            comm_dir / "sm70_tp4_arn.cu",
             comm_dir / "hc_ll_shard_sm70.cu",
             comm_dir / "exact_row_reduce.cu",
             comm_dir / "compact_half_topk_sm70.cu",

@@ -17,6 +17,8 @@ _TOPK = 512
 _MAX_TIE_CAP = 8192
 _MAX_ROWS = 64
 _TOPK_WS: dict[torch.device, tuple[torch.Tensor, ...]] = {}
+_SCORES_WS: dict[torch.device, torch.Tensor] = {}
+_VIS_WS: dict[torch.device, torch.Tensor] = {}
 
 
 def _fused_topk_workspace(device: torch.device) -> tuple[torch.Tensor, ...]:
@@ -31,6 +33,28 @@ def _fused_topk_workspace(device: torch.device) -> tuple[torch.Tensor, ...]:
         )
         _TOPK_WS[device] = ws
     return ws
+
+
+def _scores_workspace(
+    device: torch.device, m: int, columns: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    vis = _VIS_WS.get(device)
+    if vis is None:
+        vis = torch.empty((_MAX_ROWS,), dtype=torch.int32, device=device)
+        _VIS_WS[device] = vis
+    need = m * columns
+    buf = _SCORES_WS.get(device)
+    if buf is not None and buf.numel() >= need:
+        return buf[:need].view(m, columns), vis[:m]
+    if not torch.cuda.is_current_stream_capturing():
+        alloc_elems = _MAX_ROWS * columns
+        buf = torch.empty((alloc_elems,), dtype=torch.float32, device=device)
+        _SCORES_WS[device] = buf
+        return buf[:need].view(m, columns), vis[:m]
+    return (
+        torch.empty((m, columns), dtype=torch.float32, device=device),
+        vis[:m],
+    )
 
 
 def load_operator() -> bool:
@@ -78,8 +102,7 @@ def _run_topk_chunk(
     ws_hist, ws_greater, ws_tie_keys, ws_tie_idx, ws_meta = _fused_topk_workspace(
         q.device
     )
-    scores = torch.empty((m, columns), dtype=torch.float32, device=q.device)
-    visible = torch.empty(m, dtype=torch.int32, device=q.device)
+    scores, visible = _scores_workspace(q.device, m, columns)
     torch.ops.vllm_sm70_qsa_indexer.run_topk(
         out_blocks,
         scores,

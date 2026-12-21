@@ -27,6 +27,19 @@ export VLLM_USE_SPINLOOP_EXT=1
 export VLLM_V41_PIN_CORES=12,13,14,15
 export VLLM_V41_PIN_ENGINE=16
 
+IS_NEUROMANCE=0
+LAUNCH=("${VENV}/bin/vllm")
+if [[ "$(basename "$VENV")" == *neuromance* ]] || [[ "${NEUROMANCE_VF:-0}" == "1" ]]; then
+  IS_NEUROMANCE=1
+  export PATH="/data/neuromance/bin:/usr/local/cuda-12.9/bin:${VENV}/bin:${PATH}"
+  export Q4S_SM70_CUDA_HOME=/usr/local/cuda-12.9
+  export Q27_SM70_CUDA_HOME=/usr/local/cuda-12.9
+  export LD_LIBRARY_PATH="/data/neuromance/nccl-cu12:${LD_LIBRARY_PATH:-}"
+  if [[ -x /data/neuromance/bin/vf ]]; then
+    LAUNCH=(/data/neuromance/bin/vf "${VENV}/bin/vllm")
+  fi
+fi
+
 export Q4S_FUSE=0
 export Q27_FUSE=0
 export INKLING_V100=0
@@ -58,7 +71,7 @@ case "$MODE" in
       --mm-encoder-attn-backend TORCH_SDPA
       -tp 4 --dtype half
       --gpu-memory-utilization 0.88
-      --num-gpu-blocks-override 160
+      --num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE:-160}"
       --max-model-len 163840 --max-num-seqs 16 --max-num-batched-tokens 8192
       --block-size 2048 --mamba-block-size 2048
       --attention-backend FLASH_ATTN_V100
@@ -74,9 +87,9 @@ case "$MODE" in
       VLLM_ARGS+=(--kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"HoneycombTieredOffloadingSpec","cpu_bytes_to_use":30064771072,"eviction_policy":"lru","secondary_tiers":[]}}')
     elif [[ "$MODE" == "q4s_tier2" ]]; then
       rm -rf "${RING_DIR}/q4s"
-      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":7516192768,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q4s\",\"max_bytes\":34359738368,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}")
+      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":7516192768,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q4s\",\"max_bytes\":34359738368,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}}")
     elif [[ "$MODE" == "q4s_tier2_warm" ]]; then
-      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":7516192768,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q4s\",\"max_bytes\":34359738368,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}")
+      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":7516192768,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q4s\",\"max_bytes\":34359738368,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}}")
       BENCH_ARGS+=(--round2-only)
     fi
     ;;
@@ -113,7 +126,7 @@ case "$MODE" in
 
     if [[ "$MODE" == "q27_tier2" ]]; then
       rm -rf "${RING_DIR}/q27"
-      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":6442450944,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q27\",\"max_bytes\":25769803776,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}")
+      VLLM_ARGS+=(--kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"HoneycombTieredOffloadingSpec\",\"cpu_bytes_to_use\":6442450944,\"eviction_policy\":\"lru\",\"secondary_tiers\":[{\"type\":\"honeycomb_flash_ring\",\"ring_dir\":\"${RING_DIR}/q27\",\"max_bytes\":25769803776,\"n_read_threads\":16,\"n_write_threads\":8,\"direct_io\":true,\"shared_index\":true,\"log_interval_s\":10.0}]}}")
     fi
     ;;
 
@@ -144,7 +157,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Launching $MODE on port $PORT (log: $LOG) ==="
-"${VENV}/bin/vllm" serve "${VLLM_ARGS[@]}" --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
+"${LAUNCH[@]}" serve "${VLLM_ARGS[@]}" --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
 SRV_PID=$!
 
 # Wait for /health

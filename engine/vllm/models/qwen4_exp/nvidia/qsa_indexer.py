@@ -22,7 +22,7 @@ from ..common.qsa_indexer import (
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
-from .ops.qsa_prepare import qsa_prepare
+from .ops.qsa_prepare import qsa_pre_indexer, qsa_prepare
 
 if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
@@ -343,62 +343,101 @@ class QSAIndexer(nn.Module):
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
             )
         else:
-            # Unfused reference path
-            q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
-            q = apply_qsa_rope(self.rotary_emb, positions, q)
-            q = q.to(self.indexer_dtype)
-
-            raw_key_cache = raw_key_state_cache.key_cache
-            rope_position_cache = raw_key_state_cache.rope_position_cache
-            if rope_position_cache is None:
-                position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(
-                    -1, 1, 3
+            used_fused_idx = False
+            q: torch.Tensor | None = None
+            if self.use_fused_pre_indexer and self.indexer_dtype == projected_q.dtype:
+                q_buf = projected_q.new_empty(
+                    num_tokens,
+                    self.index_n_heads,
+                    self.index_head_dim,
+                    dtype=self.indexer_dtype,
                 )
-            else:
-                position_rows = canonical_qsa_rope_positions(positions).to(
-                    device=raw_key_cache.device
-                )
-            pooled, first_positions = qsa_compress_groups_with_ratio(
-                raw_keys.reshape(-1, 1, self.index_head_dim),
-                position_rows,
-                raw_key_cache,
-                raw_metadata.block_table,
-                raw_metadata.token_to_req,
-                raw_metadata.query_start_loc,
-                raw_metadata.logical_positions,
-                compressed_metadata.slot_mapping,
-                self.compress_ratio,
-                rope_position_cache,
-            )
-            compressed_keys = self.k_layernorm(
-                pooled.reshape(-1, self.index_head_dim)
-            ).reshape(-1, 1, self.index_head_dim)
-            if getattr(self.rotary_emb, "mrope_section", None):
-                first_positions = first_positions.transpose(0, 1)
-            else:
-                first_positions = first_positions[:, 0]
-            compressed_keys = apply_qsa_rope(
-                self.rotary_emb,
-                first_positions,
-                compressed_keys,
-            )
-            qsa_store_cache_rows(
-                compressed_key_cache,
-                compressed_metadata.slot_mapping,
-                compressed_keys,
-            )
-            qsa_store_cache_rows(
-                raw_key_cache,
-                raw_metadata.slot_mapping,
-                raw_keys,
-            )
-            if rope_position_cache is not None:
-                qsa_store_cache_rows(
-                    rope_position_cache,
+                used_fused_idx = qsa_pre_indexer(
+                    projected_q,
+                    raw_keys,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    self.q_layernorm.variance_epsilon,
+                    q_buf,
+                    raw_key_state_cache.kv_cache,
                     raw_metadata.slot_mapping,
-                    position_rows,
+                    raw_metadata.block_table,
+                    raw_metadata.query_start_loc,
+                    raw_metadata.logical_positions,
+                    compressed_key_cache,
+                    compressed_metadata.slot_mapping,
+                    compressed_metadata.k_work_metadata,
+                    compress_ratio=self.compress_ratio,
+                    mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+                    rope_pos_offset=(
+                        raw_key_state_cache.rope_position_offset
+                        if raw_key_state_cache.rope_position_cache is not None
+                        else None
+                    ),
+                    skip_q=self.skip_topk,
                 )
+                if used_fused_idx:
+                    q = q_buf
+            if not used_fused_idx:
+                # Unfused reference path
+                q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
+                q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
+                q = apply_qsa_rope(self.rotary_emb, positions, q)
+                q = q.to(self.indexer_dtype)
+
+                raw_key_cache = raw_key_state_cache.key_cache
+                rope_position_cache = raw_key_state_cache.rope_position_cache
+                if rope_position_cache is None:
+                    position_rows = raw_metadata.logical_positions.view(
+                        -1, 1, 1
+                    ).expand(-1, 1, 3)
+                else:
+                    position_rows = canonical_qsa_rope_positions(positions).to(
+                        device=raw_key_cache.device
+                    )
+                pooled, first_positions = qsa_compress_groups_with_ratio(
+                    raw_keys.reshape(-1, 1, self.index_head_dim),
+                    position_rows,
+                    raw_key_cache,
+                    raw_metadata.block_table,
+                    raw_metadata.token_to_req,
+                    raw_metadata.query_start_loc,
+                    raw_metadata.logical_positions,
+                    compressed_metadata.slot_mapping,
+                    self.compress_ratio,
+                    rope_position_cache,
+                )
+                compressed_keys = self.k_layernorm(
+                    pooled.reshape(-1, self.index_head_dim)
+                ).reshape(-1, 1, self.index_head_dim)
+                if getattr(self.rotary_emb, "mrope_section", None):
+                    first_positions = first_positions.transpose(0, 1)
+                else:
+                    first_positions = first_positions[:, 0]
+                compressed_keys = apply_qsa_rope(
+                    self.rotary_emb,
+                    first_positions,
+                    compressed_keys,
+                )
+                qsa_store_cache_rows(
+                    compressed_key_cache,
+                    compressed_metadata.slot_mapping,
+                    compressed_keys,
+                )
+                qsa_store_cache_rows(
+                    raw_key_cache,
+                    raw_metadata.slot_mapping,
+                    raw_keys,
+                )
+                if rope_position_cache is not None:
+                    qsa_store_cache_rows(
+                        rope_position_cache,
+                        raw_metadata.slot_mapping,
+                        position_rows,
+                    )
+            assert q is not None
 
         if self.skip_topk:
             if out is None:

@@ -3006,7 +3006,9 @@ def _run_v035_hmma_prefill(
                 del q_pad, out_pad
                 if output_gate is not None:
                     output[:n_grp].mul_(
-                        torch.sigmoid(output_gate[:n_grp].view_as(output[:n_grp]).float()).to(output.dtype)
+                        torch.sigmoid(
+                            output_gate[:n_grp].reshape_as(output[:n_grp]).float()
+                        ).to(output.dtype)
                     )
                 if not _V035_LOGGED_PAGE4:
                     _V035_LOGGED_PAGE4 = True
@@ -3067,6 +3069,7 @@ def _install_v035(chunk64_ok: bool) -> None:
     orig_init = Qwen4ExpQSAAttention.__init__
     orig_get_kv_cfg = Qwen4ExpQSAAttention.get_kv_cache_config
     orig_bind_kv_cache = Qwen4ExpQSAAttention.bind_kv_cache
+    orig_forward = Qwen4ExpQSAAttention.forward
     orig_run_qsa = Qwen4ExpQSAAttention._run_qsa
     orig_do_kv_update = Qwen4ExpQSAImpl.do_kv_cache_update
 
@@ -3187,6 +3190,51 @@ def _install_v035(chunk64_ok: bool) -> None:
                 chunk64_ok,
             )
 
+    def _nvfp4_forward_v035(
+        self: Any,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
+        if (
+            state is None
+            or hidden_states.dtype != torch.float16
+            or self.head_dim != 256
+            or self.num_kv_heads != 1
+            or positions.ndim != 1
+        ):
+            return orig_forward(self, positions, hidden_states)
+
+        qkv, _ = self.qkv_proj(hidden_states)
+        if self.fuse_indexer_projection:
+            qkv, projected_qk = qkv.split(
+                [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
+            )
+        else:
+            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        if qkv.stride(1) != 1:
+            qkv = qkv.contiguous()
+        # Zero-copy strided gate view; Q/K norm, RoPE, and NVFP4 KV store happen
+        # inside `_nvfp4_run_qsa_v035` via native CUDA `state.prep_write`.
+        gate = qkv[:, : 2 * self.q_size].unflatten(
+            -1, (self.num_heads, 2, self.head_dim)
+        )[:, :, 1, :]
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        self._run_qsa(
+            projected_qk,
+            positions,
+            None,
+            None,
+            None,
+            attn_output,
+            gate,
+            qkv,
+        )
+        flat_output = attn_output.view(num_tokens, -1)
+        output, _ = self.o_proj(flat_output)
+        return output
+
     def _nvfp4_run_qsa_v035(
         self: Any,
         projected_qk: torch.Tensor,
@@ -3224,10 +3272,20 @@ def _install_v035(chunk64_ok: bool) -> None:
             return
 
         indexer_metadata = metadata[self.indexer.raw_key_cache.prefix]
-        assert query is not None and key is not None and value is not None and output_gate is not None
+        fused_raw_qkv = query is None
+        assert output_gate is not None
+        if not fused_raw_qkv:
+            assert key is not None and value is not None
         slot_slice = main_metadata.slot_mapping[:num_tokens]
         if not slot_slice.is_contiguous():
             slot_slice = slot_slice.contiguous()
+
+        pos_slice_cached: torch.Tensor | None = None
+        if fused_raw_qkv:
+            text_positions = positions[0] if positions.ndim == 2 else positions
+            pos_slice_cached = text_positions[:num_tokens]
+            if not pos_slice_cached.is_contiguous():
+                pos_slice_cached = pos_slice_cached.contiguous()
 
         is_capturing = torch.cuda.is_current_stream_capturing()
         max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
@@ -3243,20 +3301,38 @@ def _install_v035(chunk64_ok: bool) -> None:
             and state.host_kv16 is not None
             and state.host_slot_bytes > 0
         ):
-            pending_host_ev = state.start_async_host_write_kv(
-                key[:num_tokens],
-                value[:num_tokens],
-                slot_slice,
-            )
+            if fused_raw_qkv:
+                assert pos_slice_cached is not None
+                pending_host_ev = state.start_async_host_write_prep(
+                    qkv[:num_tokens],
+                    pos_slice_cached,
+                    self.rotary_emb.cos_sin_cache,
+                    self.k_norm.weight,
+                    float(self.q_norm.variance_epsilon),
+                    slot_slice,
+                )
+            else:
+                assert key is not None and value is not None
+                pending_host_ev = state.start_async_host_write_kv(
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    slot_slice,
+                )
         state._pending_host_write_ev = pending_host_ev
 
         try:
-            selected, _ = self.indexer(
-                projected_qk,
-                positions,
-                self.topk_indices_buffer[:num_tokens],
-                attn=self,
-            )
+            orig_skip_topk = bool(self.indexer.skip_topk)
+            if dense and not orig_skip_topk:
+                self.indexer.skip_topk = True
+            try:
+                selected, _ = self.indexer(
+                    projected_qk,
+                    positions,
+                    self.topk_indices_buffer[:num_tokens],
+                    attn=self,
+                )
+            finally:
+                self.indexer.skip_topk = orig_skip_topk
             if selected.shape != (num_tokens, self.indexer.block_topk):
                 raise RuntimeError("QSA indexer returned an invalid selection shape")
 
@@ -3264,12 +3340,19 @@ def _install_v035(chunk64_ok: bool) -> None:
             log_pos = indexer_metadata.logical_positions[:num_tokens]
             seq_lens = indexer_metadata.seq_lens
 
-            tok_indices = _expand_block_topk_to_tokens(
-                selected,
-                log_pos,
-                int(self.indexer.compress_ratio),
-                out_buf=getattr(self, "_v035_tok_indices_buf", None),
-            )
+            if dense:
+                tok_indices = getattr(self, "_v035_tok_indices_buf", None)
+                if tok_indices is None or tok_indices.shape[0] < num_tokens:
+                    tok_indices = selected
+                else:
+                    tok_indices = tok_indices[:num_tokens]
+            else:
+                tok_indices = _expand_block_topk_to_tokens(
+                    selected,
+                    log_pos,
+                    int(self.indexer.compress_ratio),
+                    out_buf=getattr(self, "_v035_tok_indices_buf", None),
+                )
             state.record_step(
                 tok_indices,
                 dense,
@@ -3281,14 +3364,34 @@ def _install_v035(chunk64_ok: bool) -> None:
             )
 
             skip_h = pending_host_ev is not None
-            state.write(
-                key[:num_tokens],
-                value[:num_tokens],
-                slot_slice,
-                block_table=main_metadata.block_table,
-                lengths=seq_lens,
-                skip_host_slab=skip_h,
-            )
+            if fused_raw_qkv:
+                assert pos_slice_cached is not None
+                prepared_q = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+                state.prep_write(
+                    qkv[:num_tokens],
+                    pos_slice_cached,
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    float(self.q_norm.variance_epsilon),
+                    prepared_q,
+                    slot_slice,
+                    block_table=main_metadata.block_table,
+                    lengths=seq_lens,
+                    skip_host_slab=skip_h,
+                )
+                query_act = prepared_q
+            else:
+                assert query is not None and key is not None and value is not None
+                state.write(
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    slot_slice,
+                    block_table=main_metadata.block_table,
+                    lengths=seq_lens,
+                    skip_host_slab=skip_h,
+                )
+                query_act = query[:num_tokens]
 
             # Transient HMMA FP16 prefill fast path (`M > 64` & `max_query_len > 32`, eager).
             max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
@@ -3298,7 +3401,7 @@ def _install_v035(chunk64_ok: bool) -> None:
                 and (max_q_len == 0 or max_q_len > 32)
                 and not is_capturing
                 and max_deq_blks > 0
-                and query.dtype == torch.float16
+                and query_act.dtype == torch.float16
             ):
                 bt_full = main_metadata.block_table
                 num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
@@ -3360,7 +3463,7 @@ def _install_v035(chunk64_ok: bool) -> None:
                         tmp_kv = torch.empty(
                             (u_cnt, 2, state.block_size, 1, 256),
                             dtype=torch.float16,
-                            device=query.device,
+                            device=query_act.device,
                         )
                         state.dequant_blocks_fp16(
                             uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
@@ -3371,7 +3474,7 @@ def _install_v035(chunk64_ok: bool) -> None:
                         _run_v035_hmma_prefill(
                             self,
                             state,
-                            query[:num_tokens],
+                            query_act,
                             tmp_kv,
                             selected,
                             tok_indices,
@@ -3391,7 +3494,7 @@ def _install_v035(chunk64_ok: bool) -> None:
                 output[num_tokens:].zero_()
 
             state.attend(
-                query[:num_tokens],
+                query_act,
                 None if dense else tok_indices,
                 main_metadata.block_table,
                 tok_to_req,
@@ -3405,7 +3508,7 @@ def _install_v035(chunk64_ok: bool) -> None:
             )
         finally:
             if state._pending_host_write_ev is not None:
-                torch.cuda.current_stream(query.device).wait_event(state._pending_host_write_ev)
+                torch.cuda.current_stream(output.device).wait_event(state._pending_host_write_ev)
                 state._pending_host_write_ev = None
 
     try:
@@ -3419,12 +3522,14 @@ def _install_v035(chunk64_ok: bool) -> None:
     _nvfp4_get_kv_cfg_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
     _nvfp4_do_kv_update_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
     _nvfp4_bind_kv_cache_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+    _nvfp4_forward_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
     _nvfp4_run_qsa_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
 
     Qwen4ExpQSAAttention.__init__ = _nvfp4_init_v035  # type: ignore[method-assign]
     Qwen4ExpQSAAttention.get_kv_cache_config = _nvfp4_get_kv_cfg_v035  # type: ignore[method-assign]
     Qwen4ExpQSAImpl.do_kv_cache_update = _nvfp4_do_kv_update_v035  # type: ignore[method-assign]
     Qwen4ExpQSAAttention.bind_kv_cache = _nvfp4_bind_kv_cache_v035  # type: ignore[method-assign]
+    Qwen4ExpQSAAttention.forward = _nvfp4_forward_v035  # type: ignore[method-assign]
     Qwen4ExpQSAAttention._run_qsa = _nvfp4_run_qsa_v035  # type: ignore[method-assign]
 
     # Align Mamba page_size_padded to our NVFP4 QSA page size (2 * block_size * 148 B)

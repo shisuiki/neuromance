@@ -422,6 +422,9 @@ class CudaPlatformBase(Platform):
         """Keep headroom for Volta transient prefill buffers not exercised by empty-KV profile_run."""
         if not cls.is_volta_device():
             return 0
+        override_mb = (os.environ.get("NEUROMANCE_KV_TRANSIENT_RESERVE_MB") or "").strip()
+        if override_mb:
+            return max(0, int(float(override_mb) * (1 << 20)))
         sc = getattr(vllm_config, "scheduler_config", None)
         max_batched = int(getattr(sc, "max_num_batched_tokens", 0) or 0)
         if max_batched >= 8192:

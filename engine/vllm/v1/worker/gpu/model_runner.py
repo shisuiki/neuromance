@@ -1850,6 +1850,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
+            if (
+                input_batch.num_reqs > 0
+                and self.masked_token_ids is None
+                and grammar_output is None
+                and self.draft_early_exit is None
+            ):
+                from vllm.v1.worker.gpu.spec_decode.sm70_greedy_verify import (
+                    greedy_capability,
+                    maybe_sample_greedy,
+                )
+
+                greedy_out = maybe_sample_greedy(
+                    self.model,
+                    self.sampler,
+                    self.rejection_sampler,
+                    greedy_capability(self.device, self.lora_config is not None),
+                    sample_hidden_states,
+                    input_batch,
+                    grammar_output,
+                )
+                if greedy_out is not None:
+                    return greedy_out, greedy_out.num_sampled, greedy_out.num_rejected
+
             sparse_out: Any = None
             if (
                 input_batch.num_reqs > 0

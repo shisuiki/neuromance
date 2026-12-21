@@ -92,6 +92,7 @@ def apply():
     def _patch_decoder_layer(L):
         if getattr(L, "_q27_patched", False):
             return
+        import inspect
         orig_init = L.__init__
         orig_forward = L.forward
 
@@ -114,6 +115,10 @@ def apply():
                 self._q27_group = get_tp_group().unique_name
                 proj = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
                 proj.reduce_results = False
+                if layer_type == "linear_attention":
+                    self._q27_gdn_has_output = "output" in inspect.signature(self.linear_attn.forward).parameters
+                else:
+                    self._q27_attn_has_output = "output" in inspect.signature(self.self_attn.forward).parameters
                 if self.layer_idx != cfg.num_hidden_layers - 1:
                     self.mlp.down_proj.reduce_results = False
                 else:   # [prefill3] the model's final norm reads the WHOLE residual after this layer's post-attention boundary,
@@ -148,10 +153,16 @@ def apply():
             if self.layer_type == "linear_attention":
                 # take the GDN output as a value: passing a preallocated output buffer costs one extra copy kernel per
                 # layer (the buffer crosses the piecewise split at the recurrent core, so inductor must write it)
-                out = self.linear_attn(hidden_states=hidden_states, output=None)
+                if getattr(self, "_q27_gdn_has_output", True):
+                    out = self.linear_attn(hidden_states=hidden_states, output=None)
+                else:
+                    out = self.linear_attn(hidden_states)
             else:
-                out = torch.empty_like(hidden_states)
-                self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
+                if getattr(self, "_q27_attn_has_output", True) and not getattr(self.self_attn, "_ts_active", False):
+                    out = torch.empty_like(hidden_states)
+                    self.self_attn(hidden_states=hidden_states, output=out, positions=positions)
+                else:
+                    out = self.self_attn(positions=positions, hidden_states=hidden_states)
             hidden_states, residual = torch.ops.vllm.sm70_tp4_all_reduce_gemma_rms_norm(
                 out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon,
                 self._q27_group)
@@ -329,7 +340,7 @@ def apply_fp8():
     cls = S.CompressedTensorsW8A16Fp8
     if getattr(cls, "_q27_fp8_patched", False):
         return
-    pat = re.compile(r".*\.(in_proj_qkvz|qkv_proj|out_proj|o_proj|down_proj)$")
+    pat = re.compile(r".*\.(in_proj_qkvz|qkv_proj|out_proj|o_proj|gate_up_proj|down_proj)$")
     pat_dp_attn = re.compile(r".*\.self_attn\.o_proj$")
     pat_dp_mlp = re.compile(r".*\.mlp\.down_proj$")
     pat_dp_gdn = re.compile(r".*\.linear_attn\.out_proj$")
@@ -348,7 +359,8 @@ def apply_fp8():
                 and sc.dtype == torch.float16 and sc.numel() == w.shape[1] and w.shape[1] % 64 == 0
                 and w.shape[0] % 32 == 0):
             layer.q27_fp8 = True
-            layer.q27_fp8_native_args = self.native_ops.arguments
+            _nops = getattr(self, "native_ops", None)
+            layer.q27_fp8_native_args = getattr(_nops, "arguments", None) if _nops is not None else None
             is_target = (".layers." in pfx) and (".mtp." not in pfx) and (w.shape[1] == 5120)
             layer.q27_fp8_dp_mlp = bool(is_target and pat_dp_mlp.match(pfx))
             layer.q27_fp8_dp_attn = bool(is_target and pat_dp_attn.match(pfx))
@@ -375,10 +387,12 @@ def apply_fp8():
                     or (getattr(layer, "q27_fp8_dp_attn", False) and torch.compiler.is_compiling())
                 )
             )
+            _nops = getattr(self, "native_ops", None)
+            _nargs = getattr(_nops, "arguments", None) if _nops is not None else None
             op = torch.ops.vllm.q27_fp8_linear_dp if use_dp else torch.ops.vllm.q27_fp8_linear
             op(out2, x2, layer.weight, layer.weight_scale_inv,
                int(layer.sm70_fp8_qpn8_split_k), int(layer.sm70_fp8_qpn8_nacc),
-               bool(layer.sm70_fp8_qpn8_prefetch), self.native_ops.arguments)
+               bool(layer.sm70_fp8_qpn8_prefetch), _nargs)
             return out2.reshape(out_shape)
         if _orig_aw_has_output:
             return orig_aw(self, layer, x, bias, output)
@@ -411,7 +425,8 @@ def apply_qkprep():
             return
         rope = self.rotary_emb
         ok = (current_platform.is_cuda()
-              and current_platform.is_device_capability(70, device_id=torch.accelerator.current_device_index())
+              and (current_platform.is_device_capability(70, device_id=torch.accelerator.current_device_index())
+                   or getattr(current_platform, "is_volta_device", lambda *_: False)(torch.accelerator.current_device_index()))
               and model_config is not None and model_config.dtype == torch.float16
               and config.model_type == "qwen3_5_text" and self.attn_output_gate and self.num_kv_heads > 0
               and self.num_heads == 6 * self.num_kv_heads and self.head_dim == 256

@@ -106,7 +106,9 @@ def _gdn_in_ok(layer) -> str | None:
             and (getattr(layer, "enable_sm70_gdn_ba_verify", False)
                  or getattr(layer, "sm70_gdn_ba_verify_native", None) is not None)):
         return "1Cat's fused verify projection is off (no MTP verifier)"
-    if not (isinstance(qz, LinearBase) and isinstance(ba, LinearBase) and current_platform.is_device_capability(70)):
+    if not (isinstance(qz, LinearBase) and isinstance(ba, LinearBase)
+            and (current_platform.is_device_capability(70)
+                 or getattr(current_platform, "is_volta_device", lambda: False)())):
         return "projection modules"
     heads = layer.num_v_heads // layer.tp_size
     width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size + heads * layer.head_v_dim
@@ -260,5 +262,8 @@ def apply():
         ops.FP8_CFG = target_table()                 # ops.fp8_linear_impl / _fp8_cfg read it per call
         log.warning("q27fuse smallrows: Q27_SR_MLP=%d Q27_SR_FP8=%d Q27_SR_GDNIN=%d (from %d rows), gated gate_up %d..%d rows",
                     MLPV, FP8V, GDNIN, GDNIN_MIN, GATED_MIN, GATED_MAX)
-    apply_gdn_in()
-    apply_gated()
+    for _name, _fn in (("apply_gdn_in", apply_gdn_in), ("apply_gated", apply_gated)):
+        try:
+            _fn()
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse smallrows: skipped 1Cat-only %s (%s)", _name, exc)

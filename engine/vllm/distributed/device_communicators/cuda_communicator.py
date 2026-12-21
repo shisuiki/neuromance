@@ -128,6 +128,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.sm70_ring_comm = None
+        self.sm70_tp4_arn_comm = None
         self.hc_ll_comm = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -208,6 +209,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     device=self.device,
                     name=unique_name,
                 )
+                from .sm70_tp4_arn import Sm70Tp4ArnCommunicator
+
+                self.sm70_tp4_arn_comm = Sm70Tp4ArnCommunicator(
+                    cpu_group=self.cpu_group,
+                    device=self.device,
+                    rank_in_group=self.rank_in_group,
+                    world_size=self.world_size,
+                )
+                import os
+
+                if (os.environ.get("Q27_FUSE", "") or "0").strip() not in ("", "0"):
+                    self.sm70_tp4_arn_comm._ensure_ready()
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -529,6 +542,59 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = input_.clone()
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
+
+    def all_reduce_gemma_rms_norm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        arn_comm = getattr(self, "sm70_tp4_arn_comm", None)
+        if arn_comm is not None:
+            if not arn_comm._ctx and not arn_comm._failed and input_.shape[-1] == 5120:
+                arn_comm._ensure_ready()
+            if arn_comm.can_use(input_, residual, weight):
+                return arn_comm.run(input_, residual, weight, float(epsilon))
+        reduced = self.all_reduce(input_)
+        res_out = (
+            residual.clone()
+            if residual.dtype == torch.float32
+            else residual.to(torch.float32)
+        )
+        if (
+            reduced.ndim == 2
+            and reduced.is_cuda
+            and reduced.dtype in (torch.float16, torch.bfloat16)
+            and reduced.is_contiguous()
+            and res_out.shape == reduced.shape
+            and res_out.is_contiguous()
+            and weight.shape == (reduced.shape[1],)
+            and weight.is_contiguous()
+        ):
+            from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
+                gemma_add_rms_norm,
+            )
+
+            norm_out = gemma_add_rms_norm(reduced, res_out, weight, float(epsilon))
+            return norm_out, res_out
+        res_out = res_out + reduced.to(torch.float32)
+        var = res_out.pow(2).mean(dim=-1, keepdim=True)
+        norm_out = (
+            res_out
+            * torch.rsqrt(var + float(epsilon))
+            * (1.0 + weight.to(torch.float32))
+        ).to(reduced.dtype)
+        return norm_out, res_out
+
+    def sm70_tp4_all_reduce_gemma_rms_norm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.all_reduce_gemma_rms_norm(input_, residual, weight, float(epsilon))
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         ca_comm = self.ca_comm

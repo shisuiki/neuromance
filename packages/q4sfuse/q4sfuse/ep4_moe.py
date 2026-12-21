@@ -110,7 +110,7 @@ def is_ep4_skinny_prefill_enabled() -> bool:
 
 
 def _prealloc_tokens() -> int:
-    return max(64, int(os.environ.get("Q4S_EP4_PREALLOC_TOKENS", "512")))
+    return max(64, int(os.environ.get("Q4S_EP4_PREALLOC_TOKENS", "1024")))
 
 
 def _chunk_cap() -> int:

@@ -403,3 +403,146 @@ def test_regression_guards_ipc_sm70_q27_and_refine_v035() -> None:
     assert "uniform_token_count, *args, **kwargs" in ink_speck
     cfg_model = (ENGINE_ROOT / "vllm/config/model.py").read_text(encoding="utf-8")
     assert '"inkling2",' in cfg_model
+
+
+def test_m7_m8_full_exercised_parity_ports_ast_and_contracts() -> None:
+    """Verify Step 1-5 + M8 exercised fast-path parity ports parse cleanly and keep invariants."""
+    new_and_updated = [
+        ENGINE_ROOT / "vllm/distributed/device_communicators/sm70_tp4_arn.py",
+        ENGINE_ROOT / "vllm/distributed/device_communicators/cuda_communicator.py",
+        ENGINE_ROOT / "vllm/distributed/parallel_state.py",
+        ENGINE_ROOT / "vllm/model_executor/layers/fused_moe/sm70/mtp_projection.py",
+        ENGINE_ROOT / "vllm/model_executor/layers/logits_processor.py",
+        ENGINE_ROOT / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+        ENGINE_ROOT / "vllm/model_executor/layers/sm70_compact_topk.py",
+        ENGINE_ROOT / "vllm/model_executor/layers/sm70_topk_gather.py",
+        ENGINE_ROOT / "vllm/models/qwen3_5/nvidia/model.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/hyperconnection.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/model.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/qsa_indexer.py",
+        ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/sm70_hcx.py",
+        ENGINE_ROOT / "vllm/platforms/cuda.py",
+        ENGINE_ROOT / "vllm/platforms/sm70_comm.py",
+        ENGINE_ROOT / "vllm/platforms/sm70_qpn.py",
+        ENGINE_ROOT / "vllm/v1/sample/ops/topk_topp_triton.py",
+        ENGINE_ROOT / "vllm/v1/worker/gpu/model_runner.py",
+        ENGINE_ROOT / "vllm/v1/worker/gpu/sample/sampler.py",
+        ENGINE_ROOT / "vllm/v1/worker/gpu/spec_decode/sm70_greedy_verify.py",
+        PKGS_ROOT / "q27fuse/q27fuse/draftscreen.py",
+        PKGS_ROOT / "q27fuse/q27fuse/head.py",
+        PKGS_ROOT / "q27fuse/q27fuse/patch.py",
+        PKGS_ROOT / "q27fuse/q27fuse/smallrows.py",
+        PKGS_ROOT / "q27fuse/q27fuse/tail.py",
+        PKGS_ROOT / "q4sfuse/q4sfuse/breakable_cg.py",
+        PKGS_ROOT / "q4sfuse/q4sfuse/ep4_moe.py",
+        PKGS_ROOT / "q4sfuse/q4sfuse/spec_k.py",
+    ]
+    for p in new_and_updated:
+        assert p.is_file(), f"Missing file: {p}"
+        ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+
+    # 1. Single-call SM70 GDN spec-verify + sigmoid -eps + FlashQLA internal checkpoints
+    gdn_src = (
+        ENGINE_ROOT / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
+    ).read_text(encoding="utf-8")
+    assert 'self.norm.activation in ("silu", "swish", "sigmoid")' in gdn_src
+    assert 'self.gdn_prefill_backend in ("triton", "aiter_flydsl", "flashqla_sm70")' in gdn_src
+    assert "def _forward_flashqla_prefill_with_checkpoints(" in gdn_src
+    assert "sm70_gdn_verify_gated_norm_out" in gdn_src
+    assert "sm70_gdn_causal_conv1d_spec_out" in gdn_src
+    assert "sm70_gdn_rmsnorm_gated_out" in gdn_src
+
+    # 2. Compact top-k tie-preserving sort + M<=256 chunking (HCX, compact_topk, topk_gather)
+    tt_src = (ENGINE_ROOT / "vllm/v1/sample/ops/topk_topp_triton.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def sort_topk_with_vocab_ties(" in tt_src
+    assert "def _sort_topk_with_vocab_ties_kernel(" in tt_src
+    assert "256" in (ENGINE_ROOT / "vllm/model_executor/layers/sm70_compact_topk.py").read_text(
+        encoding="utf-8"
+    )
+    assert "256" in (ENGINE_ROOT / "vllm/model_executor/layers/sm70_topk_gather.py").read_text(
+        encoding="utf-8"
+    )
+    assert "256" in (ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/sm70_hcx.py").read_text(
+        encoding="utf-8"
+    )
+
+    # 3. Greedy verify & compact top-k target sampling wired cleanly into MRv2 + models
+    gv_src = (
+        ENGINE_ROOT / "vllm/v1/worker/gpu/spec_decode/sm70_greedy_verify.py"
+    ).read_text(encoding="utf-8")
+    assert "def maybe_sample_greedy(" in gv_src
+    assert "def greedy_capability(" in gv_src
+    sampler_src = (ENGINE_ROOT / "vllm/v1/worker/gpu/sample/sampler.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def can_use_sm70_greedy_token_fastpath(" in sampler_src
+    q4_model_src = (ENGINE_ROOT / "vllm/models/qwen4_exp/nvidia/model.py").read_text(
+        encoding="utf-8"
+    )
+    assert q4_model_src.count("def get_top_tokens(") == 2  # CausalLM + ConditionalGeneration
+
+    # 4. Native SM70 TP4 fused AR+GemmaRMSNorm (CUDA 12/13 ABI-safe) & QPN8 1Cat bridge
+    arn_cu = (ENGINE_ROOT / "csrc/sm70_comm/sm70_tp4_arn.cu").read_text(encoding="utf-8")
+    assert "sm70_tp4_arn_run" in arn_cu
+    assert ".sharedMemPerBlockOptin" not in arn_cu
+    assert ".multiProcessorCount" not in arn_cu
+    arn_py = (
+        ENGINE_ROOT / "vllm/distributed/device_communicators/sm70_tp4_arn.py"
+    ).read_text(encoding="utf-8")
+    assert "class Sm70Tp4ArnCommunicator" in arn_py
+    pstate_src = (ENGINE_ROOT / "vllm/distributed/parallel_state.py").read_text(
+        encoding="utf-8"
+    )
+    assert "sm70_tp4_all_reduce_gemma_rms_norm" in pstate_src
+    qpn_src = (ENGINE_ROOT / "vllm/platforms/sm70_qpn.py").read_text(encoding="utf-8")
+    assert "sm70_fp8_qpn8" in qpn_src and "weight_scale_inv" in qpn_src
+
+    # 5. Volta capability guards (vf 0.1.7 spoofed-capability safe) + breakable_cg TLS bridge
+    for p in (
+        ENGINE_ROOT / "vllm/model_executor/layers/fused_moe/sm70/mtp_projection.py",
+        PKGS_ROOT / "q27fuse/q27fuse/tail.py",
+        PKGS_ROOT / "q27fuse/q27fuse/smallrows.py",
+    ):
+        txt = p.read_text(encoding="utf-8")
+        assert "is_volta_device" in txt or "is_volta_gpu" in txt
+
+    bcg_src = (PKGS_ROOT / "q4sfuse/q4sfuse/breakable_cg.py").read_text(encoding="utf-8")
+    assert "BreakableCUDAGraphCapture" in bcg_src
+    assert "_tls.active" in bcg_src
+    ep4_src = (PKGS_ROOT / "q4sfuse/q4sfuse/ep4_moe.py").read_text(encoding="utf-8")
+    assert '"Q4S_EP4_PREALLOC_TOKENS", "1024"' in ep4_src
+    ds_src = (PKGS_ROOT / "q27fuse/q27fuse/draftscreen.py").read_text(encoding="utf-8")
+    assert "def _reconstruct_dense_rows(" in ds_src
+    assert "def __getattr__(self, name: str)" in ds_src
+
+
+def test_sort_topk_with_vocab_ties_cpu_reference() -> None:
+    """Verify CPU fallback of sort_topk_with_vocab_ties preserves descending score + vocab-ID tie order."""
+    try:
+        from vllm.v1.sample.ops.topk_topp_triton import sort_topk_with_vocab_ties
+    except Exception:
+        pytest.skip("vllm package not importable in this host Python environment")
+
+    vals = torch.tensor(
+        [[1.0, 2.5, 2.5, 0.0, -0.0, -1.0], [3.0, 3.0, 3.0, 1.0, 1.0, 0.5]],
+        dtype=torch.float32,
+    )
+    idxs = torch.tensor(
+        [[50, 12, 99, 7, 3, 200], [10, 40, 20, 5, 1, 9]],
+        dtype=torch.int64,
+    )
+    out_v, out_i = sort_topk_with_vocab_ties(
+        vals, idxs, vocab_size=248320, descending=True, top_k=4
+    )
+    assert out_v.shape == (2, 4)
+    assert out_i.shape == (2, 4)
+    # Descending score, ties broken by larger vocab ID when descending=True
+    assert out_v[0].tolist() == pytest.approx([2.5, 2.5, 1.0, 0.0])
+    assert out_i[0, :3].tolist() == [99, 12, 50]
+    assert out_v[1].tolist() == pytest.approx([3.0, 3.0, 3.0, 1.0])
+    assert out_i[1].tolist() == [40, 20, 10, 5]

@@ -149,22 +149,27 @@ def apply():
 
         R.execute_model = execute_model
 
-    if "argmax" in on:
-        _apply_argmax()
-    if "gverify" in on:
-        _apply_gverify()
-    if "mamba" in on:
-        _apply_mamba()
-    if "rows" in on:
-        _apply_rows()
-    if "accept" in on:
-        _apply_accept()
-    if "h2dc" in on:
-        _apply_h2dc()
-    if "gdnmeta" in on:
-        _apply_gdnmeta()
+    installed_pieces = {"uvadev"} if "uvadev" in on else set()
+    for _pname, _pfn in (
+        ("argmax", _apply_argmax),
+        ("gverify", _apply_gverify),
+        ("mamba", _apply_mamba),
+        ("rows", _apply_rows),
+        ("accept", _apply_accept),
+        ("h2dc", _apply_h2dc),
+        ("gdnmeta", _apply_gdnmeta),
+    ):
+        if _pname not in on:
+            continue
+        try:
+            _pfn()
+            installed_pieces.add(_pname)
+        except (ImportError, AttributeError) as exc:
+            log.info("q27fuse tail: skipped 1Cat-only piece %s (%s)", _pname, exc)
+    INSTALLED = installed_pieces
+    ACTIVE = set(installed_pieces)
     R._q27_tail = True
-    log.warning("q27fuse tail: %s", ", ".join(sorted(on)))
+    log.warning("q27fuse tail: %s", ", ".join(sorted(installed_pieces)) or "none")
 
 
 # ---------------------------------------------------------------------------------------------------------- uvadev
@@ -255,17 +260,22 @@ def _apply_argmax():
             part, cnt = _ws(logits.device)
             start = int(lm_head.shard_indices.org_vocab_start_index)
             ca = _regtop1_comm(self, rows) if "regtop1" in ACTIVE else None
+            _maybe_sync = getattr(LP, "_maybe_sync_top1_all_gather", None)
+            _maybe_dump = getattr(self, "_maybe_dump_top_token_margin", None)
+            _top1_exch = getattr(self, "_top1_exchange", None)
             if ca is not None:
                 # the pair goes straight into the registered staging buffer; the top-1 op then reads it in place
                 staging = ca.buffer_ptrs[ca.rank]
                 ext().row_argmax_pair(logits, start, staging, part, cnt, SPLITS)
                 local_pair = ext().from_ptr(staging, 2 * rows, logits).view(rows, 2)
-                LP._maybe_sync_top1_all_gather(self, local_pair)
-                if self._top1_exchange is None:
+                if _maybe_sync is not None:
+                    _maybe_sync(self, local_pair)
+                if _top1_exch is None and hasattr(ca, "_native") and hasattr(ca._native, "top1_argmax"):
                     try:
                         out = torch.empty((rows,), dtype=torch.int64, device=logits.device)
                         ca._native.top1_argmax(ca._ptr, local_pair.reshape(-1), out, 0, 0)
-                        self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, out)
+                        if _maybe_dump is not None:
+                            _maybe_dump(lm_head, hidden_states, embedding_bias, out)
                         return out
                     except Exception as e:          # registered mode refused: copy mode from now on
                         log.warning("q27fuse tail: registered top-1 failed (%r); regtop1 off", e)
@@ -276,21 +286,44 @@ def _apply_argmax():
             else:
                 local_pair = torch.empty((rows, 2), dtype=torch.float32, device=logits.device)
                 ext().row_argmax_pair(logits, start, local_pair.data_ptr(), part, cnt, SPLITS)
-        LP._maybe_sync_top1_all_gather(self, local_pair)
-        if self._top1_exchange is not None:
-            exchanged_tokens = self._top1_exchange(local_pair)
+        _maybe_sync = getattr(LP, "_maybe_sync_top1_all_gather", None)
+        _maybe_dump = getattr(self, "_maybe_dump_top_token_margin", None)
+        _top1_exch = getattr(self, "_top1_exchange", None)
+        if _maybe_sync is not None:
+            _maybe_sync(self, local_pair)
+        if _top1_exch is not None:
+            exchanged_tokens = _top1_exch(local_pair)
             if exchanged_tokens is not None:
                 return exchanged_tokens
-        custom_top_tokens = self._maybe_custom_top1_argmax(local_pair)
-        if custom_top_tokens is not None:
-            self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, custom_top_tokens)
-            return custom_top_tokens
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        _custom_top1 = getattr(self, "_maybe_custom_top1_argmax", None)
+        if _custom_top1 is not None:
+            custom_top_tokens = _custom_top1(local_pair)
+            if custom_top_tokens is not None:
+                if _maybe_dump is not None:
+                    _maybe_dump(lm_head, hidden_states, embedding_bias, custom_top_tokens)
+                return custom_top_tokens
+        try:
+            from vllm.models.qwen4_exp.nvidia.sm70_hcx import current_hcx_runtime
+
+            hcx = current_hcx_runtime()
+            if hcx is not None:
+                top_tokens = hcx.top1(local_pair)
+                if top_tokens is not None:
+                    if _maybe_dump is not None:
+                        _maybe_dump(lm_head, hidden_states, embedding_bias, top_tokens)
+                    return top_tokens
+        except Exception:
+            pass
+        _try_ca_gather = getattr(LP, "_try_custom_ar_topk_gather", None)
+        gathered = _try_ca_gather(local_pair, tp_size) if _try_ca_gather is not None else None
+        if gathered is None:
+            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         top_tokens = top_tokens.squeeze(-1).to(torch.int64)
-        self._maybe_dump_top_token_margin(lm_head, hidden_states, embedding_bias, top_tokens)
+        if _maybe_dump is not None:
+            _maybe_dump(lm_head, hidden_states, embedding_bias, top_tokens)
         return top_tokens
 
     P.get_top_tokens = get_top_tokens
@@ -300,7 +333,9 @@ def _regtop1_comm(proc, rows):
     """the custom all-reduce communicator if 1Cat's eager top-1 would take its custom path for this pair"""
     from vllm.platforms import current_platform
     from vllm.distributed.parallel_state import get_tp_group
-    if not getattr(proc._communication_policy, "top1_custom_ar", False) or not current_platform.is_device_capability(70):
+    _is_volta = (current_platform.is_device_capability(70)
+                 or getattr(current_platform, "is_volta_device", lambda: False)())
+    if not getattr(getattr(proc, "_communication_policy", None), "top1_custom_ar", False) or not _is_volta:
         return None
     if not 2 <= 2 * rows <= 256:
         return None

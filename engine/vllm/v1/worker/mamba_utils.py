@@ -806,6 +806,8 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # True when SM70 GDN spec_replay manages temporal state transitions.
+    temporal_replay: bool = False
 
     @classmethod
     def create(
@@ -1202,7 +1204,7 @@ class MambaSpecDecodeGPUContext:
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
-            ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
+            ZERO_TEMPORAL_TOKEN_BIAS=(self.replayssm is not None or self.temporal_replay),
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
 
@@ -1258,6 +1260,6 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
-            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            SKIP_TEMPORAL_STATE_COPY=(self.replayssm is not None or self.temporal_replay),
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )

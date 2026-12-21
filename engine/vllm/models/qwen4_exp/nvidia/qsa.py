@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import ClassVar, cast
@@ -1119,7 +1120,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # sparse_attn_indexer does): the prefill logits budget or the
             # worst-case decode logits [decode tokens, compressed columns],
             # plus the top-k workspace.
-            logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            max_logits_mb = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+            if "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB" not in os.environ:
+                from vllm.platforms.volta import is_volta_gpu
+
+                if is_volta_gpu():
+                    # Match qsa_indexer.py's 64 MiB Volta chunk cap (32 MiB in SM70 cuBLAS path).
+                    max_logits_mb = min(max_logits_mb, 64)
+            logits_bytes = max_logits_mb * 1024 * 1024
             cfg = get_current_vllm_config_or_none()
             if cfg is not None:
                 spec = cfg.speculative_config

@@ -247,7 +247,7 @@ class BatchSharder:
         # Deterministically assign requests to ranks: to the rank that cached
         # their draft logits, or else round-robin over batch positions.
         # NOTE: This mirrors the assignment used in _build_shard_plan_kernel.
-        if self.draft_logits is None:
+        if self.draft_logits is None or not hasattr(self.draft_logits, "owners_of"):
             req_owner_np, req_owner = shard_owners(num_reqs, tp_size), None
         else:
             req_owner_np, req_owner = self.draft_logits.owners_of(

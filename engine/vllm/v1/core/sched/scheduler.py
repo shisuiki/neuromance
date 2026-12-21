@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from enum import Enum
 from math import lcm
 from typing import Any
 
@@ -100,6 +102,11 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+class Phase(Enum):
+    PREFILL = "prefill"
+    DECODE = "decode"
 
 
 class Scheduler(SchedulerInterface):
@@ -560,6 +567,72 @@ class Scheduler(SchedulerInterface):
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
 
+        # Phase-pure interleaving of prefill and decode batches under chunked
+        # prefill so active decoders stay on FULL CUDA graphs and avoid
+        # mixed-step ITL spikes.
+        _env_split = os.environ.get("NEUROMANCE_SPLIT_MTP_PHASE_PURE", "").strip().lower()
+        if _env_split in ("0", "false", "no", "off"):
+            _cfg_split_mtp: bool | None = False
+        elif _env_split in ("1", "true", "yes", "on"):
+            _cfg_split_mtp = True
+        else:
+            _cfg_split_mtp = self.scheduler_config.split_mtp_phase_pure
+        _can_split_phase_pure = (
+            self.parallel_config.pipeline_parallel_size == 1
+            and not self.is_encoder_decoder
+            and vllm_config.model_config.runner_type == "generate"
+            and self.scheduler_config.enable_chunked_prefill
+        )
+        self._split_mtp_phase_pure = _can_split_phase_pure and (
+            _cfg_split_mtp is True
+            or (_cfg_split_mtp is None and vllm_config.model_config.is_hybrid)
+        )
+        self._split_mtp_decode_steps_due = 0
+        self._split_mtp_prefill_burst_tokens = 0
+        self._split_mtp_skip_kv_step_advance = False
+        self._split_mtp_force_decode_once = False
+        self._split_mtp_concurrent_prefill_cap = min(
+            self.scheduler_config.split_mtp_prefill_cap,
+            self.max_num_scheduled_tokens,
+        )
+        _mtype = str(
+            getattr(
+                getattr(vllm_config.model_config, "hf_text_config", None),
+                "model_type",
+                "",
+            )
+            or ""
+        ).lower()
+        self._split_mtp_preserve_block_floor = (
+            not vllm_config.model_config.is_hybrid or "qwen4_exp" in _mtype
+        )
+        self._balanced_prefill_chunks = os.environ.get(
+            "VLLM_BALANCED_PREFILL_CHUNKS", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        if self._split_mtp_phase_pure:
+            logger.info_once(
+                "NEUROMANCE split_mtp_phase_pure enabled (concurrent_prefill_cap=%d, "
+                "preserve_block_floor=%s).",
+                self._split_mtp_concurrent_prefill_cap,
+                self._split_mtp_preserve_block_floor,
+            )
+
+    def _balanced_prefill_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """Optionally balance a prompt's remaining prefill chunks into near-equal widths.
+
+        Also serves as the extension point wrapped by `q4sfuse.sched_queue` for
+        short-turn alternating yield past running long prefills.
+        """
+        if not self._balanced_prefill_chunks or num_new_tokens <= 0:
+            return num_new_tokens
+        remaining = max(request.num_prompt_tokens, request.num_tokens - 1) - num_computed_tokens
+        if remaining <= num_new_tokens:
+            return num_new_tokens
+        num_chunks = cdiv(remaining, num_new_tokens)
+        return min(num_new_tokens, cdiv(remaining, num_chunks))
+
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> bool:
@@ -807,7 +880,12 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        self.current_step += 1
+        if self._split_mtp_skip_kv_step_advance:
+            _skip_step_advance = True
+            self._split_mtp_skip_kv_step_advance = False
+        else:
+            _skip_step_advance = False
+            self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -860,7 +938,8 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
-        self.kv_cache_manager.new_step_starts()
+        if not _skip_step_advance:
+            self.kv_cache_manager.new_step_starts()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -870,6 +949,103 @@ class Scheduler(SchedulerInterface):
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+
+        # Phase-pure interleaving of decode and prefill steps (split_mtp_phase_pure).
+        prefill_remaining = {
+            r.request_id: max(
+                0, max(r.num_prompt_tokens, r.num_tokens - 1) - r.num_computed_tokens
+            )
+            for r in self.running
+        }
+        phase: Phase | None = None
+        _split_mtp_both_active = False
+        _concurrent_prefill_burst_target = 1024
+        pending_tail_tokens: dict[str, int] = {}
+        reserved_tail_tokens = 0
+        if self._split_mtp_phase_pure and token_budget > 0:
+            _force_decode = self._split_mtp_force_decode_once
+            self._split_mtp_force_decode_once = False
+            _schedulable_running = [
+                r
+                for r in self.running
+                if self.current_step >= r.next_decode_eligible_step
+                and not self._needs_no_more_steps(r)
+                and (
+                    r.num_tokens_with_spec
+                    + r.num_output_placeholders
+                    - r.num_computed_tokens
+                    > 0
+                )
+                and (
+                    self.max_model_len
+                    - r.num_computed_tokens
+                    - self.num_sampled_tokens_per_step
+                    > 0
+                )
+            ]
+            _has_decode = any(
+                prefill_remaining[r.request_id] == 0 for r in _schedulable_running
+            )
+            _has_running_prefill = any(
+                prefill_remaining[r.request_id] > 0 for r in _schedulable_running
+            )
+            _has_waiting = (
+                bool(self.waiting or self.kv_holding_waiting)
+                and (len(self.running) + self.num_waiting_for_streaming_input)
+                < self.max_num_active_reqs
+            )
+            _has_prefill = (_has_running_prefill or _has_waiting) and not defer_prefills
+            if _has_decode and _has_prefill:
+                _split_mtp_both_active = True
+                if _force_decode or self._split_mtp_decode_steps_due > 0:
+                    phase = Phase.DECODE
+                else:
+                    phase = Phase.PREFILL
+                    _short_tail_cap = min(
+                        512, self._split_mtp_concurrent_prefill_cap // 4
+                    )
+                    pending_tail_tokens = {
+                        r.request_id: remaining
+                        for r in _schedulable_running
+                        if 0
+                        < (remaining := prefill_remaining[r.request_id])
+                        <= _short_tail_cap
+                    }
+                    reserved_tail_tokens = sum(pending_tail_tokens.values())
+                    _max_prefill_computed = max(
+                        (
+                            r.num_computed_tokens
+                            for r in _schedulable_running
+                            if prefill_remaining[r.request_id] > 0
+                        ),
+                        default=0,
+                    )
+                    _block_aligned_floor = (
+                        max(
+                            self.cache_config.block_size,
+                            self.cache_config.mamba_block_size or 0,
+                        )
+                        if self._split_mtp_preserve_block_floor
+                        else 0
+                    )
+                    if _max_prefill_computed >= 49152:
+                        _concurrent_cap = min(
+                            self._split_mtp_concurrent_prefill_cap,
+                            max(512, _block_aligned_floor),
+                        )
+                    elif _max_prefill_computed >= 16384:
+                        _concurrent_cap = min(
+                            self._split_mtp_concurrent_prefill_cap,
+                            max(1024, _block_aligned_floor),
+                        )
+                    else:
+                        _concurrent_cap = self._split_mtp_concurrent_prefill_cap
+                    _concurrent_prefill_burst_target = min(1024, _concurrent_cap)
+                    token_budget = min(token_budget, _concurrent_cap)
+            else:
+                self._split_mtp_decode_steps_due = 0
+                self._split_mtp_prefill_burst_tokens = 0
+        _phase_filter = phase is not None and self._split_mtp_phase_pure
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -885,6 +1061,14 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            remaining_prefill = prefill_remaining.get(request.request_id, 0)
+            if _phase_filter and (
+                (phase is Phase.DECODE and remaining_prefill > 0)
+                or (phase is Phase.PREFILL and remaining_prefill == 0)
+            ):
+                req_index += 1
+                continue
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -918,9 +1102,21 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if 0 < request.prefill_chunk_cap < num_new_tokens:
+                num_new_tokens = request.prefill_chunk_cap
+            step_budget = token_budget
+            if reserved_tail_tokens:
+                tail = pending_tail_tokens.pop(request.request_id, 0)
+                reserved_tail_tokens -= tail
+                if not tail:
+                    step_budget = max(0, step_budget - reserved_tail_tokens)
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens, step_budget, input_budget - draft_slots
             )
+            if remaining_prefill > 0:
+                num_new_tokens = self._balanced_prefill_chunk(
+                    request, request.num_computed_tokens, num_new_tokens
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1187,8 +1383,13 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
         # Next, schedule the WAITING requests.
+        # A pure DECODE phase admits no new requests so the step stays on FULL graphs.
         stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+            and (phase is None or phase is Phase.PREFILL)
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1539,6 +1740,8 @@ class Scheduler(SchedulerInterface):
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
                         num_new_tokens = long_prefill_token_threshold
+                    if 0 < request.prefill_chunk_cap < num_new_tokens:
+                        num_new_tokens = request.prefill_chunk_cap
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1553,6 +1756,12 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
+                    num_new_tokens = self._balanced_prefill_chunk(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if num_new_tokens == 0:
+                        skip_request(request_queue)
+                        continue
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
@@ -1877,8 +2086,78 @@ class Scheduler(SchedulerInterface):
             }
         )
 
+        if (
+            _split_mtp_both_active
+            and phase is Phase.PREFILL
+            and not num_scheduled_tokens
+            and not preempted_reqs
+        ):
+            # Waiting/running prefill could not allocate slots right now; run a
+            # pure decode step immediately instead of emitting an empty step.
+            self._split_mtp_decode_steps_due = 8
+            self._split_mtp_skip_kv_step_advance = True
+            self._split_mtp_force_decode_once = True
+            return self.schedule(throttle_prefills=throttle_prefills)
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        if _split_mtp_both_active and total_num_scheduled_tokens > 0:
+            if phase is Phase.DECODE:
+                self._split_mtp_decode_steps_due = max(
+                    0, self._split_mtp_decode_steps_due - 1
+                )
+                if self._split_mtp_decode_steps_due == 0:
+                    self._split_mtp_prefill_burst_tokens = 0
+            elif phase is Phase.PREFILL:
+                self._split_mtp_prefill_burst_tokens += total_num_scheduled_tokens
+                _short_tail_cap = min(512, self._split_mtp_concurrent_prefill_cap // 4)
+                _unfinished_rems = [
+                    rem
+                    for rid, n in num_scheduled_tokens.items()
+                    if (
+                        rem := (
+                            prefill_remaining.get(
+                                rid,
+                                max(
+                                    0,
+                                    max(
+                                        self.requests[rid].num_prompt_tokens,
+                                        self.requests[rid].num_tokens - 1,
+                                    )
+                                    - self.requests[rid].num_computed_tokens,
+                                ),
+                            )
+                            - n
+                        )
+                    )
+                    > 0
+                ]
+                _next_has_short_tail = any(
+                    rem <= _short_tail_cap for rem in _unfinished_rems
+                )
+                if _next_has_short_tail:
+                    self._split_mtp_decode_steps_due = 0
+                elif (
+                    self._split_mtp_prefill_burst_tokens
+                    >= _concurrent_prefill_burst_target
+                ):
+                    if not _unfinished_rems:
+                        self._split_mtp_decode_steps_due = 3
+                    elif (
+                        min(_unfinished_rems) <= self._split_mtp_concurrent_prefill_cap
+                    ):
+                        self._split_mtp_decode_steps_due = 2
+                    else:
+                        _block_aligned_floor = max(
+                            self.cache_config.block_size,
+                            self.cache_config.mamba_block_size or 0,
+                        )
+                        self._split_mtp_decode_steps_due = (
+                            4 if _block_aligned_floor >= 2048 else 8
+                        )
+                    self._split_mtp_prefill_burst_tokens = 0
+                else:
+                    self._split_mtp_decode_steps_due = 2
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
 
         assert token_budget >= 0

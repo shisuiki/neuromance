@@ -10,6 +10,12 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.gdn.spec_replay import (
+    SpecReplayState,
+    set_spec_replay_state,
+    spec_replay_enabled,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -36,6 +42,8 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -107,6 +115,15 @@ class MambaHybridModelState(DefaultModelState):
             if self.prefix_caching and self.num_speculative_tokens > 0
             else None
         )
+        self._spec_replay: SpecReplayState | None = None
+        if spec_replay_enabled(vllm_config):
+            self._spec_replay = SpecReplayState(
+                self.max_num_reqs, self.max_num_reqs, 8, self.device
+            )
+            set_spec_replay_state(self._spec_replay)
+            logger.info_once(
+                "NEUROMANCE SM70 GDN spec_replay enabled (0 speculative Mamba blocks)."
+            )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
@@ -133,6 +150,8 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        if self._spec_replay is not None:
+            self._spec_replay.reset_request(req_index)
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -183,6 +202,17 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+        self._mamba_ctx.temporal_replay = self._spec_replay is not None
+        if self._spec_replay is not None:
+            if len(mamba_group_ids) > self._spec_replay.num_groups:
+                raise ValueError(
+                    f"GDN spec_replay supports up to {self._spec_replay.num_groups} "
+                    f"Mamba groups, got {len(mamba_group_ids)}."
+                )
+            self._spec_replay.group_of.clear()
+            for local_group, gid in enumerate(mamba_group_ids):
+                for name in kv_cache_config.kv_cache_groups[gid].layer_names:
+                    self._spec_replay.group_of[name] = local_group
 
     def preprocess_state(
         self,
@@ -196,48 +226,81 @@ class MambaHybridModelState(DefaultModelState):
         Copy from the worker's previous live column to its actual new column.
         Dummy runs skip this.
         """
-        if not self.prefix_caching:
+        if not self.prefix_caching and self._spec_replay is None:
             return
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
-        ctx = self._mamba_ctx
-        assert ctx is not None
+        ctx = self._mamba_ctx if self.prefix_caching else None
+        if self.prefix_caching:
+            assert ctx is not None
+            replayssm = ctx.replayssm
+            # This decision kernel fast-exits per request when no block boundary is
+            # crossed. Avoiding the launch would require a CPU sync under async
+            # scheduling.
+            block = 256
+            grid = (triton.cdiv(num_reqs, block),)
+            preprocess_mamba_align_fused_kernel[grid](
+                input_batch.idx_mapping,
+                self._mamba_state_idx_gpu,
+                num_computed_tokens,
+                input_batch.query_start_loc,
+                self.num_accepted_tokens_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_src_off_gpu,
+                num_reqs,
+                BLOCK_SIZE=block,
+                MAMBA_BLOCK_SIZE=ctx.block_size,
+            )
 
-        replayssm = ctx.replayssm
-        # This decision kernel fast-exits per request when no block boundary is
-        # crossed. Avoiding the launch would require a CPU sync under async
-        # scheduling.
-        block = 256
-        grid = (triton.cdiv(num_reqs, block),)
-        preprocess_mamba_align_fused_kernel[grid](
-            input_batch.idx_mapping,
-            self._mamba_state_idx_gpu,
-            num_computed_tokens,
-            input_batch.query_start_loc,
-            self.num_accepted_tokens_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            num_reqs,
-            BLOCK_SIZE=block,
-            MAMBA_BLOCK_SIZE=ctx.block_size,
-        )
-
-        ctx.run_fused_precopy(
-            num_reqs,
-            self._mamba_state_idx_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            input_batch.idx_mapping,
-        )
-        if replayssm is not None:
-            # After the pre-copy, which also reads the null block for a missing
-            # source: resetting fresh slots last wins.
-            replayssm.reset_new_slots(
+            ctx.run_fused_precopy(
+                num_reqs,
+                self._mamba_state_idx_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_src_off_gpu,
+                input_batch.idx_mapping,
+            )
+            if replayssm is not None:
+                # After the pre-copy, which also reads the null block for a missing
+                # source: resetting fresh slots last wins.
+                replayssm.reset_new_slots(
+                    idx_mapping=input_batch.idx_mapping,
+                    src_cols=self._mamba_src_col_gpu,
+                    dst_cols=self._mamba_state_idx_gpu,
+                    num_reqs=num_reqs,
+                )
+        if self._spec_replay is not None:
+            if not self._spec_replay.group_of:
+                # Populate layer->group mapping even when prefix caching is off.
+                mamba_groups = get_mamba_groups(kv_cache_config)
+                mamba_gids = sorted(
+                    {gid for ids in mamba_groups.values() for gid in ids}
+                )
+                for local_group, gid in enumerate(mamba_gids):
+                    for name in kv_cache_config.kv_cache_groups[gid].layer_names:
+                        self._spec_replay.group_of[name] = local_group
+            is_prefilling_np = input_batch.is_prefilling_np
+            if input_batch.prefill_runs_as_decode_np is not None:
+                is_prefilling_np = (
+                    is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
+                )
+            # Match prepare_attn's exact `is_decode` selection (num_decode_draft_tokens >= 0)
+            # so row n of spec_replay/spec_map matches row n of GDN's spec_state_indices_tensor.
+            spec_mask_np = (
+                ~is_prefilling_np
+                & (input_batch.num_scheduled_tokens > 0)
+                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
+            )
+            self._spec_replay.prepare(
                 idx_mapping=input_batch.idx_mapping,
-                src_cols=self._mamba_src_col_gpu,
-                dst_cols=self._mamba_state_idx_gpu,
+                query_start_loc=input_batch.query_start_loc,
+                num_computed_tokens=num_computed_tokens,
+                num_draft_tokens_per_req=spec_mask_np.astype(np.int32),
+                is_prefilling=is_prefilling_np,
                 num_reqs=num_reqs,
+                block_table_ptrs=ctx.block_table_ptrs if ctx is not None else None,
+                block_table_stride=ctx.block_table_stride_req if ctx is not None else 0,
+                mamba_block_size=ctx.block_size if ctx is not None else 0,
             )
 
     def prepare_attn(
@@ -285,6 +348,16 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        if for_capture and self._spec_replay is not None:
+            if not self._spec_replay.group_of:
+                mamba_groups = get_mamba_groups(kv_cache_config)
+                mamba_gids = sorted(
+                    {gid for ids in mamba_groups.values() for gid in ids}
+                )
+                for local_group, gid in enumerate(mamba_gids):
+                    for name in kv_cache_config.kv_cache_groups[gid].layer_names:
+                        self._spec_replay.group_of[name] = local_group
+            self._spec_replay.clear_step_tables()
         if not for_capture and self.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
             if accepted_batch is None:
@@ -412,6 +485,10 @@ class MambaHybridModelState(DefaultModelState):
                     idx_mapping,
                     self.num_accepted_tokens_gpu,
                     max(num_sampled, 1),
+                )
+            if self._spec_replay is not None:
+                self._spec_replay.record_accepted(
+                    idx_mapping, self.num_accepted_tokens_gpu
                 )
 
         if self.recoverssm is not None:

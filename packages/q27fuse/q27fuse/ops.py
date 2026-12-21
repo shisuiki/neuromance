@@ -204,6 +204,25 @@ def gdn_core_fake(x, qkvz, y, layer_name) -> None:
     return None
 
 
+def q27_gdn_full_impl(x: torch.Tensor, out: torch.Tensor, layer_name: "LayerNameType") -> None:
+    from vllm.forward_context import get_forward_context
+    from vllm.utils.torch_utils import _resolve_layer_name
+    from . import gdnv
+    name = _resolve_layer_name(layer_name)
+    fc = get_forward_context()
+    layer = fc.no_compile_layers[name]
+    r = gdnv.route(layer, x, out)
+    if r is not gdnv._NO:
+        return
+    proj = layer._q27v_prev_fc(x)
+    if proj.data_ptr() != out.data_ptr():
+        out.copy_(proj)
+
+
+def q27_gdn_full_fake(x: torch.Tensor, out: torch.Tensor, layer_name: "LayerNameType") -> None:
+    return None
+
+
 # ----------------------------------------------------------------------------------------- NVFP4 MLP (mlp_fp4.cu)
 # Our packed weights are the only copy of the NVFP4 MLP layers (the load hook skips 1Cat's TurboMind/QPN2
 # preparation and frees the checkpoint tensors): decode kernels for 1..64 rows, 64-row chunks up to 256, exact
@@ -422,6 +441,9 @@ def register_op():
     gdn_core_impl.__annotations__["layer_name"] = LayerNameType
     direct_register_custom_op(op_name="q27_gdn_core", op_func=gdn_core_impl, mutates_args=["y"],
                               fake_impl=gdn_core_fake)
+    q27_gdn_full_impl.__annotations__["layer_name"] = LayerNameType
+    direct_register_custom_op(op_name="q27_gdn_full", op_func=q27_gdn_full_impl, mutates_args=["out"],
+                              fake_impl=q27_gdn_full_fake)
     direct_register_custom_op(op_name="q27_mlp", op_func=mlp_impl, mutates_args=[], fake_impl=mlp_fake)
     direct_register_custom_op(op_name="q27_mlp_local", op_func=mlp_local_impl, mutates_args=[], fake_impl=mlp_fake)
     # explicit schema (torch's inference lacks optional str lists), as 1Cat registers its own QPN8 op

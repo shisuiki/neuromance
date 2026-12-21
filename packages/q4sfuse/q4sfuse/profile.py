@@ -63,13 +63,18 @@ def _install_v035_profile() -> None:
             model_cfg = self.create_model_config()
             if is_q4s_config(getattr(model_cfg, "hf_config", None)):
                 os.environ.setdefault("FN_HC_ASYNC_PULL", "0")
+                if getattr(self, "block_size", None) is None:
+                    self.block_size = 2048
+                if getattr(self, "mamba_block_size", None) is None:
+                    self.mamba_block_size = 2048
                 if _dfly2_mod.enabled() and getattr(self, "speculative_config", None) is None:
                     self.speculative_config = {
                         "method": "mtp",
                         "num_speculative_tokens": 7,
                     }
                     log.info(
-                        "q4sfuse.profile: auto-enabled Q4S DFly2-KV (method='mtp', K=7) for vLLM 0.35+"
+                        "q4sfuse.profile: auto-enabled Q4S DFly2-KV (method='mtp', K=7, block_size=%s) for vLLM 0.35+",
+                        self.block_size,
                     )
         except Exception as exc:
             log.debug("q4sfuse.profile: v0.35 Q4S auto-wire skipped (%s)", exc)

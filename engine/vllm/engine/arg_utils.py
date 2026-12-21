@@ -730,6 +730,8 @@ class EngineArgs:
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
     )
+    split_mtp_phase_pure: bool | None = SchedulerConfig.split_mtp_phase_pure
+    split_mtp_prefill_cap: int = SchedulerConfig.split_mtp_prefill_cap
 
     structured_outputs_config: StructuredOutputsConfig = get_field(
         VllmConfig, "structured_outputs_config"
@@ -1897,6 +1899,14 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_window"],
         )
         scheduler_group.add_argument(
+            "--split-mtp-phase-pure",
+            **scheduler_kwargs["split_mtp_phase_pure"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-prefill-cap",
+            **scheduler_kwargs["split_mtp_prefill_cap"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-threshold",
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
@@ -2842,6 +2852,8 @@ class EngineArgs:
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
+            split_mtp_phase_pure=self.split_mtp_phase_pure,
+            split_mtp_prefill_cap=self.split_mtp_prefill_cap,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
             stream_interval=self.stream_interval,

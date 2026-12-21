@@ -22,10 +22,13 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -82,6 +85,7 @@ class GatedResidual(nn.Module):
         config: HyperConnectionConfig,
         use_combine: bool = True,
         prefix: str = "",
+        keep_replicated: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -89,6 +93,7 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        self._keep_replicated = bool(keep_replicated)
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -107,57 +112,92 @@ class GatedResidual(nn.Module):
         # The merged skinny-GEMM shape is physically padded to 16 rows to ensure
         # good alignment and performant implementation chosen by CuBLAS heuristics.
         self.pad_size = (-(self.hc_lowrank + self.hc_count)) % 16 if use_combine else 0
-        if use_combine:
-            self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
-                self.hyper_hidden_size,
-                [self.hc_lowrank, self.hc_count],
-                padding_size=self.pad_size,
-                bias=False,
-                params_dtype=config.params_dtype,
-                quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
-                return_bias=False,
-                disable_tp=True,
+        # On TP4 Volta H=2048, stage replicated HC weights on CPU during loading
+        # so packing into local TP4 shards never fragments the GPU allocator.
+        stage_on_cpu = False
+        if (
+            not self._keep_replicated
+            and self.hidden_size == 2048
+            and self.hc_count == 4
+            and self.hc_lowrank == 256
+            and config.params_dtype == torch.float16
+        ):
+            vcfg = get_current_vllm_config_or_none()
+            tp_sz = (
+                int(getattr(vcfg.parallel_config, "tensor_parallel_size", 1) or 1)
+                if vcfg is not None
+                else 1
             )
-            weight = self.input_mix_weight_down_block_inject.weight
-            self._use_hc_down_silu = (
-                weight.shape[1] % 8 == 0
-                and weight.dtype == torch.bfloat16
-                and current_platform.has_device_capability(90)
-            )
-            self._use_hc_down_silu_sm100 = (
-                not envs.VLLM_BATCH_INVARIANT
-                and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
-            )
-            self._use_hc_down_silu_triton = (
-                not envs.VLLM_BATCH_INVARIANT
-                and current_platform.is_device_capability_family(80)
-                and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
-            )
-            # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
-            # never slower than Linear + hc_silu up to these M, and cuBLAS wins
-            # at most M above them on the datacenter GPUs.
-            self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
-        else:
-            self._use_hc_down_silu_sm100 = False
-            self.input_mix_weight_down = ReplicatedLinear(
-                self.hyper_hidden_size,
+            has_lora = getattr(vcfg, "lora_config", None) is not None if vcfg is not None else False
+            if tp_sz == 4 and not has_lora:
+                from .sm70_hc_prefill_peer import is_sm70_hc_sharded_weights_enabled
+
+                stage_on_cpu = is_sm70_hc_sharded_weights_enabled()
+        storage_ctx = torch.device("cpu") if stage_on_cpu else nullcontext()
+        with storage_ctx:
+            if use_combine:
+                self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
+                    self.hyper_hidden_size,
+                    [self.hc_lowrank, self.hc_count],
+                    padding_size=self.pad_size,
+                    bias=False,
+                    params_dtype=config.params_dtype,
+                    quant_config=None,
+                    prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                    return_bias=False,
+                    disable_tp=True,
+                )
+                weight = self.input_mix_weight_down_block_inject.weight
+                self._use_hc_down_silu = (
+                    weight.shape[1] % 8 == 0
+                    and weight.dtype == torch.bfloat16
+                    and current_platform.has_device_capability(90)
+                )
+                self._use_hc_down_silu_sm100 = (
+                    not envs.VLLM_BATCH_INVARIANT
+                    and hc_down_silu_sm100_supported(
+                        weight, self.hc_lowrank, self.hc_count
+                    )
+                )
+                self._use_hc_down_silu_triton = (
+                    not envs.VLLM_BATCH_INVARIANT
+                    and current_platform.is_device_capability_family(80)
+                    and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
+                )
+                # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
+                # never slower than Linear + hc_silu up to these M, and cuBLAS wins
+                # at most M above them on the datacenter GPUs.
+                self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
+            else:
+                self._use_hc_down_silu_sm100 = False
+                self.input_mix_weight_down = ReplicatedLinear(
+                    self.hyper_hidden_size,
+                    self.hc_lowrank,
+                    bias=False,
+                    params_dtype=config.params_dtype,
+                    quant_config=None,
+                    prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                    return_bias=False,
+                )
+            self.input_mix_weight_up = ReplicatedLinear(
                 self.hc_lowrank,
+                self.hyper_hidden_size,
                 bias=False,
                 params_dtype=config.params_dtype,
                 quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                prefix=maybe_prefix(prefix, "input_mix_weight_up"),
                 return_bias=False,
             )
-        self.input_mix_weight_up = ReplicatedLinear(
-            self.hc_lowrank,
-            self.hyper_hidden_size,
-            bias=False,
-            params_dtype=config.params_dtype,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "input_mix_weight_up"),
-            return_bias=False,
-        )
+        if stage_on_cpu:
+            down_mod = (
+                self.input_mix_weight_down_block_inject
+                if use_combine
+                else self.input_mix_weight_down
+            )
+            for layer in (down_mod, self.input_mix_weight_up):
+                layer.weight._vllm_keep_on_cpu = True
+        self._hc_shard_down: torch.Tensor | None = None
+        self._hc_shard_up: torch.Tensor | None = None
         w_up = self.input_mix_weight_up.weight
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
@@ -193,10 +233,50 @@ class GatedResidual(nn.Module):
                 torch.accelerator.current_device_index(),
             )
 
+    def _gather_sharded_down(self) -> torch.Tensor:
+        """Gather TP4 sharded FP16 down weight (`pack_mode=0`, NCCL CG-safe)."""
+        from vllm.distributed import get_tp_group
+
+        assert self._hc_shard_down is not None
+        d_loc = self._hc_shard_down
+        if self.use_combine:
+            if d_loc.shape[0] == 64:
+                d_pad = d_loc.new_zeros((68, 8192))
+                d_pad[:64].copy_(d_loc)
+            else:
+                d_pad = d_loc
+            gathered = get_tp_group().all_gather(d_pad, dim=0).view(4, 68, 8192)
+            out = d_loc.new_empty((260, 8192))
+            out[:256].copy_(gathered[:, :64, :].reshape(256, 8192))
+            out[256:260].copy_(gathered[3, 64:68, :])
+            return out
+        return get_tp_group().all_gather(d_loc, dim=0)
+
+    def _gather_sharded_up(self) -> torch.Tensor:
+        """Gather TP4 sharded FP16 up weight (`[2048, 256]` -> `[8192, 256]`, CG-safe)."""
+        from vllm.distributed import get_tp_group
+
+        assert self._hc_shard_up is not None
+        gathered = get_tp_group().all_gather(self._hc_shard_up, dim=0)
+        return (
+            gathered.view(4, 4, 512, 256)
+            .transpose(0, 1)
+            .contiguous()
+            .view(8192, 256)
+        )
+
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Down projection + SiLU; also returns injection logits if combined."""
+        if self._hc_shard_down is not None:
+            full_down = self._gather_sharded_down()
+            proj = torch.nn.functional.linear(xn, full_down)
+            if not self.use_combine:
+                return hc_silu(proj, self.hc_count), None
+            lowrank = proj[:, : self.hc_lowrank]
+            injection = proj[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
+            return hc_silu(lowrank, self.hc_count), injection
         if not self.use_combine:
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
@@ -240,6 +320,10 @@ class GatedResidual(nn.Module):
 
     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
         """Up projection, sigmoid gate and gated mean over the HC streams."""
+        if self._hc_shard_up is not None:
+            full_up = self._gather_sharded_up()
+            gate = torch.nn.functional.linear(lowrank, full_up)
+            return hc_gate_mix(xn, gate, self.hc_count)
         num_tokens = xn.shape[0]
         w_up = self.input_mix_weight_up.weight
         # LoRA wraps the module after __init__; its delta must not be skipped.
@@ -334,8 +418,28 @@ class GatedResidual(nn.Module):
     ) -> torch.Tensor:
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
 
-    def enable_sm70_partial_inputs(self, runtime) -> bool:
-        """Prepack FP16 down/up weights for TP4 Volta H=2048 1-hop HCX."""
+    def materialize_staged_weights_to_device(self, device: torch.device) -> None:
+        """Move any CPU-staged replicated HC weights to `device` (fallback path)."""
+        down_mod = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        for mod in (down_mod, self.input_mix_weight_up):
+            w = getattr(mod, "weight", None)
+            if isinstance(w, torch.Tensor) and w.numel() > 0 and w.device.type == "cpu":
+                w.data = w.data.to(device)
+                if hasattr(w, "_vllm_keep_on_cpu"):
+                    w._vllm_keep_on_cpu = False
+
+    def enable_sm70_partial_inputs(
+        self,
+        runtime,
+        *,
+        shard_weights: bool = False,
+        tp_rank: int = 0,
+    ) -> bool:
+        """Prepack FP16 down/up weights for TP4 Volta H=2048 1-hop HCX + optional TP4 sharding."""
         from .sm70_hcx import (
             pack_down_1hop_fp16,
             pack_up_1hop_fp16,
@@ -376,10 +480,34 @@ class GatedResidual(nn.Module):
         down_dev = down.data.to(device)
         if not self.use_combine:
             down_dev = torch.nn.functional.pad(down_dev, (0, 0, 0, 16))
+        up_dev = up.data.to(device)
         wd_fp16, inj_w = pack_down_1hop_fp16(down_dev, runtime.logical_rank)
-        wu_fp16, wu_empty = pack_up_1hop_fp16(up.data.to(device), runtime.logical_rank)
+        wu_fp16, wu_empty = pack_up_1hop_fp16(up_dev, runtime.logical_rank)
         self._hcx_runtime = runtime
         self._hcx_1hop = (wd_fp16, inj_w, wu_fp16, wu_empty)
+        if shard_weights and not self._keep_replicated:
+            # Store lossless contiguous FP16 local TP4 shards (pack_mode=0, order=(0,1,2,3))
+            # and release the 4x replicated checkpoint weights (~480 MiB/GPU reclaimed).
+            d_rows = 68 if (self.use_combine and tp_rank == 3) else 64
+            self._hc_shard_down = (
+                down_dev[tp_rank * 64 : tp_rank * 64 + d_rows].contiguous()
+            )
+            self._hc_shard_up = (
+                up_dev.view(4, 2048, 256)[:, tp_rank * 512 : (tp_rank + 1) * 512, :]
+                .contiguous()
+                .view(2048, 256)
+            )
+            for mod in (down_mod, self.input_mix_weight_up):
+                mod.register_parameter(
+                    "weight",
+                    nn.Parameter(
+                        torch.empty((0,), dtype=torch.float16, device="cpu"),
+                        requires_grad=False,
+                    ),
+                )
+        else:
+            self.materialize_staged_weights_to_device(device)
+        del down_dev, up_dev
         return True
 
     def combine_and_mix_partial(
@@ -478,6 +606,210 @@ class GatedResidual(nn.Module):
         summed = p0 if p1 is None else (p0 + p1)
         reduced = tensor_model_parallel_all_reduce(summed)
         return self.combine(hidden_states, reduced, injection)
+
+    def _unpack_sp_payload(
+        self,
+        block_output: BlockOutput | tuple[torch.Tensor, torch.Tensor | None],
+        expected_padded_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if isinstance(block_output, tuple):
+            p0, p1 = block_output
+        elif isinstance(block_output, GatedSharedMoEOutput):
+            p0 = block_output.routed + (
+                torch.sigmoid(block_output.shared_gate.float()).to(
+                    block_output.shared.dtype
+                )
+                * block_output.shared
+            )
+            p1 = None
+        else:
+            p0, p1 = block_output, None
+        padding = expected_padded_rows - p0.shape[0]
+        if padding > 0:
+            p0 = torch.nn.functional.pad(p0, (0, 0, 0, padding))
+            if p1 is not None:
+                p1 = torch.nn.functional.pad(p1, (0, 0, 0, padding))
+        return p0, p1
+
+    def _project_sp(
+        self,
+        xn: torch.Tensor,
+        peer,
+        *,
+        allow_ipc_view: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            self._hc_shard_down is not None
+            and self._hc_shard_up is not None
+            and peer is not None
+            and peer.can_project_sharded_h2048(
+                xn, self._hc_shard_down, self._hc_shard_up
+            )
+        ):
+            return peer.project_sharded_h2048(
+                xn,
+                self._hc_shard_down,
+                self._hc_shard_up,
+                use_combine=self.use_combine,
+                allow_ipc_view=allow_ipc_view,
+            )
+        down_mod = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        down_w = getattr(down_mod, "weight", None)
+        up_w = getattr(self.input_mix_weight_up, "weight", None)
+        m = xn.shape[0]
+        if (
+            peer is not None
+            and peer.p2p_enabled
+            and self.hidden_size == 2048
+            and self.hc_count == 4
+            and self.hc_lowrank == 256
+            and isinstance(down_w, torch.Tensor)
+            and isinstance(up_w, torch.Tensor)
+            and getattr(down_mod, "bias", None) is None
+            and getattr(self.input_mix_weight_up, "bias", None) is None
+            and xn.dtype == torch.float16
+            and down_w.dtype == torch.float16
+            and up_w.dtype == torch.float16
+            and down_w.shape[1] == 8192
+            and up_w.shape == (8192, 256)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            xn_c = xn if xn.is_contiguous() else xn.contiguous()
+            down_out = torch.nn.functional.linear(xn_c, down_w)
+            lora = torch.empty((m, 256), dtype=torch.float16, device=xn_c.device)
+            if self.use_combine:
+                injection: torch.Tensor | None = torch.empty(
+                    (m, 4), dtype=torch.float16, device=xn_c.device
+                )
+                torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(
+                    lora, injection, down_out
+                )
+            else:
+                injection = None
+                torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(
+                    lora, None, down_out
+                )
+            if peer.can_up_gate_mix_allgather(xn_c, lora, up_w):
+                block_input = peer.up_gate_mix_allgather(
+                    xn_c, lora, up_w, allow_ipc_view=allow_ipc_view
+                )
+                return block_input, injection
+            block_local = torch.empty((m, 2048), dtype=torch.float16, device=xn_c.device)
+            torch.ops.vllm_sm70_fn_prefill.hc_up_gate_mix_h2048(
+                block_local, xn_c, lora, up_w
+            )
+            block_input = peer.allgather_rows(block_local, m * peer.world_size)
+            return block_input, injection
+
+        lowrank, injection = self._down_and_inject(xn)
+        block_local = self._up_gate_mix(lowrank, xn)
+        if peer is not None:
+            block_input = peer.allgather_rows(block_local, m * peer.world_size)
+        else:
+            from vllm.distributed import get_tp_group
+
+            block_input = get_tp_group().all_gather(block_local, dim=0)
+        return block_input, injection
+
+    def mix_sp(
+        self,
+        hidden_states: torch.Tensor,
+        peer,
+        *,
+        allow_ipc_view: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Sequence-parallel prefill mix: local norm+down+up+gate-mix + P2P AllGather."""
+        xn = grouped_gemma_rmsnorm(
+            hidden_states,
+            self.hc_norm.weight,
+            self.config.rms_norm_eps,
+            self.hc_count,
+        )
+        block_input, injection = self._project_sp(
+            xn, peer, allow_ipc_view=allow_ipc_view
+        )
+        return hidden_states, block_input, injection
+
+    def combine_sp(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: BlockOutput | tuple[torch.Tensor, torch.Tensor | None],
+        injection: torch.Tensor | None,
+        peer,
+    ) -> torch.Tensor:
+        """Sequence-parallel prefill combine: P2P ReduceScatter + HC4 combine."""
+        w = peer.world_size if peer is not None else 4
+        p0, p1 = self._unpack_sp_payload(block_output, w * hidden_states.shape[0])
+        if (
+            peer is not None
+            and injection is not None
+            and peer.can_combine_norm(hidden_states, p0, p1, injection, self.hc_norm.weight)
+        ):
+            hidden_out, _ = peer.combine_norm(
+                hidden_states,
+                p0,
+                p1,
+                injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                normalize=False,
+            )
+            return hidden_out
+        from vllm.distributed import get_tp_group
+
+        summed = p0 if p1 is None else (p0 + p1)
+        reduced = get_tp_group().reduce_scatter(summed, dim=0)
+        return self.combine(hidden_states, reduced, injection)
+
+    def combine_and_mix_sp(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: BlockOutput | tuple[torch.Tensor, torch.Tensor | None],
+        prev_injection: torch.Tensor | None,
+        peer,
+        *,
+        allow_ipc_view: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Sequence-parallel prefill combine+mix: P2P RS+CombineNorm -> local proj+P2P AG."""
+        w = peer.world_size if peer is not None else 4
+        p0, p1 = self._unpack_sp_payload(prev_block_output, w * hidden_states.shape[0])
+        if (
+            peer is not None
+            and prev_injection is not None
+            and peer.can_combine_norm(
+                hidden_states, p0, p1, prev_injection, self.hc_norm.weight
+            )
+        ):
+            hidden_out, xn = peer.combine_norm(
+                hidden_states,
+                p0,
+                p1,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                normalize=True,
+            )
+        else:
+            from vllm.distributed import get_tp_group
+
+            summed = p0 if p1 is None else (p0 + p1)
+            reduced = get_tp_group().reduce_scatter(summed, dim=0)
+            hidden_out, xn = hc_combine_norm(
+                hidden_states,
+                reduced,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                self.hc_count,
+            )
+        block_input, injection = self._project_sp(
+            xn, peer, allow_ipc_view=allow_ipc_view
+        )
+        return hidden_out, block_input, injection
 
     @property
     def hyper_hidden_size(self) -> int:

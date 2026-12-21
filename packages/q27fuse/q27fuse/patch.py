@@ -64,8 +64,10 @@ def apply():
     # q27_gdn_core reads each batch's GDN metadata, so it must split the compiled graph like 1Cat's GDN core ops (the
     # plugin loads before the engine config is built, so the default splitting list picks it up)
     from vllm.config.compilation import CompilationConfig
-    if hasattr(CompilationConfig, "_attention_ops") and "vllm::q27_gdn_core" not in CompilationConfig._attention_ops:
-        CompilationConfig._attention_ops.append("vllm::q27_gdn_core")
+    if hasattr(CompilationConfig, "_attention_ops"):
+        for _op in ("vllm::q27_gdn_core", "vllm::q27_gdn_full"):
+            if _op not in CompilationConfig._attention_ops:
+                CompilationConfig._attention_ops.append(_op)
     try:
         apply_gdn()
     except (ImportError, AttributeError) as exc:
@@ -184,11 +186,11 @@ def apply():
 
 
 def apply_gdn():
-    """Replace Qwen3_5GatedDeltaNet.forward_cuda on eligible layers with the q27_gdn_core route."""
+    """Replace Qwen3_5GatedDeltaNet / QwenGatedDeltaNetAttention.forward_cuda on eligible Q27 layers."""
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as G
     from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.models import qwen3_5
-    A = qwen3_5.Qwen3_5GatedDeltaNet  # overrides forward_cuda of QwenGatedDeltaNetAttention
+    A = getattr(qwen3_5, "Qwen3_5GatedDeltaNet", None) or G.QwenGatedDeltaNetAttention
     if getattr(A, "_q27_patched", False):
         return
     orig_init, orig_fc = A.__init__, A.forward_cuda
@@ -197,7 +199,7 @@ def apply_gdn():
         orig_init(self, *args, **kwargs)
         from vllm.config import get_current_vllm_config
         vc = get_current_vllm_config()
-        pol = self.gdn_policy.projection
+        pol = getattr(getattr(self, "gdn_policy", None), "projection", None)
         heads = self.num_v_heads // self.tp_size
         self._q27_heads = heads
         self._q27_qkv = (self.key_dim * 2 + self.value_dim) // self.tp_size
@@ -208,15 +210,20 @@ def apply_gdn():
         # fused core (after 1Cat's replay commit, ops.gdn_core_impl); verify, prefill and mixed steps keep 1Cat's route.
         self._q27_spec = bool(sc is not None and getattr(sc, "method", None) == "mtp"
                               and getattr(self, "_spec_replay", False))
+        has_split_proj = getattr(
+            self,
+            "use_split_input_projections",
+            hasattr(self, "in_proj_qkvz") and hasattr(self, "in_proj_ba"),
+        )
         if sc is not None and not self._q27_spec:
             why = "speculative config"
         elif sc is None and getattr(self, "_sm70_spec_cache_stride", 1) != 1:
             why = "spec cache stride"
-        elif self.gqa_interleaved_layout or self.disable_tp_for_ba_proj:
+        elif getattr(self, "gqa_interleaved_layout", False) or getattr(self, "disable_tp_for_ba_proj", False):
             why = "layout"
         elif not (self.head_k_dim == self.head_v_dim == 128 and self.hidden_size == 5120):
             why = "shape"
-        elif (not getattr(self, "use_split_input_projections", False) or not isinstance(self.in_proj_ba, LinearBase)
+        elif (not has_split_proj or not isinstance(getattr(self, "in_proj_ba", None), LinearBase)
               or getattr(self.in_proj_ba, "bias", None) is not None):
             why = "ba projection"
         elif getattr(self, "enable_sm70_gdn_qpn8_ba_split", False) or getattr(self, "enable_sm70_gdn_rmsnorm_onepass",
@@ -225,8 +232,9 @@ def apply_gdn():
         elif not (self.norm.group_size is None and self.norm.norm_before_gate
                   and self.norm.activation in ("silu", "swish")):
             why = "norm"
-        elif any(getattr(pol, f, False) for f in ("input_core", "input_projection", "output_projection",
-                                                   "context_core", "full_forward")):
+        elif pol is not None and any(getattr(pol, f, False) for f in ("input_core", "input_projection",
+                                                                      "output_projection", "context_core",
+                                                                      "full_forward")):
             why = "projection policy"
         elif getattr(self, "sm70_qwen38_fp16_fused_input", False):
             why = "fp16 fused input"
@@ -235,12 +243,20 @@ def apply_gdn():
             A._q27_warned = True
             log.warning("q27fuse: GDN route disabled for %s (%s)", self.prefix, why)
 
-    def forward_cuda(self, hidden_states, output):
-        if (not self._q27_gdn or self.in_proj_ba.weight.dtype != torch.float16
+    def forward_cuda(self, hidden_states, *args, **kwargs):
+        output = kwargs.get("output", None)
+        qkvz_input = kwargs.get("qkvz_input", None)
+        if args:
+            if output is None and isinstance(args[0], torch.Tensor) and args[0].shape == hidden_states.shape:
+                output = args[0]
+            elif qkvz_input is None:
+                qkvz_input = args[0]
+        if (qkvz_input is not None
+                or not self._q27_gdn or self.in_proj_ba.weight.dtype != torch.float16
                 or getattr(self, "input_projection_override", None) is not None
                 or getattr(self, "output_projection_override", None) is not None
                 or (not self._q27_spec and getattr(self, "enable_sm70_dflash2_fused_gdn_norm", False))):
-            return orig_fc(self, hidden_states, output)
+            return orig_fc(self, hidden_states, *args, **kwargs)
         n = hidden_states.size(0)
         if self._q27_spec:
             # MTP: runs eagerly inside 1Cat's qwen_gdn_full_forward op, so the route is chosen per step (and per
@@ -250,7 +266,7 @@ def apply_gdn():
             md = amd.get(self.prefix) if isinstance(amd, dict) else None
             if not (md is not None and getattr(md, "num_spec_decodes", 0) == 0 and md.spec_sequence_masks is None
                     and md.num_prefills == 0 and 0 < md.num_decodes <= n):
-                return orig_fc(self, hidden_states, output)
+                return orig_fc(self, hidden_states, *args, **kwargs)
             if not getattr(A, "_q27_spec_logged", False):
                 A._q27_spec_logged = True
                 log.warning("q27fuse: MTP draft-free decode steps use the fused GDN core (%s, %d rows)", self.prefix, n)

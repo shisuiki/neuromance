@@ -1875,6 +1875,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
                 dtype=self._dtype,
                 device=dev,
             )
+            self._preserve_kv_cache = True
             self.ring_layer_idx = rt.register_layer(self)
             if not _RING_LOGGED:
                 _RING_LOGGED = True

@@ -251,6 +251,19 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    split_mtp_phase_pure: bool | None = None
+    """Keep mixed prefill and decode steps phase-pure under chunked prefill so
+    active decoders run full CUDA-graph decode batches interleaved with bounded
+    prefill chunks instead of dropping into slow mixed eager steps.
+
+    `None` (default) auto-enables on hybrid models (e.g., Qwen4-35B-A3B,
+    Qwen3.8-27B, Inkling-2-Mini) on single-PP generate workloads with chunked
+    prefill enabled. Set `False` to force mixed steps."""
+
+    split_mtp_prefill_cap: int = Field(default=2048, ge=1)
+    """Maximum prefill token budget per concurrent prefill phase when active
+    decoders are running under `split_mtp_phase_pure`."""
+
     enable_prefill_hold: bool = False
     """Hold prefills across data-parallel MoE ranks and release them together.
 
@@ -391,6 +404,8 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "split_mtp_phase_pure",
+            "split_mtp_prefill_cap",
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",

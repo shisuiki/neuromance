@@ -97,7 +97,7 @@ def rec_bytes() -> int:
 # (bench 2026-11-22, rolled loops, results/r1/gdnv/t5_unroll.log + t4_v4.log: B=1 -> 8x4; 2 -> 8x8; 4..16 -> 8x4; b/a in the
 # kernel at 32 x 2 -> 8x16; decode 48, 64 -> 8x4)
 VERIFY_CFG = [(10 ** 9, 2)]                                          # 8x4 fastest across B=1..32 on V100
-VERIFY_BA_CFG = [(10 ** 9, 4)]                                       # > 64 rows (b/a operands: >= 8 warps)
+VERIFY_BA_CFG = [(4, 3), (10 ** 9, 4)]                               # 8x8 for B<=4 (24..96 CTAs), 8x16 for B>4
 DECODE_CFG = [(10 ** 9, 2)]                                          # (b/a operands: >= 4 warps)
 VERIFY_TM = {1: 2, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 8, 8: 8}        # tokens per request -> template capacity
 BA_TM = {1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6, 7: 8, 8: 8}
@@ -314,16 +314,33 @@ def route(layer, hidden_states, output):
     if why is not None:
         return _NO
     x = hidden_states
+    if not torch.cuda.is_current_stream_capturing() and layer.prefix not in _BUF:
+        # Proactively load extensions and preallocate workspace/record buffers outside CUDA graph capture.
+        from vllm.model_executor.layers.mamba.gdn.spec_replay import get_spec_replay_state
+        ext()
+        dext()
+        workspace(x.device)
+        if get_spec_replay_state() is not None:
+            records(layer)
+        try:
+            from . import smallrows
+            if smallrows.GDNIN:
+                smallrows.gdn_in_ext()
+        except Exception:
+            pass
     n = x.size(0)
     if not (x.dtype == torch.float16 and x.is_contiguous() and x.dim() == 2 and x.size(1) == KH and n > 0):
         return _NO
     B = int(md.num_spec_decodes)
+    acc_t = getattr(md, "spec_state_slot_selectors", None)
+    if acc_t is None:
+        acc_t = getattr(md, "num_accepted_tokens", None)
     if (B > 0 and md.num_prefills == 0 and md.num_decodes == 0 and md.spec_sequence_masks is not None
             and getattr(md, "ddtree_parent_ids", None) is None and int(md.num_actual_tokens) == n and n % B == 0
             and 1 <= n // B <= 8 and md.spec_query_start_loc is not None and md.spec_query_start_loc.dim() == 1
             and md.spec_query_start_loc.numel() >= B + 1 and md.spec_state_indices_tensor is not None
             and md.spec_state_indices_tensor.dim() == 2 and md.spec_state_indices_tensor.shape[0] >= B
-            and md.spec_state_slot_selectors is not None and md.spec_state_slot_selectors.numel() >= B):
+            and acc_t is not None and acc_t.numel() >= B):
         # rows per request come from spec_query_start_loc (device); a FULL graph (or a batch the dispatcher marks
         # uniform) has at most n / B rows per request, otherwise size the kernel for the longest possible round
         from vllm.config import CUDAGraphMode
@@ -368,11 +385,21 @@ def _finish(layer, y, output, n):
 
 def _verify(layer, x, output, md, n, B, T, cap):
     from vllm.model_executor.layers.mamba.gdn.spec_replay import get_spec_replay_state
-    from vllm.model_executor.layers.quantization.sm70_gdn_ba_verify import apply_gdn_ba_verify
+    try:
+        from vllm.model_executor.layers.quantization.sm70_gdn_ba_verify import apply_gdn_ba_verify
+    except ImportError:
+        apply_gdn_ba_verify = None
     st = get_spec_replay_state()
     kv = layer.kv_cache
     group = st.group_of[layer.prefix]
-    fused = apply_gdn_ba_verify(layer, x) if 2 <= n <= FUSED_MAX else None          # [merge] FUSED_MAX (was 32)
+    fused = (
+        apply_gdn_ba_verify(layer, x)
+        if (apply_gdn_ba_verify is not None and 2 <= n <= FUSED_MAX)
+        else None
+    )          # [merge] FUSED_MAX (was 32)
+    if fused is None and 2 <= n <= FUSED_MAX:
+        from . import smallrows
+        fused = smallrows.gdn_in_project(layer, x)
     a = b = xin = None
     if fused is not None:                                  # one 1Cat launch: qkv | z | b | a
         qkv, z, b, a = fused
@@ -392,8 +419,11 @@ def _verify(layer, x, output, md, n, B, T, cap):
     y = x.new_empty((n, HV * D))
     core = x.new_empty((n, HV, D))
     cfg = cfg_for(VERIFY_BA_CFG if mode == VERIFY_BA else VERIFY_CFG, B)
+    acc_t = getattr(md, "spec_state_slot_selectors", None)
+    if acc_t is None:
+        acc_t = md.num_accepted_tokens
     run(mode, tm, cfg, layer, ssm=kv[1], idx=md.spec_state_indices_tensor[:, 0], B=B, T=T, n=n,
-        qkv=qkv, z=z, a=a, b=b, x=xin, conv=kv[0], cu=md.spec_query_start_loc, acc=md.spec_state_slot_selectors,
+        qkv=qkv, z=z, a=a, b=b, x=xin, conv=kv[0], cu=md.spec_query_start_loc, acc=acc_t,
         rn=st.spec_replay, rmap=st.spec_map, ckt=st.spec_ckpt_token, cks=st.spec_ckpt_slot[group], core=core, y=y,
         ccs=commit_ckpt(st, layer, "spec"))
     return _finish(layer, y, output, n)
@@ -569,11 +599,14 @@ def _raise(what):
 
 
 def apply():
-    """Install after patch.apply_gdn (wraps its Qwen3_5GatedDeltaNet.__init__ / forward_cuda)."""
+    """Install after patch.apply_gdn (wraps Qwen3_5GatedDeltaNet / QwenGatedDeltaNetAttention)."""
     from vllm.model_executor.models import qwen3_5
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as QG, spec_replay as SR
-    from vllm.model_executor.layers.fla.ops.sm70 import gdn_verify as GV
-    A = qwen3_5.Qwen3_5GatedDeltaNet
+    try:
+        from vllm.model_executor.layers.fla.ops.sm70 import gdn_verify as GV
+    except ImportError:
+        GV = None
+    A = getattr(qwen3_5, "Qwen3_5GatedDeltaNet", None) or QG.QwenGatedDeltaNetAttention
     if getattr(A, "_q27v_patched", False):
         return
     # [merge] install_ckpt_fix() is called from __init__.register() AFTER tail.apply(): tail's "rows" piece replaces
@@ -583,37 +616,56 @@ def apply():
     QG.QwenGatedDeltaNetAttention._spec_replay_args = spec_replay_args
     # guards: nothing may reach 1Cat's record format any more
     SR.SpecReplayState.layer_buffer = _raise("SpecReplayState.layer_buffer (1Cat's record buffer)")
-    orig_vb = GV.verify_bound
+    if GV is not None:
+        orig_vb = GV.verify_bound
 
-    def verify_bound_guard(contract, *args, replay=None, **kwargs):
-        if replay is not None:
-            _raise("1Cat's verify_bound with replay records")()
-        return orig_vb(contract, *args, **kwargs)
+        def verify_bound_guard(contract, *args, replay=None, **kwargs):
+            if replay is not None:
+                _raise("1Cat's verify_bound with replay records")()
+            return orig_vb(contract, *args, **kwargs)
 
-    GV.verify_bound = verify_bound_guard            # bind_native_verifier partials made after this point
-    GV.commit_replayed = _raise("1Cat's commit_replayed")
-    QG.commit_replayed = _raise("1Cat's commit_replayed")
+        GV.verify_bound = verify_bound_guard            # bind_native_verifier partials made after this point
+        GV.commit_replayed = _raise("1Cat's commit_replayed")
+        QG.commit_replayed = _raise("1Cat's commit_replayed")
 
     prev_init, prev_fc = A.__init__, A.forward_cuda
 
     def __init__(self, *args, **kwargs):
         prev_init(self, *args, **kwargs)
+        self._q27v_prev_fc = functools.partial(prev_fc, self)
         self._q27_v = bool(getattr(self, "_q27_spec", False) and getattr(self, "_spec_replay", False))
-        if getattr(self, "_spec_replay", False):
+        if getattr(self, "_spec_replay", False) and self._q27_v:
             # every GDN layer under replay verifies on our records, whatever route the step takes
             self.verification_update = functools.partial(verify_update, self)
+        if hasattr(self, "_forward_method") and getattr(self._forward_method, "__name__", None) == "forward_cuda":
+            self._forward_method = self.forward_cuda
         if self._q27_v and not getattr(A, "_q27v_logged", False):
             A._q27v_logged = True
             log.warning("q27fuse gdnv: MTP GDN verify/decode core with our replay records on %s", self.prefix)
 
-    def forward_cuda(self, hidden_states, output):
-        if (self._q27_v and getattr(self, "_q27_gdn", False) and self.in_proj_ba.weight.dtype == torch.float16
+    def forward_cuda(self, hidden_states, *args, **kwargs):
+        output = kwargs.get("output", None)
+        qkvz_input = kwargs.get("qkvz_input", None)
+        if args:
+            if output is None and isinstance(args[0], torch.Tensor) and args[0].shape == hidden_states.shape:
+                output = args[0]
+            elif qkvz_input is None:
+                qkvz_input = args[0]
+        if (qkvz_input is None
+                and self._q27_v and getattr(self, "_q27_gdn", False) and self.in_proj_ba.weight.dtype == torch.float16
                 and getattr(self, "input_projection_override", None) is None
                 and getattr(self, "output_projection_override", None) is None):
+            if torch.compiler.is_compiling() and hasattr(torch.ops.vllm, "q27_gdn_full"):
+                out = (output if (output is not None and output.shape == hidden_states.shape and output.is_contiguous())
+                       else torch.empty_like(hidden_states))
+                torch.ops.vllm.q27_gdn_full(hidden_states, out, QG._encode_layer_name(self.prefix))
+                if output is not None and output is not out:
+                    output[:hidden_states.size(0)] = out
+                return out
             r = route(self, hidden_states, output)
             if r is not _NO:
                 return r
-        return prev_fc(self, hidden_states, output)
+        return prev_fc(self, hidden_states, *args, **kwargs)
 
     A.__init__ = __init__
     A.forward_cuda = forward_cuda

@@ -46,7 +46,15 @@ def get_max_chunk_logits(vocab_size: int) -> int:
         # adaptive verification is never enabled for them so this value
         # is never used, but we must not divide by zero.
         return 1
-    return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
+    chunk_bytes = MAX_CHUNK_BYTES
+    from vllm.platforms.volta import is_volta_gpu
+
+    if is_volta_gpu():
+        # PyTorch top_k/top_p sort allocates FP32 values + INT64 indices + CUB
+        # scratch (~4x logits size). Keep chunks <=64 MiB on 16GB Volta GPUs so
+        # large-vocab (256K) K=7 B=32 verification never spikes >256 MiB.
+        chunk_bytes = min(chunk_bytes, 64 * 1024 * 1024)
+    return max(1, chunk_bytes // (vocab_size * _FP32_BYTES))
 
 
 def _iter_request_chunks(

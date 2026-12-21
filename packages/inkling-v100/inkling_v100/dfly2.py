@@ -1741,17 +1741,37 @@ class Inkling2DFly2Speculator(_SpeculatorBase):
         if not rows:
             return
         if self.draft_logits is None:
-            self.draft_logits = torch.zeros(
-                self.max_num_reqs,
-                n_spec,
-                self.vocab_size,
-                dtype=torch.float32,
-                device=self.device,
-            )
+            try:
+                from vllm.v1.worker.gpu.spec_decode.draft_logits import (
+                    DraftLogitsCache,
+                )
+
+                self.draft_logits = DraftLogitsCache(
+                    self.max_num_reqs,
+                    n_spec,
+                    self.vocab_size,
+                    dtype=torch.float32,
+                    fill=0.0,
+                    device=self.device,
+                    sharded=False,
+                )
+            except Exception:
+                self.draft_logits = torch.zeros(
+                    self.max_num_reqs,
+                    n_spec,
+                    self.vocab_size,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
         index = torch.tensor(rows, dtype=torch.int64, device=self.device)
         gathered = tensor_model_parallel_all_gather(self._dense_local[index], dim=-1)
-        vocab = self.draft_logits.shape[-1]
-        self.draft_logits.view(-1, vocab)[index] = gathered[:, :vocab]
+        dl_tensor = (
+            self.draft_logits.values
+            if hasattr(self.draft_logits, "values")
+            else self.draft_logits
+        )
+        vocab = dl_tensor.shape[-1]
+        dl_tensor.view(-1, vocab)[index] = gathered[:, :vocab]
         self._row_gathered[input_batch.idx_mapping_np] = True
 
     def try_sample_target(

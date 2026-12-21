@@ -1189,8 +1189,12 @@ def rejection_sample(
     draft_logits = None
     draft_logits_row_mapping = None
     if draft_logits_cache is not None:
-        draft_logits = draft_logits_cache.values
-        draft_logits_row_mapping = draft_logits_cache.row_mapping
+        if isinstance(draft_logits_cache, torch.Tensor):
+            draft_logits = draft_logits_cache
+            draft_logits_row_mapping = None
+        else:
+            draft_logits = draft_logits_cache.values
+            draft_logits_row_mapping = draft_logits_cache.row_mapping
     assert draft_logits is None or (
         draft_logits.ndim == 3 and draft_logits.stride(-1) == 1
     )

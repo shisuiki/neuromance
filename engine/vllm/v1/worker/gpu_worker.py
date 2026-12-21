@@ -900,8 +900,13 @@ class Worker(WorkerBase):
                 and getattr(current_platform, "is_volta_device", lambda: False)()
             ):
                 # 2-sample FULL graph profiling underestimates 16GB Volta decode +
-                # speculator graph pools (~0.16 GiB est vs ~0.51 GiB actual).
-                volta_cg_floor = int(0.55 * (1 << 30))
+                # speculator graph pools (~0.16 GiB est vs ~0.48 GiB actual).
+                floor_mb = (os.environ.get("NEUROMANCE_VOLTA_CG_FLOOR_MB") or "").strip()
+                volta_cg_floor = (
+                    max(0, int(float(floor_mb) * (1 << 20)))
+                    if floor_mb
+                    else int(0.38 * (1 << 30))
+                )
                 if cudagraph_memory_estimate < volta_cg_floor:
                     logger.info_once(
                         "Volta CUDA graph estimate floor: raising %s GiB -> %s GiB "

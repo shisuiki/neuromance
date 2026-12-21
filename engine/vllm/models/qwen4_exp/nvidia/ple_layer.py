@@ -418,10 +418,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
+        hc_prefill_peer=None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
+        use_sp = self.use_sequence_parallel or hc_sequence_parallel
         if (
-            not self.use_sequence_parallel
+            not use_sp
             and input_ids.shape[0] != hidden_states.shape[0]
         ):
             raise ValueError(
@@ -434,6 +438,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             input_ids,
             query_start_loc,
             ngram_context,
+            hc_sequence_parallel=hc_sequence_parallel,
         )
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
@@ -455,6 +460,24 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_output = torch.zeros_like(conv_input)
             self._short_conv(conv_input, conv_output, outer_residual=None)
             gated_output.add_(sp_shard(conv_output))
+            gated_output.add_(hidden_states)
+        elif hc_sequence_parallel:
+            from vllm.distributed import get_tp_group
+
+            from .sm70_hc_prefill_peer import hc_sp_shard_rows
+
+            total_tokens = int(input_ids.shape[0])
+            if hc_prefill_peer is not None:
+                conv_input_full = hc_prefill_peer.allgather_rows(
+                    conv_input, total_tokens
+                )
+            else:
+                conv_input_full = get_tp_group().all_gather(conv_input, dim=0)[
+                    :total_tokens
+                ]
+            conv_output = torch.zeros_like(conv_input_full)
+            self._short_conv(conv_input_full, conv_output, outer_residual=None)
+            gated_output.add_(hc_sp_shard_rows(conv_output, get_tp_group()))
             gated_output.add_(hidden_states)
         else:
             self._short_conv(conv_input, gated_output, hidden_states)

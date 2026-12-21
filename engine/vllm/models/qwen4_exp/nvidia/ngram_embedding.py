@@ -645,6 +645,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
         embedding = self.ngram_embedding
@@ -658,9 +660,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 input_ids, query_start_loc, ngram_context
             )
             embeddings = embedding(ngram_ids).flatten(-2)
-        if not self.use_sequence_parallel:
-            return embeddings
-        return self._sp_shard_embeddings(embeddings)
+        if self.use_sequence_parallel:
+            return self._sp_shard_embeddings(embeddings)
+        if hc_sequence_parallel:
+            from .sm70_hc_prefill_peer import hc_sp_shard_rows
+
+            return hc_sp_shard_rows(embeddings, get_tp_group())
+        return embeddings
 
     def start_prefetch(
         self,

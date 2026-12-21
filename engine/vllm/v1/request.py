@@ -216,6 +216,9 @@ class Request:
 
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
+        # Optional per-request prefill chunk cap (used by split_mtp_phase_pure /
+        # short-turn co-admission). 0 means unset.
+        self.prefill_chunk_cap = 0
 
         # Block-aligned token position of a proven shared prefix worth pinning
         # in the (sparse) prefix cache; 0 means none. Set at admission for

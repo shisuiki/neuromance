@@ -1328,6 +1328,7 @@ class Q4SNvFp4LayerState:
         token_to_req: torch.Tensor,
         positions: torch.Tensor,
         num_tokens: int,
+        query_start_loc: torch.Tensor | None = None,
     ) -> None:
         """Capture per-step QSA selection & metadata for DFly2-KV with zero CPU sync."""
         self.last_num_tokens = int(num_tokens)
@@ -1336,6 +1337,7 @@ class Q4SNvFp4LayerState:
         self.last_seq_lens = seq_lens
         self.last_token_to_req = token_to_req
         self.last_positions = positions
+        self.last_topk_by_req = False
         if not self.tap_enabled or self.last_topk_indices is None:
             self.last_topk_active = None
             return
@@ -1358,8 +1360,26 @@ class Q4SNvFp4LayerState:
             dst.copy_(selected[:num_tokens])
             self.last_topk_active = dst
         elif not torch.cuda.is_current_stream_capturing():
-            # Eager large prefill exceeding tap_cap: store cloned selection outside capture.
-            self.last_topk_active = selected[:num_tokens].clone()
+            # Eager large prefill exceeding tap_cap (e.g., M=8192): DFly2 only ever drafts
+            # from the last token of each request. Pack only those <=B rows into static
+            # last_topk_indices[:B] (0 B heap alloc; eliminates 5x 64 MiB = 320 MiB retention
+            # across non-final prefill chunks where skip_drafts=True skips propose()).
+            num_reqs = int(seq_lens.shape[0]) if seq_lens is not None else 0
+            if (
+                query_start_loc is not None
+                and num_reqs > 0
+                and num_reqs <= cap
+                and int(query_start_loc.shape[0]) > num_reqs
+            ):
+                last_rows = (query_start_loc[1 : num_reqs + 1] - 1).clamp(
+                    0, num_tokens - 1
+                )
+                dst = self.last_topk_indices[:num_reqs]
+                dst.copy_(selected.index_select(0, last_rows.to(torch.int64)))
+                self.last_topk_active = dst
+                self.last_topk_by_req = True
+            else:
+                self.last_topk_active = selected[:num_tokens].clone()
         else:
             # Should never occur inside graph capture (tap_cap >= max capture size), keep safe.
             dst = self.last_topk_indices
@@ -2817,9 +2837,88 @@ def _expand_block_topk_to_tokens(
 
 
 _V035_PAGE4_WS_CACHE: dict[tuple[int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_V035_FN_PAGE4_WS_CACHE: dict[tuple[int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_V035_QSA_GATE_KERNEL_CACHE: Any = None
+
+
+def _qsa_output_gate_inplace(output: torch.Tensor, output_gate: torch.Tensor) -> None:
+    """In-place `output *= sigmoid(output_gate)` without FP32 temporary allocations."""
+    global _V035_QSA_GATE_KERNEL_CACHE
+    n_rows = int(output.shape[0])
+    if n_rows == 0:
+        return
+    g = output_gate.reshape_as(output)
+    if output.is_cuda and output.is_contiguous() and g.stride(-1) == 1 and output.shape[-1] == 256:
+        if _V035_QSA_GATE_KERNEL_CACHE is None:
+            from vllm.triton_utils import tl, triton
+
+            @triton.jit
+            def _qsa_gate_mul_kernel(
+                out_ptr,
+                gate_ptr,
+                stride_o0,
+                stride_o1,
+                stride_g0,
+                stride_g1,
+                H: tl.constexpr,
+                D: tl.constexpr,
+            ):
+                pid = tl.program_id(0)
+                row = pid // H
+                head = pid % H
+                offs = tl.arange(0, D)
+                o_off = row * stride_o0 + head * stride_o1 + offs
+                g_off = row * stride_g0 + head * stride_g1 + offs
+                ov = tl.load(out_ptr + o_off).to(tl.float32)
+                gv = tl.load(gate_ptr + g_off).to(tl.float32)
+                tl.store(out_ptr + o_off, (ov * tl.sigmoid(gv)).to(out_ptr.dtype.element_ty))
+
+            _V035_QSA_GATE_KERNEL_CACHE = _qsa_gate_mul_kernel
+        h_cnt = int(output.shape[1])
+        _V035_QSA_GATE_KERNEL_CACHE[(n_rows * h_cnt,)](
+            output,
+            g,
+            output.stride(0),
+            output.stride(1),
+            g.stride(0),
+            g.stride(1),
+            H=h_cnt,
+            D=256,
+            num_warps=4,
+        )
+        return
+    output.mul_(torch.sigmoid(g.float()).to(output.dtype))
+
+
+def _get_v035_fn_page4_ws(
+    num_groups: int,
+    max_pages: int,
+    device: torch.device,
+    q_group: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = int(device.index) if device.index is not None else -1
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    mask_dtype = torch.int64 if q_group == 16 else torch.uint32
+    key = (dev_idx, stream_id, q_group)
+    needed = num_groups * max_pages
+    ent = _V035_FN_PAGE4_WS_CACHE.get(key)
+    if ent is None or ent[0] < num_groups or ent[1].numel() < needed:
+        cap_g = max(1 << (num_groups - 1).bit_length(), ent[0] if ent is not None else 0)
+        cap_e = max(cap_g * max_pages, ent[1].numel() if ent is not None else 0)
+        pages = torch.empty((cap_e,), dtype=torch.int32, device=device)
+        masks = torch.empty((cap_e,), dtype=mask_dtype, device=device)
+        lens = torch.empty((cap_g,), dtype=torch.int32, device=device)
+        ent = (cap_g, pages, masks, lens)
+        _V035_FN_PAGE4_WS_CACHE[key] = ent
+    return (
+        ent[1][:needed].view(num_groups, max_pages),
+        ent[2][:needed].view(num_groups, max_pages),
+        ent[3][:num_groups],
+    )
 
 
 _V035_LOGGED_PAGE4 = False
+_V035_LOGGED_FN_PAGE4 = False
 _V035_PAGE4_OUTPUT_PAGES = 4160
 
 
@@ -2841,7 +2940,7 @@ def _run_v035_hmma_prefill(
     dense_prefill: bool,
 ) -> None:
     """Run SM70 HMMA D=256 prefill over transiently dequantized FP16 `tmp_kv` (`[U, 2, BS, 1, 256]`)."""
-    global _V035_LOGGED_PAGE4
+    global _V035_LOGGED_PAGE4, _V035_LOGGED_FN_PAGE4
     num_tokens = int(query.shape[0])
     k_cache = tmp_kv[:, 0]  # [U, block_size, 1, 256]
     v_cache = tmp_kv[:, 1]  # [U, block_size, 1, 256]
@@ -2885,17 +2984,118 @@ def _run_v035_hmma_prefill(
                 if res is not out_seq:
                     out_seq.copy_(res)
             if output_gate is not None:
-                output.mul_(torch.sigmoid(output_gate.view_as(output).float()).to(output.dtype))
+                _qsa_output_gate_inplace(output, output_gate)
             return
         except Exception as exc:
             log.warning("q4sfuse.qsa_nvfp4[v0.35]: dense Flash-V100 prefill fallback (%s)", exc)
 
-    # 2. Sparse long prefill: Flash-V100 HMMA D=256 Grouped-Page4 sparse prefill (8-query groups).
-    #    Handles arbitrary num_tokens by running Grouped-Page4 on n_grp = (num_tokens // 8) * 8
-    #    (padding H=4 -> H=6 to match kGroupedVerifyHeads=6) and native Volta `state.attend` on
-    #    any 1..7 trailing rows. Never falls back to upstream Triton QSA (which exceeds 96KB SMEM).
-    n_grp = (num_tokens // 8) * 8
+    # 2a. Native SM70 HMMA D=256 QSA sparse page4 prefill (G=4/8, Q_GROUP=16/8, zero H4->H6 pad!).
     h_orig = int(query.shape[1])
+    bs_k = int(k_cache.shape[1])
+    pages_per_blk = bs_k // 4
+    if (
+        not dense_prefill
+        and h_orig in (4, 8)
+        and bs_k >= 4
+        and (bs_k % 4) == 0
+        and (pages_per_blk & (pages_per_blk - 1)) == 0
+        and num_tokens >= (16 if h_orig == 4 else 8)
+    ):
+        try:
+            from vllm.platforms.sm70_flashnext import ensure_sm70_flashnext_loaded
+
+            fn_ns = ensure_sm70_flashnext_loaded()
+            if (
+                fn_ns is not None
+                and hasattr(fn_ns, "qsa_sparse_page4_plan_sm70")
+                and hasattr(fn_ns, "qsa_sparse_page4_fwd_d256_sm70")
+            ):
+                use_q16 = h_orig == 4 and num_tokens >= 16
+                q_group = 16 if use_q16 else 8
+                n_grp = (num_tokens // q_group) * q_group
+                u_cnt = int(k_cache.shape[0])
+                max_ctx_tokens = int(getattr(main_metadata, "max_seq_len", 0) or (int(compact_bt.shape[1]) * bs_k))
+                use_small_hash = bool(use_q16 and max_ctx_tokens <= 14336)
+                out_pages = 4096 if (not use_q16 or use_small_hash) else 8192
+                # Chunk at 4096 rows (256 Q16 groups = 3.2 full V100 waves) to cap workspace <=24 MiB.
+                chunk_q = 4096
+                bt_c = compact_bt.contiguous()
+                sl_c = seq_lens.contiguous()
+                for q_st in range(0, n_grp, chunk_q):
+                    q_ed = min(q_st + chunk_q, n_grp)
+                    c_len = q_ed - q_st
+                    c_grp = c_len // q_group
+                    pages, masks, g_lens = _get_v035_fn_page4_ws(
+                        c_grp, out_pages, query.device, q_group
+                    )
+                    pos_i64 = log_pos[q_st:q_ed].to(torch.int64).contiguous()
+                    fn_ns.qsa_sparse_page4_plan_sm70(
+                        tok_indices[q_st:q_ed].contiguous(),
+                        bt_c,
+                        tok_to_req[q_st:q_ed].contiguous(),
+                        pos_i64,
+                        sl_c,
+                        pages,
+                        masks,
+                        g_lens,
+                        bs_k,
+                        pages_per_blk,
+                        u_cnt,
+                        q_group,
+                        use_small_hash,
+                    )
+                    q_in = query[q_st:q_ed]
+                    if not q_in.is_contiguous():
+                        q_in = q_in.contiguous()
+                    out_slice = output[q_st:q_ed]
+                    out_in = out_slice if out_slice.is_contiguous() else torch.empty_like(q_in)
+                    fn_ns.qsa_sparse_page4_fwd_d256_sm70(
+                        out_in,
+                        q_in,
+                        k_cache,
+                        v_cache,
+                        pages,
+                        masks,
+                        g_lens,
+                        float(layer.scaling),
+                    )
+                    if out_in is not out_slice:
+                        out_slice.copy_(out_in)
+                if output_gate is not None:
+                    _qsa_output_gate_inplace(output[:n_grp], output_gate[:n_grp])
+                if not _V035_LOGGED_FN_PAGE4:
+                    _V035_LOGGED_FN_PAGE4 = True
+                    log.info(
+                        "q4sfuse.qsa_nvfp4[v0.35]: native SM70 HMMA D=256 QSA sparse page4 prefill active "
+                        "(n_grp=%d, tail=%d, G=%d, Q_GROUP=%d, small_hash=%s, U=%d, BS=%d)",
+                        n_grp,
+                        num_tokens - n_grp,
+                        h_orig,
+                        q_group,
+                        use_small_hash,
+                        u_cnt,
+                        bs_k,
+                    )
+                if n_grp < num_tokens:
+                    state.attend(
+                        query[n_grp:num_tokens],
+                        tok_indices[n_grp:num_tokens],
+                        orig_bt,
+                        tok_to_req[n_grp:num_tokens],
+                        log_pos[n_grp:num_tokens],
+                        seq_lens,
+                        output[n_grp:num_tokens],
+                        gate=output_gate[n_grp:num_tokens],
+                        lse=None,
+                        scale=float(layer.scaling),
+                        dense_short_context=False,
+                    )
+                return
+        except Exception as exc:
+            log.warning("q4sfuse.qsa_nvfp4[v0.35]: native SM70 QSA Page4 prefill fallback (%s)", exc)
+
+    # 2b. Fallback sparse prefill: Flash-V100 HMMA D=256 Grouped-Page4 (8-query groups, H=4->6).
+    n_grp = (num_tokens // 8) * 8
     if (
         not dense_prefill
         and n_grp >= 64
@@ -3361,6 +3561,7 @@ def _install_v035(chunk64_ok: bool) -> None:
                 tok_to_req,
                 log_pos,
                 num_tokens,
+                query_start_loc=getattr(main_metadata, "query_start_loc", None),
             )
 
             skip_h = pending_host_ev is not None

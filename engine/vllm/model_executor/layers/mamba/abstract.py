@@ -159,9 +159,13 @@ class MambaBase(AttentionLayerBase):
 
 def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
-    # ReplaySSM verifies the whole window off one checkpoint, so it never
-    # writes the baseline's per-draft-token state slots.
+    # ReplaySSM and SM70 GDN spec_replay verify the whole window off one
+    # committed state slot, so they never write per-draft-token state blocks.
     if vllm_config.cache_config.use_replayssm:
+        return 0
+    from vllm.model_executor.layers.mamba.gdn.spec_replay import spec_replay_enabled
+
+    if spec_replay_enabled(vllm_config):
         return 0
     return vllm_config.num_spec_tokens_for_verification
 

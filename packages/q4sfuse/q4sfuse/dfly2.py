@@ -1723,6 +1723,10 @@ class Q4SDFly2Speculator(_SpeculatorBase):
 
                 def _hooked_indexer_forward(*args, **kwargs):
                     res = orig_fn(*args, **kwargs)
+                    # When GPU-resident NVFP4 QSA KV is active, qsa_nvfp4.record_step() owns
+                    # the compact per-step topk tap directly; skip duplicating [M, 2048] here.
+                    if getattr(attn_mod, "_q4s_nvfp4", None) is not None:
+                        return res
                     select = kwargs.get("select", args[3] if len(args) > 3 and isinstance(args[3], bool) else True)
                     sel = res[0] if isinstance(res, tuple) else res
                     if select and isinstance(sel, torch.Tensor) and sel.ndim == 2:
@@ -2136,6 +2140,16 @@ class Q4SDFly2Speculator(_SpeculatorBase):
             getattr(state, "last_num_tokens", 0) or 0
         ):
             return topk, self._bufs["zero_row_idx"][:B]
+        # In eager sparse large prefills (M > tap_cap), qsa_nvfp4.record_step() packs only the
+        # last token of each request into static last_topk_indices[:num_reqs] (0 B heap alloc).
+        # Map each drafting request's token index through last_token_to_req -> compact row slot.
+        if getattr(state, "last_topk_by_req", False):
+            tok_idx = self._bufs["last_tok_idx"][:B]
+            t2r = getattr(state, "last_token_to_req", None)
+            if t2r is not None and t2r.numel() > 0:
+                req_idx = t2r.index_select(0, tok_idx.to(torch.int64))
+                return topk, req_idx
+            return topk, None
         return topk, self._resolve_topk_row_idx(state, B)
 
     def _run_stage_b_attn(
@@ -2959,7 +2973,11 @@ class Q4SDFly2Speculator(_SpeculatorBase):
                         act is not None
                         and act.data_ptr() != nv_st.last_topk_indices.data_ptr()
                     )
-                    if is_ext or int(getattr(nv_st, "last_num_tokens", 0) or 0) > cap:
+                    if (
+                        is_ext
+                        or getattr(nv_st, "last_topk_by_req", False)
+                        or int(getattr(nv_st, "last_num_tokens", 0) or 0) > cap
+                    ):
                         has_eager_topk = True
                         nv_eager_states.append(nv_st)
         b_graph = None if (dummy_run or has_eager_topk) else self._pick_graph_b(num_reqs, k)
@@ -3004,6 +3022,7 @@ class Q4SDFly2Speculator(_SpeculatorBase):
                     self._dev_topk_eager[i_li] = None
                 for nv_st in nv_eager_states:
                     nv_st.last_topk_active = None
+                    nv_st.last_topk_by_req = False
                     nv_st.last_num_tokens = 0
             if ("eager", b_pad, k) not in _SEEN and self.tp_rank == 0 and len(_SEEN) < 32:
                 _SEEN.add(("eager", b_pad, k))

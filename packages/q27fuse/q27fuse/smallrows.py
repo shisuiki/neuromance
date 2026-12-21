@@ -102,9 +102,10 @@ def _gdn_in_ok(layer) -> str | None:
     from vllm.model_executor.layers.linear import LinearBase
     from vllm.platforms import current_platform
     qz, ba = getattr(layer, "in_proj_qkvz", None), getattr(layer, "in_proj_ba", None)
-    if not (getattr(layer, "enable_sm70_dflash2_fused_gdn_verify", False)
-            and (getattr(layer, "enable_sm70_gdn_ba_verify", False)
-                 or getattr(layer, "sm70_gdn_ba_verify_native", None) is not None)):
+    if not (getattr(layer, "_q27_v", False)
+            or (getattr(layer, "enable_sm70_dflash2_fused_gdn_verify", False)
+                and (getattr(layer, "enable_sm70_gdn_ba_verify", False)
+                     or getattr(layer, "sm70_gdn_ba_verify_native", None) is not None))):
         return "1Cat's fused verify projection is off (no MTP verifier)"
     if not (isinstance(qz, LinearBase) and isinstance(ba, LinearBase)
             and (current_platform.is_device_capability(70)

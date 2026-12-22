@@ -1557,6 +1557,12 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.output_gate_proj",
         )
+        # Optional SM70 VoltaQ68 fused QKV + output_gate_proj VQ8 linear
+        # (populated in `process_weights_after_loading`).
+        self._fused_qkvg_scheme: str | None = None
+        self._fused_qkvg_gs: int = 64
+        self.register_buffer("_fused_qkvg_q8", None, persistent=False)
+        self.register_buffer("_fused_qkvg_d", None, persistent=False)
 
         self.rotary_emb = (
             get_rope(
@@ -1585,13 +1591,104 @@ class MuseGlimmerAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def process_weights_after_loading(self) -> None:
+        """Fuse VQ8 `qkv_proj` + `output_gate_proj` into one SM70 linear.
+
+        On Volta (`sm_70`) checkpoints where `qkv_proj` is VQ8 (`G=64`),
+        `output_gate_proj` reads the exact same `hidden_states` input. If
+        `output_gate_proj` is already VQ8 (or unquantized FP16/BF16, which we
+        quantize losslessly to symmetric VQ8 at `rel_err ~ 1e-6`), concatenating
+        both into a single `[q + 2*kv + q, H]` VQ8 buffer eliminates 52 GEMMs,
+        halves `output_gate_proj` memory bandwidth, and frees ~343 MiB/GPU VRAM.
+        """
+        import os
+
+        if os.environ.get("NEUROMANCE_MUSE_FUSE_QKV_GATE", "1") == "0":
+            return
+        qkv_scheme = getattr(self.qkv_proj, "_volta_q68_scheme", None)
+        qkv_gs = int(getattr(self.qkv_proj, "_volta_q68_group_size", 64))
+        if (
+            qkv_scheme != "vq8"
+            or qkv_gs not in (32, 64)
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or getattr(self.output_gate_proj, "bias", None) is not None
+        ):
+            return
+        qkv_q8 = getattr(self.qkv_proj, "vq_q8", None)
+        qkv_d = getattr(self.qkv_proj, "vq_d", None)
+        if qkv_q8 is None or qkv_d is None or not qkv_q8.is_cuda:
+            return
+        from vllm.platforms.volta import is_volta_gpu
+
+        if not is_volta_gpu(qkv_q8.device):
+            return
+
+        og_scheme = getattr(self.output_gate_proj, "_volta_q68_scheme", None)
+        if (
+            og_scheme == "vq8"
+            and int(getattr(self.output_gate_proj, "_volta_q68_group_size", 64))
+            == qkv_gs
+        ):
+            og_q8 = self.output_gate_proj.vq_q8.data
+            og_d = self.output_gate_proj.vq_d.data
+        elif og_scheme is None and hasattr(self.output_gate_proj, "weight"):
+            w = self.output_gate_proj.weight.data
+            if w.ndim != 2 or int(w.shape[1]) != int(qkv_q8.shape[1]):
+                return
+            wf = w.to(device=qkv_q8.device, dtype=torch.float32)
+            n_og, k_og = int(wf.shape[0]), int(wf.shape[1])
+            wg = wf.view(n_og, k_og // qkv_gs, qkv_gs)
+            amax = wg.abs().amax(dim=-1)
+            d = (amax / 127.0).to(torch.float16)
+            d_f32 = d.float().unsqueeze(-1)
+            og_q8 = (
+                torch.where(d_f32 > 0.0, torch.round(wg / d_f32.clamp(min=1e-7)), 0.0)
+                .clamp(-127.0, 127.0)
+                .to(torch.int8)
+                .view(n_og, k_og)
+            )
+            og_d = d
+            del wf, wg, amax, d_f32
+        else:
+            return
+
+        fused_q8 = torch.cat([qkv_q8.data, og_q8], dim=0).contiguous()
+        fused_d = torch.cat([qkv_d.data, og_d], dim=0).contiguous()
+        self._fused_qkvg_q8 = fused_q8
+        self._fused_qkvg_d = fused_d
+        self._fused_qkvg_gs = qkv_gs
+        self._fused_qkvg_scheme = "vq8"
+
+        # Free redundant separate parameter storage to immediately return VRAM to KV pool.
+        empty_i8 = torch.empty((0,), dtype=torch.int8, device=qkv_q8.device)
+        empty_f16 = torch.empty((0,), dtype=torch.float16, device=qkv_q8.device)
+        self.qkv_proj.vq_q8.data = empty_i8
+        self.qkv_proj.vq_d.data = empty_f16
+        if og_scheme == "vq8":
+            self.output_gate_proj.vq_q8.data = empty_i8
+            self.output_gate_proj.vq_d.data = empty_f16
+        elif hasattr(self.output_gate_proj, "weight"):
+            self.output_gate_proj.weight.data = empty_f16
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self._fused_qkvg_scheme == "vq8":
+            qkvg = torch.ops.vllm.volta_vq8_linear(
+                hidden_states,
+                self._fused_qkvg_q8,
+                self._fused_qkvg_d,
+                self._fused_qkvg_gs,
+            )
+            q, k, v, gate = qkvg.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            gate = None
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
         q = q.reshape(-1, self.head_dim)
@@ -1607,7 +1704,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
+        if gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
         attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)

@@ -1415,8 +1415,6 @@ def _decide_linear_scheme(
         "in_proj_a",
         "in_proj_b",
         "shared_expert_gate",
-        "self_attn.gate_proj",
-        "output_gate_proj",
     )
     if sub_name == "mlp.gate" or sub_name.endswith(".mlp.gate"):
         return None
@@ -1495,8 +1493,6 @@ def cmd_quantize(args: argparse.Namespace) -> None:
         "in_proj_b",
         "mlp.gate",
         "shared_expert_gate",
-        "self_attn.gate_proj",
-        "output_gate_proj",
     ]
     report_layers: list[dict[str, Any]] = []
     expert_schemes_record: dict[str, str] = {}

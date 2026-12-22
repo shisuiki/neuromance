@@ -2225,34 +2225,70 @@ k_vq6_hmma_2d_64x128_cb2(
 // ===========================================================================
 // 5. Host Dispatch Helpers & PyTorch Wrappers
 // ===========================================================================
-inline int auto_hmma_cfg(int M, int N, int K) {
+inline int auto_hmma_cfg_vq8(int M, int N, int K) {
   if (K < 512) {
     if (M <= 8) return 0;
     if (M <= 16) return 6;
-    if (M <= 32) return 2;
-    if (M <= 64) return 3;
+    if (M <= 32) return 1;
+    if (M <= 192) return 3;
+    if (M <= 256) return 8;
     return 4;
   }
   if (N <= 512) {
-    if (M <= 16) return 0;
-    if (M <= 256) return 2;
-    return 3;
+    if (M <= 80) return 0;
+    if (M <= 96) return 1;
+    return 2;
   }
   if (N >= 16384) {
-    if (M <= 8) return 0;
-    if (M <= 16) return 1;
-    if (M <= 32) return 3;
-    if (M <= 64) return 8;
-    if (M <= 96) return 3;
-    return 8;
+    // Wide-vocab VQ8 (e.g. lm_head N=50512): cfg 2 (BM=32, BN=32) dominates M=8..160
+    // (+18..40% over cfg 0/1/3/8); Regime C cuBLAS takes over at M>160.
+    return 2;
   }
   if (M <= 8) return 0;
   if (M <= 16) return 1;
   if (M <= 32) return 2;
-  if (M <= 64) return (N >= 3072) ? 4 : 2;
-  if (M <= 96) return (N >= 3072) ? 3 : 2;
-  if (M <= 128) return 3;
-  return (N >= 3072) ? 4 : 5;
+  if (M <= 96) return (N >= 4096) ? 3 : 2;
+  if (M <= 128) {
+    if (N >= 4096) return 4;
+    return (N >= 2000) ? 3 : 2;
+  }
+  if (M <= 192) {
+    if (N >= 4096) return (K >= 3072) ? 5 : 8;
+    return (N >= 2000) ? 3 : 2;
+  }
+  // M > 192 fallback (when Regime C scratch unavailable or small-K/small-N stays in HMMA)
+  if (N >= 4096) return (K >= 3072) ? 5 : 8;
+  return (N >= 2000) ? 5 : 3;
+}
+
+inline int auto_hmma_cfg_vq6(int M, int N, int K) {
+  if (K < 512) {
+    if (M <= 16) return 1;
+    if (M <= 32) return 2;
+    if (M <= 192) return 3;
+    return 4;
+  }
+  if (N <= 512) {
+    if (M <= 80) return 0;
+    if (M <= 96) return 1;
+    return 2;
+  }
+  if (N >= 16384) {
+    if (M <= 160) return 2;
+    return 5;
+  }
+  // VQ6 cfg 0 (BM=8) suffers severe warp-tile underutilization on wide K/N;
+  // cfg 1/6 (BM=16) eliminates the M=6..8 cliff (-24..29% latency).
+  if (M <= 16) return (N >= 8192 && M > 8) ? 6 : 1;
+  if (M <= 32) return (N >= 8192) ? 3 : 2;
+  if (M <= 64) return (N >= 6144) ? 4 : 3;
+  if (M <= 128) {
+    if (N >= 8192) return 5;
+    if (N >= 6144) return 4;
+    return (M <= 96) ? 3 : 4;
+  }
+  // M > 128 fallback (Regime C cuBLAS handles N>=6144; smaller N stays on cfg 4/5)
+  return (N >= 8192) ? 5 : 4;
 }
 
 template <int G_SHIFT, int M_FIXED>
@@ -2785,7 +2821,7 @@ void vq8_hmma_gemm_out(
   const __half* Dp = reinterpret_cast<const __half*>(d_f16.data_ptr<at::Half>());
   __half* Yp = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
 
-  const int sel = (cfg < 0) ? auto_hmma_cfg(M, N, K) : cfg;
+  const int sel = (cfg < 0) ? auto_hmma_cfg_vq8(M, N, K) : cfg;
   if (group_size == 64) {
     launch_vq8_hmma<6>(Xp, Qp, Dp, Yp, M, N, K, sel, st);
   } else {
@@ -2826,7 +2862,7 @@ void vq6_hmma_gemm_out(
   const __half2* DMp = reinterpret_cast<const __half2*>(dm_f16.data_ptr<at::Half>());
   __half* Yp = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
 
-  const int sel = (cfg < 0) ? auto_hmma_cfg(M, N, K) : cfg;
+  const int sel = (cfg < 0) ? auto_hmma_cfg_vq6(M, N, K) : cfg;
   if (group_size == 64) {
     launch_vq6_hmma<6>(Xp, Q4p, Q2p, DMp, Yp, M, N, K, sel, st);
   } else {

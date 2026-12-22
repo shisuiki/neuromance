@@ -24,12 +24,15 @@ _SCRATCH_MAX_ELEMS = 16 * 1024 * 1024  # 32 MiB in FP16 (e.g. 2560 x 6656 or 332
 _SCRATCH_WS: dict[int, torch.Tensor] = {}
 
 _GEMV_MAX_M = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M", "4"))
+_GEMV_MAX_M_VQ6_MED = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_MED", "3"))
 _GEMV_MAX_M_VQ6_LARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_LARGE", "4"))
+_GEMV_MAX_M_VQ6_XLARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_XLARGE", "6"))
 _GEMV_MAX_M_SMALL_N = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_SMALL_N", "8"))
-_HMMA_MAX_M = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M", "256"))
-_HMMA_MAX_M_LM_HEAD = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_LM_HEAD", "320"))
-_HMMA_MAX_M_SMALL_N = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_N", "768"))
-_HMMA_MAX_M_SMALL_K = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_K", "1024"))
+_HMMA_MAX_M_VQ8 = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M", "192"))
+_HMMA_MAX_M_VQ6 = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_VQ6", "128"))
+_HMMA_MAX_M_LM_HEAD = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_LM_HEAD", "160"))
+_HMMA_MAX_M_SMALL_N = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_N", "512"))
+_HMMA_MAX_M_SMALL_K = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_K", "384"))
 
 
 def ensure_sm70_vq_loaded(*, force_rebuild: bool = False, verbose: bool = False) -> Any:
@@ -99,18 +102,52 @@ def _get_scratch_ws(device: torch.device, min_elems: int) -> torch.Tensor | None
     return ws
 
 
-def _hmma_limit(n: int, k: int) -> int:
+def _hmma_limit_vq8(n: int, k: int) -> int:
     if k < 512:
         return _HMMA_MAX_M_SMALL_K
     if n <= 512:
         return _HMMA_MAX_M_SMALL_N
     if n >= 16384:
         return _HMMA_MAX_M_LM_HEAD
-    return _HMMA_MAX_M
+    if k <= 1536 or n <= 1536:
+        return 256
+    return _HMMA_MAX_M_VQ8
 
 
-def _gemv_limit(n: int) -> int:
-    return _GEMV_MAX_M_SMALL_N if n <= 512 else _GEMV_MAX_M
+def _hmma_limit_vq6(n: int, k: int) -> int:
+    if k < 512:
+        return _HMMA_MAX_M_SMALL_K
+    if n <= 512:
+        return _HMMA_MAX_M_SMALL_N
+    if n >= 16384:
+        return _HMMA_MAX_M_LM_HEAD
+    if n < 6144:
+        return 256
+    return _HMMA_MAX_M_VQ6
+
+
+def _gemv_limit_vq8(n: int, k: int) -> int:
+    if n <= 512:
+        return _GEMV_MAX_M_SMALL_N
+    if n >= 16384:
+        return 6
+    if n <= 1536 and k >= 4096:
+        return 8
+    if n <= 2560 and k >= 4096:
+        return 6
+    if n >= 4096 and k <= 2048:
+        return 2
+    return _GEMV_MAX_M
+
+
+def _gemv_limit_vq6(n: int, k: int) -> int:
+    if n <= 512:
+        return _GEMV_MAX_M_SMALL_N
+    if n >= 8192 and k >= 6144:
+        return _GEMV_MAX_M_VQ6_XLARGE
+    if n >= 8192:
+        return _GEMV_MAX_M_VQ6_LARGE
+    return _GEMV_MAX_M_VQ6_MED
 
 
 def pack_u6_to_vq6(u6: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -229,9 +266,9 @@ def vq8_linear(
     d = d_f16 if d_f16.is_contiguous() else d_f16.contiguous()
     out2 = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
 
-    if m <= _gemv_limit(n):
+    if m <= _gemv_limit_vq8(n, k):
         ext.vq8_gemv(x_fp16, q, d, out2, int(group_size), 0)
-    elif m <= _hmma_limit(n, k):
+    elif m <= _hmma_limit_vq8(n, k):
         ext.vq8_hmma_gemm(x_fp16, q, d, out2, int(group_size), -1)
     else:
         # Regime C: single-call C++ N-chunked dequant -> zero-copy cuBLAS FP16 HMMA (ldc=N)
@@ -284,10 +321,9 @@ def vq6_linear(
     dmc = dm_f16 if dm_f16.is_contiguous() else dm_f16.contiguous()
     out2 = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
 
-    vq6_gemv_lim = _GEMV_MAX_M_VQ6_LARGE if n >= 4096 else _gemv_limit(n)
-    if m <= vq6_gemv_lim:
+    if m <= _gemv_limit_vq6(n, k):
         ext.vq6_gemv(x_fp16, q4c, q2c, dmc, out2, int(group_size), 0)
-    elif m <= _hmma_limit(n, k):
+    elif m <= _hmma_limit_vq6(n, k):
         ext.vq6_hmma_gemm(x_fp16, q4c, q2c, dmc, out2, int(group_size), -1)
     else:
         chunk_n = min(n, max(1, _SCRATCH_MAX_ELEMS // k))

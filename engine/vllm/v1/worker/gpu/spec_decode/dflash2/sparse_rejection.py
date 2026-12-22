@@ -587,6 +587,7 @@ def try_dflash2_sparse_target_rejection(
     grammar_output: GrammarOutput | None,
     *,
     allow_graph: bool = True,
+    reference_check: bool | None = None,
 ) -> SamplerOutput | DFlash2LogitsFallback | None:
     """Sample compact supports or retain computed logits for exact fallback."""
     if grammar_output is not None or input_batch.has_structured_output_reqs:
@@ -597,10 +598,16 @@ def try_dflash2_sparse_target_rejection(
         return None
     if not hasattr(model, "get_topk_tokens_and_logits"):
         return None
+    if reference_check is None:
+        from vllm.v1.worker.gpu.spec_decode.sm70_sparse_target import (
+            _sparse_target_reference_check_enabled,
+        )
+
+        reference_check = _sparse_target_reference_check_enabled(speculator)
     if not _supports_sparse_sampling_contract(
         rejection_sampler,
         input_batch,
-        allow_penalties=True,
+        allow_penalties=bool(reference_check),
         max_top_k=_TARGET_PROBE_K - 1,
     ):
         return None
@@ -638,8 +645,10 @@ def try_dflash2_sparse_target_rejection(
         int(input_batch.cu_num_logits_np[-1]) >= 2
         and getattr(states, "vocab_size", 0) >= 32768
     )
+    if not reference_check:
+        retain_ties = True
     penalties = rejection_sampler.sampler.penalties_state
-    has_penalties = bool(np.any(penalties.use_penalty[idx]))
+    has_penalties = bool(reference_check and np.any(penalties.use_penalty[idx]))
     if retain_ties:
         # When penalties are absent and req_top_k <= 20, probing req_top_k + 4
         # (24) retains cutoff-tie slack while keeping MTPBoundedTargetHead's
@@ -653,7 +662,18 @@ def try_dflash2_sparse_target_rejection(
     else:
         probe_k = req_top_k + 1
     fallback = None
-    if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
+    if not reference_check:
+        if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
+            target_topk_ids, target_topk_logits, _ = (
+                model.get_compact_target_probe_with_fallback(
+                    sample_hidden_states, probe_k
+                )
+            )
+        else:
+            target_topk_ids, target_topk_logits = model.get_topk_tokens_and_logits(
+                sample_hidden_states, probe_k
+            )
+    elif retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
         target_topk_ids, target_topk_logits, fallback = (
             model.get_compact_target_probe_with_fallback(sample_hidden_states, probe_k)
         )
@@ -687,7 +707,9 @@ def try_dflash2_sparse_target_rejection(
         )
     # Packed verifier rows need their own request's sampling parameters.
     # Reusing the first request misses ambiguous nuclei in heterogeneous batches.
-    if retain_ties:
+    if not reference_check:
+        reference_reqs = np.empty(0, dtype=np.int64)
+    elif retain_ties:
         reference_rows = _compact_target_reference_rows_gpu(
             target_topk_logits,
             states.temperature.gpu,
@@ -695,6 +717,9 @@ def try_dflash2_sparse_target_rejection(
             input_batch.expanded_idx_mapping,
             floors,
             target_top_k=req_top_k,
+        )
+        reference_reqs = np.flatnonzero(
+            np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
         )
     else:
         num_logits = np.diff(input_batch.cu_num_logits_np)
@@ -704,9 +729,9 @@ def try_dflash2_sparse_target_rejection(
             np.repeat(states.top_p.np[idx], num_logits),
             target_top_k=req_top_k,
         )
-    reference_reqs = np.flatnonzero(
-        np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
-    )
+        reference_reqs = np.flatnonzero(
+            np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
+        )
     reference_logits = None
     if reference_reqs.size:
         logger.info_once(

@@ -1600,6 +1600,43 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
+        # Optional concise batch-adaptive K(B) override via NEUROMANCE_SPEC_K
+        # or MUSE_SPEC_K (e.g. "10@1,5@2,3@4,0@6"), mapped onto native
+        # `num_speculative_tokens_per_batch_size` when not explicitly passed.
+        if (
+            self.num_speculative_tokens_per_batch_size is None
+            and (self.num_speculative_tokens or 0) >= 1
+        ):
+            spec_k_env = (
+                os.environ.get("NEUROMANCE_SPEC_K")
+                or os.environ.get("MUSE_SPEC_K")
+                or ""
+            ).strip()
+            if spec_k_env and spec_k_env.lower() not in ("0", "off", "none", "false"):
+                pairs: list[tuple[int, int]] = []
+                for part in spec_k_env.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    k_s, n_s = part.split("@")
+                    pairs.append((int(n_s), min(int(k_s), int(self.num_speculative_tokens))))
+                pairs.sort()
+                if pairs:
+                    max_bs = 4096
+                    sched: list[tuple[int, int, int]] = []
+                    if pairs[0][0] > 1:
+                        sched.append((1, pairs[0][0] - 1, int(self.num_speculative_tokens)))
+                    for i, (n_lo, k_val) in enumerate(pairs):
+                        n_hi = pairs[i + 1][0] - 1 if i + 1 < len(pairs) else max_bs
+                        if n_lo <= n_hi:
+                            sched.append((n_lo, n_hi, k_val))
+                    self.num_speculative_tokens_per_batch_size = sched
+                    logger.info(
+                        "NEUROMANCE adaptive spec_k schedule active: %s -> %s",
+                        spec_k_env,
+                        sched,
+                    )
+
         if self.prefill_context_kv_only and not config_cls.projects_context_kv:
             raise ValueError(
                 "prefill_context_kv_only is not supported with speculative "

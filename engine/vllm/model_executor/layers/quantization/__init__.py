@@ -53,6 +53,7 @@ QuantizationMethods = Literal[
     "mxfp8",
     "lut_b_moe",
     "mxfp4_hadamard32",
+    "volta_q68",
 ]
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
@@ -119,6 +120,11 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(f"Invalid quantization method: {quantization}")
 
+    if quantization == "volta_q68":
+        from .volta_q68 import VoltaQ68Config
+
+        return VoltaQ68Config
+
     # lazy import to avoid triggering `torch.compile` too early
     from vllm.config.quantization import _ONLINE_SHORTHANDS
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
@@ -162,6 +168,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .mxfp4 import GptOssMxfp4Config, Mxfp4Config
     from .online.base import OnlineQuantizationConfig
     from .torchao import TorchAOConfig
+    from .volta_q68 import VoltaQ68Config
     from .w4afp8 import W4AFP8Config
 
     method_to_config: dict[str, type[QuantizationConfig]] = {
@@ -197,6 +204,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         # ModelOpt MXFP8 config (same format). The "mxfp8" online shorthand
         # below only applies to the `--quantization mxfp8` CLI path.
         "mxfp8": ModelOptMxFp8Config,
+        "volta_q68": VoltaQ68Config,
     }
 
     # Register online shorthands (e.g. "fp8_per_tensor") as quant methods.

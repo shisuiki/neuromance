@@ -51,11 +51,14 @@ except Exception:
 
 QTYPE_Q8_0 = 8
 QTYPE_Q6_K = 14
-_SUPPORTED_QTYPES = (QTYPE_Q8_0, QTYPE_Q6_K)
+QTYPE_VQ6_G64 = 106
+QTYPE_VQ8_G64 = 108
+_SUPPORTED_QTYPES = (QTYPE_Q8_0, QTYPE_Q6_K, QTYPE_VQ6_G64, QTYPE_VQ8_G64)
 
 SH_MODE_NONE = 0
 SH_MODE_FP16 = 1
 SH_MODE_Q8_0 = 2
+SH_MODE_VQ8_G64 = 3
 
 _Q4S_E = 256
 _Q4S_E_LOCAL = 64
@@ -505,6 +508,50 @@ def repack_q6_k_raw_to_tiled(
     ext = load_ep4_gguf_fused_ext()
     ext.repack_q6_k_raw_to_tiled(raw_u8, out_ql, out_qh, out_sc, out_d)
     return out_ql, out_qh, out_sc, out_d
+
+
+def repack_vq8_split_to_tiled(
+    q_i8: torch.Tensor,
+    d_f16: torch.Tensor,
+    out_q: torch.Tensor | None = None,
+    out_d: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack linear split VQ8 G=64 `(q [N,K] i8, d [N,K/64] f16)` -> 32-col HMMA-tiled split."""
+    q_c = q_i8.contiguous()
+    d_c = d_f16.contiguous()
+    n, k = int(q_c.shape[0]), int(q_c.shape[1])
+    if out_q is None:
+        out_q = torch.empty((n, k), dtype=torch.int8, device=q_c.device)
+    if out_d is None:
+        out_d = torch.empty((n, k // 64), dtype=torch.float16, device=q_c.device)
+    ext = load_ep4_gguf_fused_ext()
+    ext.repack_vq8_split_to_tiled(q_c, d_c, out_q, out_d)
+    return out_q, out_d
+
+
+def repack_vq6_split_to_tiled(
+    q4: torch.Tensor,
+    q2: torch.Tensor,
+    dm_f16: torch.Tensor,
+    out_ql: torch.Tensor | None = None,
+    out_qh: torch.Tensor | None = None,
+    out_dm: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack linear split VQ6 G=64 `(q4, q2, dm)` -> 32-col HMMA-tiled split."""
+    q4_c = q4.contiguous()
+    q2_c = q2.contiguous()
+    dm_c = dm_f16.contiguous()
+    n = int(q4_c.shape[0])
+    k = int(q4_c.shape[1]) * 2
+    if out_ql is None:
+        out_ql = torch.empty((n, k // 2), dtype=torch.uint8, device=q4_c.device)
+    if out_qh is None:
+        out_qh = torch.empty((n, k // 4), dtype=torch.uint8, device=q4_c.device)
+    if out_dm is None:
+        out_dm = torch.empty((n, (k // 64) * 2), dtype=torch.float16, device=q4_c.device)
+    ext = load_ep4_gguf_fused_ext()
+    ext.repack_vq6_split_to_tiled(q4_c, q2_c, dm_c, out_ql, out_qh, out_dm)
+    return out_ql, out_qh, out_dm
 
 
 def select_and_route_ep4_cuda(
@@ -1017,6 +1064,26 @@ def _extract_fused_shared_weights(
         and tuple(dn_d.shape) == (_Q4S_H, _Q4S_SH_I // 32)
     ):
         return SH_MODE_Q8_0, gu_q, gu_d, dn_q, dn_d, gt_w
+
+    # Case 3: Split-plane VoltaQ68 VQ8 G=64 shared_expert (zero-copy from VoltaQ68LinearMethod).
+    vgu_q = getattr(gu_proj, "vq_q8", None)
+    vgu_d = getattr(gu_proj, "vq_d", None)
+    vdn_q = getattr(dn_proj, "vq_q8", None)
+    vdn_d = getattr(dn_proj, "vq_d", None)
+    if (
+        isinstance(vgu_q, torch.Tensor)
+        and isinstance(vgu_d, torch.Tensor)
+        and isinstance(vdn_q, torch.Tensor)
+        and isinstance(vdn_d, torch.Tensor)
+        and vgu_q.is_cuda
+        and vgu_q.dtype == vdn_q.dtype == torch.int8
+        and vgu_d.dtype == vdn_d.dtype == torch.float16
+        and tuple(vgu_q.shape) == (2 * _Q4S_SH_I, _Q4S_H)
+        and tuple(vgu_d.shape) == (2 * _Q4S_SH_I, _Q4S_H // 64)
+        and tuple(vdn_q.shape) == (_Q4S_H, _Q4S_SH_I)
+        and tuple(vdn_d.shape) == (_Q4S_H, _Q4S_SH_I // 64)
+    ):
+        return SH_MODE_VQ8_G64, vgu_q, vgu_d, vdn_q, vdn_d, gt_w
 
     return None
 
@@ -1587,6 +1654,7 @@ class Q4SEp4GgufExperts(nn.Module):
         self.w13_qtype: int = 0
         self.w2_qtype: int = 0
         self._proj_types: dict[str, int] = {}
+        self._vq_pending: dict[str, dict[str, torch.Tensor]] = {}
 
         # Split-plane parameters allocated lazily once qweight_type is observed (zero wasted VRAM).
         self.w13_p0: nn.Parameter | None = None
@@ -1627,6 +1695,27 @@ class Q4SEp4GgufExperts(nn.Module):
                 torch.empty((e_loc, n13, h // 32), dtype=torch.float16, device=dev),
                 requires_grad=False,
             )
+        elif qtype == QTYPE_VQ8_G64:
+            self.w13_p0 = nn.Parameter(
+                torch.empty((e_loc, n13, h), dtype=torch.int8, device=dev), requires_grad=False
+            )
+            self.w13_d = nn.Parameter(
+                torch.empty((e_loc, n13, h // 64), dtype=torch.float16, device=dev),
+                requires_grad=False,
+            )
+        elif qtype == QTYPE_VQ6_G64:
+            self.w13_p0 = nn.Parameter(
+                torch.empty((e_loc, n13, h // 2), dtype=torch.uint8, device=dev),
+                requires_grad=False,
+            )
+            self.w13_p1 = nn.Parameter(
+                torch.empty((e_loc, n13, h // 4), dtype=torch.uint8, device=dev),
+                requires_grad=False,
+            )
+            self.w13_d = nn.Parameter(
+                torch.empty((e_loc, n13, (h // 64) * 2), dtype=torch.float16, device=dev),
+                requires_grad=False,
+            )
         else:
             self.w13_p0 = nn.Parameter(
                 torch.empty((e_loc, n13, h // 2), dtype=torch.uint8, device=dev),
@@ -1664,6 +1753,27 @@ class Q4SEp4GgufExperts(nn.Module):
             )
             self.w2_d = nn.Parameter(
                 torch.empty((e_loc, h, inter // 32), dtype=torch.float16, device=dev),
+                requires_grad=False,
+            )
+        elif qtype == QTYPE_VQ8_G64:
+            self.w2_p0 = nn.Parameter(
+                torch.empty((e_loc, h, inter), dtype=torch.int8, device=dev), requires_grad=False
+            )
+            self.w2_d = nn.Parameter(
+                torch.empty((e_loc, h, inter // 64), dtype=torch.float16, device=dev),
+                requires_grad=False,
+            )
+        elif qtype == QTYPE_VQ6_G64:
+            self.w2_p0 = nn.Parameter(
+                torch.empty((e_loc, h, inter // 2), dtype=torch.uint8, device=dev),
+                requires_grad=False,
+            )
+            self.w2_p1 = nn.Parameter(
+                torch.empty((e_loc, h, inter // 4), dtype=torch.uint8, device=dev),
+                requires_grad=False,
+            )
+            self.w2_d = nn.Parameter(
+                torch.empty((e_loc, h, (inter // 64) * 2), dtype=torch.float16, device=dev),
                 requires_grad=False,
             )
         else:
@@ -1746,18 +1856,88 @@ class Q4SEp4GgufExperts(nn.Module):
         )
         return {"w2_p0", "w2_p1", "w2_p2", "w2_d"}
 
+    def _maybe_flush_vq_proj(self, proj: str) -> set[str]:
+        bucket = self._vq_pending.get(proj)
+        if not bucket:
+            return set()
+        is_w13 = proj == "gate_up_proj"
+        dev = self._target_device
+        if "vq_q8" in bucket and "vq_d" in bucket:
+            q_cpu = bucket.pop("vq_q8")
+            d_cpu = bucket.pop("vq_d")
+            self._vq_pending.pop(proj, None)
+            if is_w13:
+                self._alloc_w13_planes(QTYPE_VQ8_G64)
+                assert self.w13_p0 is not None and self.w13_d is not None
+                for le in range(self.num_experts):
+                    repack_vq8_split_to_tiled(
+                        q_cpu[le].to(device=dev, non_blocking=False),
+                        d_cpu[le].to(device=dev, non_blocking=False),
+                        self.w13_p0.data[le],
+                        self.w13_d.data[le],
+                    )
+                return {"w13_p0", "w13_d"}
+            self._alloc_w2_planes(QTYPE_VQ8_G64)
+            assert self.w2_p0 is not None and self.w2_d is not None
+            for le in range(self.num_experts):
+                repack_vq8_split_to_tiled(
+                    q_cpu[le].to(device=dev, non_blocking=False),
+                    d_cpu[le].to(device=dev, non_blocking=False),
+                    self.w2_p0.data[le],
+                    self.w2_d.data[le],
+                )
+            return {"w2_p0", "w2_d"}
+        if "vq_q4" in bucket and "vq_q2" in bucket and "vq_dm" in bucket:
+            q4_cpu = bucket.pop("vq_q4")
+            q2_cpu = bucket.pop("vq_q2")
+            dm_cpu = bucket.pop("vq_dm")
+            self._vq_pending.pop(proj, None)
+            if is_w13:
+                self._alloc_w13_planes(QTYPE_VQ6_G64)
+                assert self.w13_p0 is not None and self.w13_p1 is not None and self.w13_d is not None
+                for le in range(self.num_experts):
+                    repack_vq6_split_to_tiled(
+                        q4_cpu[le].to(device=dev, non_blocking=False),
+                        q2_cpu[le].to(device=dev, non_blocking=False),
+                        dm_cpu[le].to(device=dev, non_blocking=False),
+                        self.w13_p0.data[le],
+                        self.w13_p1.data[le],
+                        self.w13_d.data[le],
+                    )
+                return {"w13_p0", "w13_p1", "w13_d"}
+            self._alloc_w2_planes(QTYPE_VQ6_G64)
+            assert self.w2_p0 is not None and self.w2_p1 is not None and self.w2_d is not None
+            for le in range(self.num_experts):
+                repack_vq6_split_to_tiled(
+                    q4_cpu[le].to(device=dev, non_blocking=False),
+                    q2_cpu[le].to(device=dev, non_blocking=False),
+                    dm_cpu[le].to(device=dev, non_blocking=False),
+                    self.w2_p0.data[le],
+                    self.w2_p1.data[le],
+                    self.w2_d.data[le],
+                )
+            return {"w2_p0", "w2_p1", "w2_d"}
+        return set()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Consume all GGUF checkpoint tensors under `...mlp.experts.*` from `AutoWeightsLoader`.
+        """Consume all GGUF or VoltaQ68 checkpoint tensors under `...mlp.experts.*` from `AutoWeightsLoader`.
 
         Skips non-local experts `e not in [expert_lo, expert_hi)` without reading their mmap
-        pages, detects `qweight_type` dynamically (`8` = Q8_0, `14` = Q6_K), and repacks each
-        local expert directly on GPU into split-plane storage (`< 4 MiB` peak transient VRAM).
+        pages, detects `qweight_type` dynamically (`8` = Q8_0, `14` = Q6_K, `106` = VQ6_G64,
+        `108` = VQ8_G64), and repacks each local expert directly on GPU into split-plane storage.
         """
         loaded: set[str] = set()
         lo, hi = self.expert_lo, self.expert_hi
 
         for weight_name, tensor in weights:
             parts = weight_name.split(".")
+            if len(parts) == 2 and parts[0] in ("gate_up_proj", "down_proj") and parts[1].startswith("vq_"):
+                proj, suffix = parts[0], parts[1]
+                # Slice ONLY local EP4 experts [lo:hi] before staging/repacking.
+                local_slice = tensor[lo:hi].contiguous()
+                self._vq_pending.setdefault(proj, {})[suffix] = local_slice
+                loaded.update(self._maybe_flush_vq_proj(proj))
+                continue
             if len(parts) == 3 and parts[0].isdigit():
                 e = int(parts[0])
                 proj, suffix = parts[1], parts[2]
@@ -1916,7 +2096,7 @@ def _is_gguf_quant_config(quant_config: Any) -> bool:
         return False
     get_name = getattr(quant_config, "get_name", None)
     qname = str(get_name() if callable(get_name) else "").lower()
-    return qname == "gguf"
+    return qname in ("gguf", "volta_q68")
 
 
 def _should_activate_q4s_ep4_gguf(vllm_config: Any, prefix: str) -> bool:

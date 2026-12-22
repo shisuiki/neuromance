@@ -342,12 +342,12 @@ class DFlash2Speculator(DFlashSpeculator):
                 allow_graph=False,
             )
         from vllm.v1.worker.gpu.spec_decode.sm70_sparse_target import (
-            try_sm70_sparse_target_rejection,
+            maybe_sample_sparse_target,
         )
 
-        return try_sm70_sparse_target_rejection(
-            model,
+        return maybe_sample_sparse_target(
             self,
+            model,
             rejection_sampler,
             sample_hidden_states,
             input_batch,

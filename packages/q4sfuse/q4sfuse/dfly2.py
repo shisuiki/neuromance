@@ -1813,6 +1813,65 @@ class Q4SDFly2Speculator(_SpeculatorBase):
                 id_base = self.tp_rank * v_valid
             return w[:v_valid].to(device=self.device, dtype=torch.float16).contiguous(), v_valid, id_base
 
+        # Split-plane VoltaQ68 VQ8 lm_head.
+        vq_q8 = getattr(lm_head, "vq_q8", None)
+        vq_d = getattr(lm_head, "vq_d", None)
+        if (
+            isinstance(vq_q8, torch.Tensor)
+            and isinstance(vq_d, torch.Tensor)
+            and vq_q8.dim() == 2
+            and int(vq_q8.shape[1]) == H_DIM
+        ):
+            if sh is not None:
+                id_base = int(sh.org_vocab_start_index)
+                v_valid = int(sh.org_vocab_end_index) - id_base
+            else:
+                v_valid = int(vq_q8.shape[0])
+                id_base = self.tp_rank * v_valid
+            g = int(getattr(lm_head, "_volta_q68_group_size", H_DIM // int(vq_d.shape[1])))
+            w_valid = torch.empty((v_valid, H_DIM), dtype=torch.float16, device=self.device)
+            chunk = 8192
+            for r0 in range(0, v_valid, chunk):
+                r1 = min(r0 + chunk, v_valid)
+                qc = vq_q8[r0:r1].to(device=self.device, dtype=torch.float32).view(r1 - r0, H_DIM // g, g)
+                dc = vq_d[r0:r1].to(device=self.device, dtype=torch.float32).unsqueeze(-1)
+                w_valid[r0:r1].copy_((qc * dc).view(r1 - r0, H_DIM).half())
+            return w_valid, v_valid, id_base
+
+        # Split-plane VoltaQ68 VQ6 lm_head (e.g. RTN control checkpoints).
+        vq_q4 = getattr(lm_head, "vq_q4", None)
+        vq_q2 = getattr(lm_head, "vq_q2", None)
+        vq_dm = getattr(lm_head, "vq_dm", None)
+        if (
+            isinstance(vq_q4, torch.Tensor)
+            and isinstance(vq_q2, torch.Tensor)
+            and isinstance(vq_dm, torch.Tensor)
+            and vq_q4.dim() == 2
+            and int(vq_q4.shape[1]) * 2 == H_DIM
+        ):
+            from vllm.platforms.sm70_vq import vq6_dequant_to_fp16
+
+            if sh is not None:
+                id_base = int(sh.org_vocab_start_index)
+                v_valid = int(sh.org_vocab_end_index) - id_base
+            else:
+                v_valid = int(vq_q4.shape[0])
+                id_base = self.tp_rank * v_valid
+            g = int(getattr(lm_head, "_volta_q68_group_size", 64))
+            w_valid = torch.empty((v_valid, H_DIM), dtype=torch.float16, device=self.device)
+            chunk = 8192
+            for r0 in range(0, v_valid, chunk):
+                r1 = min(r0 + chunk, v_valid)
+                w_valid[r0:r1].copy_(
+                    vq6_dequant_to_fp16(
+                        vq_q4[r0:r1].to(device=self.device),
+                        vq_q2[r0:r1].to(device=self.device),
+                        vq_dm[r0:r1].to(device=self.device),
+                        group_size=g,
+                    )
+                )
+            return w_valid, v_valid, id_base
+
         # Split-plane Q8_0 lm_head prepared by q4sfuse.gguf_dense.
         q_i8 = getattr(lm_head, "_q4s_q8_0_q", None)
         d_f16 = getattr(lm_head, "_q4s_q8_0_d", None)

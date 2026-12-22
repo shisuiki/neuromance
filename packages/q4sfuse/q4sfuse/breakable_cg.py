@@ -1010,11 +1010,9 @@ def _install_runner_hook() -> bool:
                 mc = getattr(self.vllm_config, "model_config", None)
                 hf_cfg = getattr(mc, "hf_config", None)
                 model_path_str = str(getattr(mc, "model", "") or "").lower()
-                is_gguf = (
-                    str(getattr(mc, "quantization", "") or "").lower() == "gguf"
-                    or model_path_str.endswith(".gguf")
-                )
-                if is_q4s_config(hf_cfg) and is_gguf:
+                qname = str(getattr(mc, "quantization", "") or "").lower()
+                is_ep4_quant = qname in ("gguf", "volta_q68") or model_path_str.endswith(".gguf")
+                if is_q4s_config(hf_cfg) and is_ep4_quant:
                     max_b = max(parse_bucket_sizes(), default=0)
                     if max_b > 0:
                         from . import ep4_moe_gguf as _ep4_gguf

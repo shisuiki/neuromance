@@ -44,6 +44,8 @@ constexpr int MAX_E_LOCAL = 128;
 constexpr int MAX_TOPK = 32;
 constexpr int kQTypeQ8_0 = 8;
 constexpr int kQTypeQ6_K = 14;
+constexpr int kQTypeVQ6_G64 = 106;
+constexpr int kQTypeVQ8_G64 = 108;
 
 #define CUDA_CHECK(call)                                                                 \
   do {                                                                                   \
@@ -80,6 +82,14 @@ __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
   const __half2 ha = *reinterpret_cast<const __half2*>(&a);
   const __half2 hb = *reinterpret_cast<const __half2*>(&b);
   const __half2 r = __hmul2(ha, hb);
+  return *reinterpret_cast<const unsigned*>(&r);
+}
+
+__device__ __forceinline__ unsigned hfma2u(unsigned a, unsigned b, unsigned c) {
+  const __half2 ha = *reinterpret_cast<const __half2*>(&a);
+  const __half2 hb = *reinterpret_cast<const __half2*>(&b);
+  const __half2 hc = *reinterpret_cast<const __half2*>(&c);
+  const __half2 r = __hfma2(ha, hb, hc);
   return *reinterpret_cast<const unsigned*>(&r);
 }
 
@@ -183,6 +193,47 @@ __device__ __forceinline__ void mma_q6_k8(
                          (qh_b1 & 0x30u) | ((qh_b1 & 0xC0u) << 14);
     const unsigned b2 = hmul2u(hsub2u(p45, 0x64206420u), ds_h2);
     const unsigned b3 = hmul2u(hsub2u(p67, 0x64206420u), ds_h2);
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) {
+      mma884(acc[rb], a[rb].z, a[rb].w, b2, b3);
+    }
+  }
+}
+
+// Zero-RAW-stall VQ6 asymmetric centered k=0..7 HMMA step: w = (u6 - 32) * d + m.
+template <int RB>
+__device__ __forceinline__ void mma_vq6_k8(
+    unsigned ql4,
+    unsigned qh2,
+    unsigned d_h2,
+    unsigned m_h2,
+    const uint4 (&a)[RB],
+    float (&acc)[RB][8]) {
+  {
+    const unsigned ql_b0 = ql4 & 0xFFu;
+    const unsigned ql_b1 = (ql4 >> 8) & 0xFFu;
+    const unsigned qh_b0 = qh2 & 0xFFu;
+    const unsigned p01 = 0x64006400u | (ql_b0 & 0x0Fu) | ((ql_b0 & 0xF0u) << 12) |
+                         ((qh_b0 & 0x03u) << 4) | ((qh_b0 & 0x0Cu) << 18);
+    const unsigned p23 = 0x64006400u | (ql_b1 & 0x0Fu) | ((ql_b1 & 0xF0u) << 12) |
+                         (qh_b0 & 0x30u) | ((qh_b0 & 0xC0u) << 14);
+    const unsigned b0 = hfma2u(hsub2u(p01, 0x64206420u), d_h2, m_h2);
+    const unsigned b1 = hfma2u(hsub2u(p23, 0x64206420u), d_h2, m_h2);
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) {
+      mma884(acc[rb], a[rb].x, a[rb].y, b0, b1);
+    }
+  }
+  {
+    const unsigned ql_b2 = (ql4 >> 16) & 0xFFu;
+    const unsigned ql_b3 = (ql4 >> 24) & 0xFFu;
+    const unsigned qh_b1 = (qh2 >> 8) & 0xFFu;
+    const unsigned p45 = 0x64006400u | (ql_b2 & 0x0Fu) | ((ql_b2 & 0xF0u) << 12) |
+                         ((qh_b1 & 0x03u) << 4) | ((qh_b1 & 0x0Cu) << 18);
+    const unsigned p67 = 0x64006400u | (ql_b3 & 0x0Fu) | ((ql_b3 & 0xF0u) << 12) |
+                         (qh_b1 & 0x30u) | ((qh_b1 & 0xC0u) << 14);
+    const unsigned b2 = hfma2u(hsub2u(p45, 0x64206420u), d_h2, m_h2);
+    const unsigned b3 = hfma2u(hsub2u(p67, 0x64206420u), d_h2, m_h2);
 #pragma unroll
     for (int rb = 0; rb < RB; ++rb) {
       mma884(acc[rb], a[rb].z, a[rb].w, b2, b3);
@@ -399,13 +450,14 @@ k_q4s_gguf_hmma_bm8(
     sm_a[warp][my_jj][my_r_sw] = a_stg;
     __syncwarp();
 
-    if constexpr (QTYPE == kQTypeQ8_0) {
+    if constexpr (QTYPE == kQTypeQ8_0 || QTYPE == kQTypeVQ8_G64) {
+      constexpr int D_SHIFT = (QTYPE == kQTypeVQ8_G64) ? 1 : 0;
       const uint4* wq_p = reinterpret_cast<const uint4*>(W_p0) + cg_base;
       const __half* wd_p =
-          W_d + wt_idx * static_cast<size_t>(K_steps) * 32u + static_cast<size_t>(lane);
+          W_d + wt_idx * static_cast<size_t>(K_steps >> D_SHIFT) * 32u + static_cast<size_t>(lane);
 
       uint4 w_cur = ldg_u4_na(wq_p + static_cast<size_t>(ks0) * 64u);
-      __half d_cur = __ldg(wd_p + static_cast<size_t>(ks0) * 32u);
+      __half d_cur = __ldg(wd_p + static_cast<size_t>(ks0 >> D_SHIFT) * 32u);
 
       for (int ks = ks0; ks < ks1; ++ks) {
         const bool has_next = (ks + 1 < ks1);
@@ -427,7 +479,11 @@ k_q4s_gguf_hmma_bm8(
 
         if (has_next) {
           w_cur = ldg_u4_na(wq_p + static_cast<size_t>(ks + 1) * 64u);
-          d_cur = __ldg(wd_p + static_cast<size_t>(ks + 1) * 32u);
+          if constexpr (D_SHIFT == 0) {
+            d_cur = __ldg(wd_p + static_cast<size_t>(ks + 1) * 32u);
+          } else if (((ks + 1) & 1) == 0) {
+            d_cur = __ldg(wd_p + static_cast<size_t>((ks + 1) >> 1) * 32u);
+          }
         }
 
         {
@@ -437,6 +493,63 @@ k_q4s_gguf_hmma_bm8(
         {
           uint4 af[1] = {sm_a[warp][3][rin ^ 6]};
           mma_q8_k8<1>(w_h1.z, w_h1.w, d_h2, af, acc);
+        }
+
+        if (has_next) {
+          __syncwarp();
+          sm_a[warp][my_jj][my_r_sw] = a_stg;
+          __syncwarp();
+        }
+      }
+    } else if constexpr (QTYPE == kQTypeVQ6_G64) {
+      const uint2* ql_p = reinterpret_cast<const uint2*>(W_p0) + cg_base;
+      const unsigned* qh_p = reinterpret_cast<const unsigned*>(W_p1) + cg_base;
+      const __half2* dm_p = reinterpret_cast<const __half2*>(W_d) +
+                            wt_idx * static_cast<size_t>(K_steps >> 1) * 32u + static_cast<size_t>(lane);
+
+      __half2 dm_cur = __ldg(dm_p + static_cast<size_t>(ks0 >> 1) * 32u);
+      uint2 ql_cur = ldg_u2_na(ql_p + static_cast<size_t>(ks0) * 64u);
+      unsigned qh_cur = ldg_u32_na(qh_p + static_cast<size_t>(ks0) * 64u);
+
+      for (int ks = ks0; ks < ks1; ++ks) {
+        const bool has_next = (ks + 1 < ks1);
+        if (has_next) {
+          a_stg = __ldg(X_u4 + static_cast<size_t>(my_row) * static_cast<size_t>(K8) +
+                        static_cast<size_t>(ks + 1) * 4u + static_cast<size_t>(my_jj));
+        }
+        const size_t g1 = static_cast<size_t>(ks) * 64u + 32u;
+        const uint2 ql_h1 = ldg_u2_na(ql_p + g1);
+        const unsigned qh_h1 = ldg_u32_na(qh_p + g1);
+        const __half2 d2_h = __low2half2(dm_cur);
+        const __half2 m2_h = __high2half2(dm_cur);
+        const unsigned d_h2 = *reinterpret_cast<const unsigned*>(&d2_h);
+        const unsigned m_h2 = *reinterpret_cast<const unsigned*>(&m2_h);
+
+        {
+          uint4 af[1] = {sm_a[warp][0][rin]};
+          mma_vq6_k8<1>(ql_cur.x, qh_cur & 0xFFFFu, d_h2, m_h2, af, acc);
+        }
+        {
+          uint4 af[1] = {sm_a[warp][1][rin ^ 2]};
+          mma_vq6_k8<1>(ql_cur.y, qh_cur >> 16, d_h2, m_h2, af, acc);
+        }
+
+        if (has_next) {
+          const size_t gn = static_cast<size_t>(ks + 1) * 64u;
+          ql_cur = ldg_u2_na(ql_p + gn);
+          qh_cur = ldg_u32_na(qh_p + gn);
+          if (((ks + 1) & 1) == 0) {
+            dm_cur = __ldg(dm_p + static_cast<size_t>((ks + 1) >> 1) * 32u);
+          }
+        }
+
+        {
+          uint4 af[1] = {sm_a[warp][2][rin ^ 4]};
+          mma_vq6_k8<1>(ql_h1.x, qh_h1 & 0xFFFFu, d_h2, m_h2, af, acc);
+        }
+        {
+          uint4 af[1] = {sm_a[warp][3][rin ^ 6]};
+          mma_vq6_k8<1>(ql_h1.y, qh_h1 >> 16, d_h2, m_h2, af, acc);
         }
 
         if (has_next) {
@@ -736,10 +849,11 @@ k_q4s_gguf_hmma_bn64(
 
   const int rin = (lane & 3) + ((lane & 16) ? 4 : 0);
 
-  if constexpr (QTYPE == kQTypeQ8_0) {
+  if constexpr (QTYPE == kQTypeQ8_0 || QTYPE == kQTypeVQ8_G64) {
+    constexpr int D_SHIFT = (QTYPE == kQTypeVQ8_G64) ? 1 : 0;
     const uint4* wq_p = reinterpret_cast<const uint4*>(W_p0) + cg_base;
     const __half* wd_p =
-        W_d + wt_idx * static_cast<size_t>(K_steps) * 32u + static_cast<size_t>(lane);
+        W_d + wt_idx * static_cast<size_t>(K_steps >> D_SHIFT) * 32u + static_cast<size_t>(lane);
 
     uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
     __half d_cur = __float2half_rn(0.0f);
@@ -779,7 +893,11 @@ k_q4s_gguf_hmma_bn64(
 
         if (has_next) {
           w_cur = __ldg(wq_p + static_cast<size_t>(k_step + 1) * 64u);
-          d_cur = __ldg(wd_p + static_cast<size_t>(k_step + 1) * 32u);
+          if constexpr (D_SHIFT == 0) {
+            d_cur = __ldg(wd_p + static_cast<size_t>(k_step + 1) * 32u);
+          } else if (((k_step + 1) & 1) == 0) {
+            d_cur = __ldg(wd_p + static_cast<size_t>((k_step + 1) >> 1) * 32u);
+          }
         }
 
         {
@@ -793,6 +911,83 @@ k_q4s_gguf_hmma_bn64(
 #pragma unroll
           for (int rb = 0; rb < RB; ++rb) af[rb] = sm.a[stage][3][(warp_r0 + rb * 8 + rin) ^ 6];
           mma_q8_k8<RB>(w_h1.z, w_h1.w, d_h2, af, acc);
+        }
+      }
+
+      if (has_next) {
+        store_a_smem(nxt_stage);
+        __syncthreads();
+      }
+    }
+  } else if constexpr (QTYPE == kQTypeVQ6_G64) {
+    const uint2* ql_p = reinterpret_cast<const uint2*>(W_p0) + cg_base;
+    const unsigned* qh_p = reinterpret_cast<const unsigned*>(W_p1) + cg_base;
+    const __half2* dm_p = reinterpret_cast<const __half2*>(W_d) +
+                          wt_idx * static_cast<size_t>(K_steps >> 1) * 32u + static_cast<size_t>(lane);
+
+    __half2 dm_cur = __floats2half2_rn(0.0f, 0.0f);
+    uint2 ql_cur = make_uint2(0u, 0u);
+    unsigned qh_cur = 0u;
+
+    load_a_global(0);
+    if (warp_active) {
+      dm_cur = __ldg(dm_p);
+      ql_cur = __ldg(ql_p);
+      qh_cur = __ldg(qh_p);
+    }
+    store_a_smem(0);
+    __syncthreads();
+
+    for (int k_step = 0; k_step < K_steps; ++k_step) {
+      const int stage = k_step & 1;
+      const int nxt_stage = stage ^ 1;
+      const bool has_next = (k_step + 1 < K_steps);
+
+      if (has_next) {
+        load_a_global(k_step + 1);
+      }
+      if (warp_active) {
+        const size_t g1 = static_cast<size_t>(k_step) * 64u + 32u;
+        const uint2 ql_h1 = __ldg(ql_p + g1);
+        const unsigned qh_h1 = __ldg(qh_p + g1);
+        const __half2 d2_h = __low2half2(dm_cur);
+        const __half2 m2_h = __high2half2(dm_cur);
+        const unsigned d_h2 = *reinterpret_cast<const unsigned*>(&d2_h);
+        const unsigned m_h2 = *reinterpret_cast<const unsigned*>(&m2_h);
+
+        {
+          uint4 af[RB];
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) af[rb] = sm.a[stage][0][warp_r0 + rb * 8 + rin];
+          mma_vq6_k8<RB>(ql_cur.x, qh_cur & 0xFFFFu, d_h2, m_h2, af, acc);
+        }
+        {
+          uint4 af[RB];
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) af[rb] = sm.a[stage][1][(warp_r0 + rb * 8 + rin) ^ 2];
+          mma_vq6_k8<RB>(ql_cur.y, qh_cur >> 16, d_h2, m_h2, af, acc);
+        }
+
+        if (has_next) {
+          const size_t gn = static_cast<size_t>(k_step + 1) * 64u;
+          ql_cur = __ldg(ql_p + gn);
+          qh_cur = __ldg(qh_p + gn);
+          if (((k_step + 1) & 1) == 0) {
+            dm_cur = __ldg(dm_p + static_cast<size_t>((k_step + 1) >> 1) * 32u);
+          }
+        }
+
+        {
+          uint4 af[RB];
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) af[rb] = sm.a[stage][2][(warp_r0 + rb * 8 + rin) ^ 4];
+          mma_vq6_k8<RB>(ql_h1.x, qh_h1 & 0xFFFFu, d_h2, m_h2, af, acc);
+        }
+        {
+          uint4 af[RB];
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) af[rb] = sm.a[stage][3][(warp_r0 + rb * 8 + rin) ^ 6];
+          mma_vq6_k8<RB>(ql_h1.y, qh_h1 >> 16, d_h2, m_h2, af, acc);
         }
       }
 
@@ -1107,6 +1302,129 @@ k_dequant_q6_k_tiled(
   out_u4[base + static_cast<size_t>(16) * K8] = smem[r0 + 16][c ^ swiz_r];
 }
 
+__global__ void __launch_bounds__(128, 8)
+k_dequant_vq8_g64_tiled(
+    const uint4* __restrict__ q_u4,    // [E, N/32, K/16, 32] uint4
+    const __half* __restrict__ d_ptr,  // [E, N/32, K/64, 32] fp16
+    int expert_idx,
+    uint4* __restrict__ out_u4,
+    int tiles,
+    int cgroups) {
+  __shared__ uint4 smem[32][8];
+  const int tile = blockIdx.x;
+  const int cg_blk = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int cg = cg_blk * 4 + warp;
+
+  const size_t tile_idx = static_cast<size_t>(expert_idx) * static_cast<size_t>(tiles) +
+                          static_cast<size_t>(tile);
+  const uint4 w16 = __ldg(q_u4 + (tile_idx * static_cast<size_t>(cgroups) + static_cast<size_t>(cg)) * 32u + lane);
+  const float d = __half2float(
+      __ldg(d_ptr + (tile_idx * static_cast<size_t>(cgroups >> 2) + static_cast<size_t>(cg >> 2)) * 32u + lane));
+
+  auto pack2 = [&](unsigned b0, unsigned b1) -> unsigned {
+    const __half2 h2 = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>(b0)) * d,
+        static_cast<float>(static_cast<int8_t>(b1)) * d);
+    return *reinterpret_cast<const unsigned*>(&h2);
+  };
+  uint4 v0, v1;
+  v0.x = pack2((w16.x >>  0) & 0xFFu, (w16.x >>  8) & 0xFFu);
+  v0.y = pack2((w16.x >> 16) & 0xFFu, (w16.x >> 24) & 0xFFu);
+  v0.z = pack2((w16.y >>  0) & 0xFFu, (w16.y >>  8) & 0xFFu);
+  v0.w = pack2((w16.y >> 16) & 0xFFu, (w16.y >> 24) & 0xFFu);
+  v1.x = pack2((w16.z >>  0) & 0xFFu, (w16.z >>  8) & 0xFFu);
+  v1.y = pack2((w16.z >> 16) & 0xFFu, (w16.z >> 24) & 0xFFu);
+  v1.z = pack2((w16.w >>  0) & 0xFFu, (w16.w >>  8) & 0xFFu);
+  v1.w = pack2((w16.w >> 16) & 0xFFu, (w16.w >> 24) & 0xFFu);
+
+  const int col = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int swiz = (col & 3) | ((col & 8) >> 1);
+  smem[col][(2 * warp) ^ swiz] = v0;
+  smem[col][(2 * warp + 1) ^ swiz] = v1;
+  __syncthreads();
+
+  const int c = tid & 7;
+  const int r0 = tid >> 3;
+  const int swiz_r = (r0 & 3) | ((r0 & 8) >> 1);
+  const size_t K8 = static_cast<size_t>(cgroups) * 2u;
+  const size_t base = static_cast<size_t>(tile * 32 + r0) * K8 +
+                      static_cast<size_t>(cg_blk) * 8u + static_cast<size_t>(c);
+  out_u4[base] = smem[r0][c ^ swiz_r];
+  out_u4[base + static_cast<size_t>(16) * K8] = smem[r0 + 16][c ^ swiz_r];
+}
+
+__global__ void __launch_bounds__(128, 8)
+k_dequant_vq6_g64_tiled(
+    const uint2* __restrict__ ql_u2,      // [E, N/32, K/16, 32] uint2
+    const unsigned* __restrict__ qh_u32,  // [E, N/32, K/16, 32] uint32
+    const __half2* __restrict__ dm_ptr,   // [E, N/32, K/64, 32] half2
+    int expert_idx,
+    uint4* __restrict__ out_u4,
+    int tiles,
+    int cgroups) {
+  __shared__ uint4 smem[32][8];
+  const int tile = blockIdx.x;
+  const int cg_blk = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int cg = cg_blk * 4 + warp;
+
+  const size_t tile_idx = static_cast<size_t>(expert_idx) * static_cast<size_t>(tiles) +
+                          static_cast<size_t>(tile);
+  const size_t idx = (tile_idx * static_cast<size_t>(cgroups) + static_cast<size_t>(cg)) * 32u + lane;
+  const uint2 ql = __ldg(ql_u2 + idx);
+  const unsigned qh = __ldg(qh_u32 + idx);
+  const float2 dmf = __half22float2(
+      __ldg(dm_ptr + (tile_idx * static_cast<size_t>(cgroups >> 2) + static_cast<size_t>(cg >> 2)) * 32u + lane));
+
+  auto dec_vq6_8 = [&](unsigned ql4, unsigned qh2) -> uint4 {
+    const unsigned ql_b0 = ql4 & 0xFFu;
+    const unsigned ql_b1 = (ql4 >> 8) & 0xFFu;
+    const unsigned ql_b2 = (ql4 >> 16) & 0xFFu;
+    const unsigned ql_b3 = (ql4 >> 24) & 0xFFu;
+    const unsigned qh_b0 = qh2 & 0xFFu;
+    const unsigned qh_b1 = (qh2 >> 8) & 0xFFu;
+    auto p2 = [&](int q0, int q1) -> unsigned {
+      const __half2 h2 = __floats2half2_rn(
+          static_cast<float>(q0) * dmf.x + dmf.y,
+          static_cast<float>(q1) * dmf.x + dmf.y);
+      return *reinterpret_cast<const unsigned*>(&h2);
+    };
+    uint4 o;
+    o.x = p2(static_cast<int>((ql_b0 & 0x0Fu) | ((qh_b0 & 0x03u) << 4)) - 32,
+             static_cast<int>((ql_b0 >> 4)    | ((qh_b0 & 0x0Cu) << 2)) - 32);
+    o.y = p2(static_cast<int>((ql_b1 & 0x0Fu) |  (qh_b0 & 0x30u)      ) - 32,
+             static_cast<int>((ql_b1 >> 4)    | ((qh_b0 & 0xC0u) >> 2)) - 32);
+    o.z = p2(static_cast<int>((ql_b2 & 0x0Fu) | ((qh_b1 & 0x03u) << 4)) - 32,
+             static_cast<int>((ql_b2 >> 4)    | ((qh_b1 & 0x0Cu) << 2)) - 32);
+    o.w = p2(static_cast<int>((ql_b3 & 0x0Fu) |  (qh_b1 & 0x30u)      ) - 32,
+             static_cast<int>((ql_b3 >> 4)    | ((qh_b1 & 0xC0u) >> 2)) - 32);
+    return o;
+  };
+
+  const uint4 v0 = dec_vq6_8(ql.x, qh & 0xFFFFu);
+  const uint4 v1 = dec_vq6_8(ql.y, qh >> 16);
+
+  const int col = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int swiz = (col & 3) | ((col & 8) >> 1);
+  smem[col][(2 * warp) ^ swiz] = v0;
+  smem[col][(2 * warp + 1) ^ swiz] = v1;
+  __syncthreads();
+
+  const int c = tid & 7;
+  const int r0 = tid >> 3;
+  const int swiz_r = (r0 & 3) | ((r0 & 8) >> 1);
+  const size_t K8 = static_cast<size_t>(cgroups) * 2u;
+  const size_t base = static_cast<size_t>(tile * 32 + r0) * K8 +
+                      static_cast<size_t>(cg_blk) * 8u + static_cast<size_t>(c);
+  out_u4[base] = smem[r0][c ^ swiz_r];
+  out_u4[base + static_cast<size_t>(16) * K8] = smem[r0 + 16][c ^ swiz_r];
+}
+
 inline void launch_gguf_dequant_expert(
     int qtype,
     const uint8_t* p0,
@@ -1124,6 +1442,15 @@ inline void launch_gguf_dequant_expert(
   if (qtype == kQTypeQ8_0) {
     k_dequant_q8_0_tiled<<<grid, 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(p0), d, expert_idx,
+        reinterpret_cast<uint4*>(out), tiles, cgroups);
+  } else if (qtype == kQTypeVQ8_G64) {
+    k_dequant_vq8_g64_tiled<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint4*>(p0), d, expert_idx,
+        reinterpret_cast<uint4*>(out), tiles, cgroups);
+  } else if (qtype == kQTypeVQ6_G64) {
+    k_dequant_vq6_g64_tiled<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint2*>(p0), reinterpret_cast<const unsigned*>(p1),
+        reinterpret_cast<const __half2*>(d), expert_idx,
         reinterpret_cast<uint4*>(out), tiles, cgroups);
   } else {
     k_dequant_q6_k_tiled<<<grid, 128, 0, stream>>>(
@@ -1426,6 +1753,14 @@ inline void dispatch_bm8(
     k_q4s_gguf_hmma_bm8<kQTypeQ8_0, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
         X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
         N_full, K, topk, scatter_out);
+  } else if (qtype == kQTypeVQ8_G64) {
+    k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+        X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+        N_full, K, topk, scatter_out);
+  } else if (qtype == kQTypeVQ6_G64) {
+    k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+        X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+        N_full, K, topk, scatter_out);
   } else {
     k_q4s_gguf_hmma_bm8<kQTypeQ6_K, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
         X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
@@ -1454,6 +1789,14 @@ inline void dispatch_bn64(
     cudaStream_t stream) {
   if (qtype == kQTypeQ8_0) {
     k_q4s_gguf_hmma_bn64<kQTypeQ8_0, BM, GATED, DIRECT_IN, MIN_BLOCKS><<<grid, 128, 0, stream>>>(
+        X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+        N_full, K, topk, scatter_out);
+  } else if (qtype == kQTypeVQ8_G64) {
+    k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, BM, GATED, DIRECT_IN, MIN_BLOCKS><<<grid, 128, 0, stream>>>(
+        X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+        N_full, K, topk, scatter_out);
+  } else if (qtype == kQTypeVQ6_G64) {
+    k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, BM, GATED, DIRECT_IN, MIN_BLOCKS><<<grid, 128, 0, stream>>>(
         X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
         N_full, K, topk, scatter_out);
   } else {
@@ -1779,6 +2122,27 @@ GgufWeightPtrs extract_weight_ptrs(
     out.p0 = p0.data_ptr<uint8_t>();
     out.p1 = qh.data_ptr<uint8_t>();
     out.p2 = sc.data_ptr<int8_t>();
+  } else if (qtype == kQTypeVQ8_G64) {
+    TORCH_CHECK(p0.is_cuda() && p0.device() == dev && p0.is_contiguous() &&
+                    p0.scalar_type() == torch::kInt8 &&
+                    p0.numel() == static_cast<int64_t>(E) * N * K,
+                tag, ": VQ8_G64 q mismatch");
+    TORCH_CHECK(d.numel() == static_cast<int64_t>(E) * N * (K / 64), tag, ": VQ8_G64 d mismatch");
+    out.p0 = reinterpret_cast<const uint8_t*>(p0.data_ptr<int8_t>());
+  } else if (qtype == kQTypeVQ6_G64) {
+    TORCH_CHECK(p0.is_cuda() && p0.device() == dev && p0.is_contiguous() &&
+                    p0.scalar_type() == torch::kUInt8 &&
+                    p0.numel() == static_cast<int64_t>(E) * N * (K / 2),
+                tag, ": VQ6_G64 ql mismatch");
+    TORCH_CHECK(p1.has_value() && p1.value().defined(), tag, ": VQ6_G64 requires qh");
+    const auto& qh = p1.value();
+    TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.is_contiguous() &&
+                    qh.scalar_type() == torch::kUInt8 &&
+                    qh.numel() == static_cast<int64_t>(E) * N * (K / 4),
+                tag, ": VQ6_G64 qh mismatch");
+    TORCH_CHECK(d.numel() == static_cast<int64_t>(E) * N * (K / 64) * 2, tag, ": VQ6_G64 dm mismatch");
+    out.p0 = p0.data_ptr<uint8_t>();
+    out.p1 = qh.data_ptr<uint8_t>();
   } else {
     TORCH_CHECK(false, tag, ": unsupported qtype ", qtype);
   }
@@ -1805,7 +2169,7 @@ void q4s_gguf_dequant_expert(
   const int K = static_cast<int>(out.size(1));
   const int E = static_cast<int>(d.size(0));
   TORCH_CHECK(expert_idx >= 0 && expert_idx < E, "expert_idx out of range");
-  TORCH_CHECK(K % (qtype == kQTypeQ6_K ? 256 : 32) == 0, "K alignment mismatch");
+  TORCH_CHECK(K % (qtype == kQTypeQ6_K ? 256 : (qtype == kQTypeQ8_0 ? 32 : 64)) == 0, "K alignment mismatch");
   const auto wp = extract_weight_ptrs(
       static_cast<int>(qtype), p0, p1, p2, d, E, N, K, "q4s_gguf_dequant_expert");
 
@@ -1874,8 +2238,26 @@ std::vector<std::tuple<std::string, int64_t, int64_t, int64_t>> q4s_ep4_gguf_pre
   add("q6_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 32, 0, 1, 5>);
   add("q6_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 64, 1, 0, 4>);
   add("q6_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 64, 0, 1, 4>);
+  add("vq8_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, 1, 0, 4>);
+  add("vq8_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, 0, 1, 4>);
+  add("vq8_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 16, 1, 0, 6>);
+  add("vq8_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 16, 0, 1, 6>);
+  add("vq8_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 32, 1, 0, 5>);
+  add("vq8_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 32, 0, 1, 5>);
+  add("vq8_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 64, 1, 0, 4>);
+  add("vq8_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 64, 0, 1, 4>);
+  add("vq6_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, 1, 0, 4>);
+  add("vq6_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, 0, 1, 4>);
+  add("vq6_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 16, 1, 0, 6>);
+  add("vq6_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 16, 0, 1, 6>);
+  add("vq6_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 32, 1, 0, 5>);
+  add("vq6_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 32, 0, 1, 5>);
+  add("vq6_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 64, 1, 0, 4>);
+  add("vq6_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 64, 0, 1, 4>);
   add("dequant_q8",  (const void*)k_dequant_q8_0_tiled);
   add("dequant_q6",  (const void*)k_dequant_q6_k_tiled);
+  add("dequant_vq8", (const void*)k_dequant_vq8_g64_tiled);
+  add("dequant_vq6", (const void*)k_dequant_vq6_g64_tiled);
   add("combine",     (const void*)k_combine_from_sorted);
   return out;
 }
@@ -1985,7 +2367,8 @@ void q4s_ep4_gguf_prefill_moe_forward(
 
   int eff_mode = static_cast<int>(mode);
   if (eff_mode == 0) {
-    if (w13_type == kQTypeQ6_K || w2_type == kQTypeQ6_K) {
+    if (w13_type == kQTypeQ6_K || w2_type == kQTypeQ6_K ||
+        w13_type == kQTypeVQ6_G64 || w2_type == kQTypeVQ6_G64) {
       // V100-measured optimal Q6_K dispatch (E_local=64, H=2048, I=512):
       //   T <= 256: BM=8 (WK=4); T <= 448: BM=32; T > 448: BM=64.
       eff_mode = (T <= 256) ? 6 : ((T <= 448) ? 2 : 3);

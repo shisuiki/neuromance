@@ -206,6 +206,12 @@ def _inspect_quantized_vision_shard(
     load_config = getattr(vllm_config, "load_config", None)
     extra = getattr(load_config, "model_loader_extra_config", None) or {}
     mm_path = extra.get("multimodal_safetensors")
+    if not (isinstance(mm_path, str) and mm_path.endswith(".safetensors") and os.path.isfile(mm_path)):
+        model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
+        if isinstance(model_path, str) and os.path.isdir(model_path):
+            cand = os.path.join(model_path, "vision_int4.safetensors")
+            if os.path.isfile(cand):
+                mm_path = cand
     if (
         not isinstance(mm_path, str)
         or not mm_path.endswith(".safetensors")
@@ -1996,11 +2002,13 @@ class MuseGlimmerForCausalLM(
             return None
         if logits.dtype != torch.float32:
             logits = logits.to(torch.float32)
+        else:
+            logits = logits.clone()
         if self.output_multiplier != 1.0:
-            logits = logits * self.output_multiplier
+            logits.mul_(self.output_multiplier)
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
-            logits = cap * torch.tanh(logits / cap)
+            logits.div_(cap).tanh_().mul_(cap)
         return logits
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

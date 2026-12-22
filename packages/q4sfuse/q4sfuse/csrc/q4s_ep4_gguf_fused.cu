@@ -40,10 +40,13 @@ namespace {
 constexpr int kMaxDevs = 32;
 constexpr int kQTypeQ8_0 = 8;
 constexpr int kQTypeQ6_K = 14;
+constexpr int kQTypeVQ6_G64 = 106;
+constexpr int kQTypeVQ8_G64 = 108;
 
 constexpr int kShNone = 0;
 constexpr int kShFp16 = 1;
 constexpr int kShQ8_0 = 2;
+constexpr int kShVQ8_G64 = 3;
 
 constexpr int kE = 256;
 constexpr int kELocal = 64;
@@ -120,6 +123,14 @@ __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
   const __half2 ha = *reinterpret_cast<const __half2*>(&a);
   const __half2 hb = *reinterpret_cast<const __half2*>(&b);
   const __half2 r = __hmul2(ha, hb);
+  return *reinterpret_cast<const unsigned*>(&r);
+}
+
+__device__ __forceinline__ unsigned hfma2u(unsigned a, unsigned b, unsigned c) {
+  const __half2 ha = *reinterpret_cast<const __half2*>(&a);
+  const __half2 hb = *reinterpret_cast<const __half2*>(&b);
+  const __half2 hc = *reinterpret_cast<const __half2*>(&c);
+  const __half2 r = __hfma2(ha, hb, hc);
   return *reinterpret_cast<const unsigned*>(&r);
 }
 
@@ -232,6 +243,35 @@ __device__ __forceinline__ void mma_q6_k8_1(
   }
 }
 
+// Branchless VQ6 asymmetric centered k=0..7 HMMA.884 step: w = (u6 - 32) * d + m.
+__device__ __forceinline__ void mma_vq6_k8_1(
+    unsigned ql4, unsigned qh2, unsigned d_h2, unsigned m_h2, const uint4& a, float (&acc)[8]) {
+  {
+    const unsigned ql_b0 = ql4 & 0xFFu;
+    const unsigned ql_b1 = (ql4 >> 8) & 0xFFu;
+    const unsigned qh_b0 = qh2 & 0xFFu;
+    const unsigned p01 = 0x64006400u | (ql_b0 & 0x0Fu) | ((ql_b0 & 0xF0u) << 12) |
+                         ((qh_b0 & 0x03u) << 4) | ((qh_b0 & 0x0Cu) << 18);
+    const unsigned p23 = 0x64006400u | (ql_b1 & 0x0Fu) | ((ql_b1 & 0xF0u) << 12) |
+                         (qh_b0 & 0x30u) | ((qh_b0 & 0xC0u) << 14);
+    mma884(acc, a.x, a.y,
+           hfma2u(hsub2u(p01, 0x64206420u), d_h2, m_h2),
+           hfma2u(hsub2u(p23, 0x64206420u), d_h2, m_h2));
+  }
+  {
+    const unsigned ql_b2 = (ql4 >> 16) & 0xFFu;
+    const unsigned ql_b3 = (ql4 >> 24) & 0xFFu;
+    const unsigned qh_b1 = (qh2 >> 8) & 0xFFu;
+    const unsigned p45 = 0x64006400u | (ql_b2 & 0x0Fu) | ((ql_b2 & 0xF0u) << 12) |
+                         ((qh_b1 & 0x03u) << 4) | ((qh_b1 & 0x0Cu) << 18);
+    const unsigned p67 = 0x64006400u | (ql_b3 & 0x0Fu) | ((ql_b3 & 0xF0u) << 12) |
+                         (qh_b1 & 0x30u) | ((qh_b1 & 0xC0u) << 14);
+    mma884(acc, a.z, a.w,
+           hfma2u(hsub2u(p45, 0x64206420u), d_h2, m_h2),
+           hfma2u(hsub2u(p67, 0x64206420u), d_h2, m_h2));
+  }
+}
+
 // One warp: 32 output columns (`w_tile`) of local `expert` over K=16 groups `[g0, g0 + ng)`
 // (ng is even: 8 for W13, 4 for W2; all within 1 Q6_K super-block since ng <= 8 <= 16!)
 // against up to 8 activation rows using 100%-coalesced 32-col HMMA-tiled split-plane weights.
@@ -286,6 +326,83 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
       mma_q8_k8_1(w0.z, w0.w, d_h2, a1, acc);
       mma_q8_k8_1(w1.x, w1.y, d_h2, a2, acc);
       mma_q8_k8_1(w1.z, w1.w, d_h2, a3, acc);
+    }
+  } else if constexpr (QTYPE == kQTypeVQ8_G64) {
+    const uint4* wp = reinterpret_cast<const uint4*>(W_p0) + cg_base;
+    const __half* dp = W_d + tile_idx * static_cast<size_t>(cgroups >> 2) * 32u + static_cast<size_t>(lane);
+
+    // Step 4 K=16 groups (= 1 exact VQ8 G=64 block): load d_h2 ONCE per 64 weights!
+    for (int j = 0; j < ng; j += 4) {
+      const int cg = g0 + j;
+      const unsigned d_h2 = half_to_h2u(__ldg(dp + static_cast<size_t>(cg >> 2) * 32u));
+#pragma unroll
+      for (int sub = 0; sub < 4; sub += 2) {
+        const int cgs = cg + sub;
+        const uint4 w0 = ldg_u4_na(wp + static_cast<size_t>(cgs) * 32u);
+        const uint4 w1 = ldg_u4_na(wp + static_cast<size_t>(cgs + 1) * 32u);
+        uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a2 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a3 = make_uint4(0u, 0u, 0u, 0u);
+        if (row_u4 != nullptr) {
+          const uint4* ap = row_u4 + static_cast<size_t>(cgs) * 2u;
+          if constexpr (kUseLdcg) {
+            a0 = __ldcg(ap + 0); a1 = __ldcg(ap + 1);
+            a2 = __ldcg(ap + 2); a3 = __ldcg(ap + 3);
+          } else {
+            a0 = ap[0]; a1 = ap[1];
+            a2 = ap[2]; a3 = ap[3];
+          }
+        }
+        mma_q8_k8_1(w0.x, w0.y, d_h2, a0, acc);
+        mma_q8_k8_1(w0.z, w0.w, d_h2, a1, acc);
+        mma_q8_k8_1(w1.x, w1.y, d_h2, a2, acc);
+        mma_q8_k8_1(w1.z, w1.w, d_h2, a3, acc);
+      }
+    }
+  } else if constexpr (QTYPE == kQTypeVQ6_G64) {
+    const uint2* ql_p = reinterpret_cast<const uint2*>(W_p0) + cg_base;
+    const unsigned* qh_p = reinterpret_cast<const unsigned*>(W_p1) + cg_base;
+    const __half2* dm_p = reinterpret_cast<const __half2*>(W_d) +
+                          tile_idx * static_cast<size_t>(cgroups >> 2) * 32u + static_cast<size_t>(lane);
+
+    // Step 4 K=16 groups (= 1 exact VQ6 G=64 block): load (d, m) ONCE per 64 weights!
+    for (int j = 0; j < ng; j += 4) {
+      const int cg = g0 + j;
+      const __half2 dm = __ldg(dm_p + static_cast<size_t>(cg >> 2) * 32u);
+      const __half2 d2_h = __low2half2(dm);
+      const __half2 m2_h = __high2half2(dm);
+      const unsigned d_h2 = *reinterpret_cast<const unsigned*>(&d2_h);
+      const unsigned m_h2 = *reinterpret_cast<const unsigned*>(&m2_h);
+#pragma unroll
+      for (int sub = 0; sub < 4; sub += 2) {
+        const int cgs = cg + sub;
+        const size_t off0 = static_cast<size_t>(cgs) * 32u;
+        const size_t off1 = off0 + 32u;
+        const uint2 ql0 = ldg_u2_na(ql_p + off0);
+        const unsigned qh0 = ldg_u32_na(qh_p + off0);
+        const uint2 ql1 = ldg_u2_na(ql_p + off1);
+        const unsigned qh1 = ldg_u32_na(qh_p + off1);
+
+        uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a2 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 a3 = make_uint4(0u, 0u, 0u, 0u);
+        if (row_u4 != nullptr) {
+          const uint4* ap = row_u4 + static_cast<size_t>(cgs) * 2u;
+          if constexpr (kUseLdcg) {
+            a0 = __ldcg(ap + 0); a1 = __ldcg(ap + 1);
+            a2 = __ldcg(ap + 2); a3 = __ldcg(ap + 3);
+          } else {
+            a0 = ap[0]; a1 = ap[1];
+            a2 = ap[2]; a3 = ap[3];
+          }
+        }
+        mma_vq6_k8_1(ql0.x, qh0 & 0xFFFFu, d_h2, m_h2, a0, acc);
+        mma_vq6_k8_1(ql0.y, qh0 >> 16, d_h2, m_h2, a1, acc);
+        mma_vq6_k8_1(ql1.x, qh1 & 0xFFFFu, d_h2, m_h2, a2, acc);
+        mma_vq6_k8_1(ql1.y, qh1 >> 16, d_h2, m_h2, a3, acc);
+      }
     }
   } else {
     // Q6_K: ng <= 8 and g0 is a multiple of ng (8 for W13, 4 for W2), so ALL ng groups lie
@@ -642,6 +759,71 @@ k_repack_q6_k_raw_to_tiled(
   }
 }
 
+// 32-col HMMA-tiled split-plane VQ8 G=64 repack:
+//   q_i8 [N, K] i8 + d_f16 [N, K/64] f16 ->
+//     out_q_u4 [N/32, K/16, 32] uint4 + out_d [N/32, K/64, 32] half.
+__global__ void __launch_bounds__(256, 4)
+k_repack_vq8_split_to_tiled(
+    const uint4* __restrict__ q_u4,
+    const __half* __restrict__ d_f16,
+    uint4* __restrict__ out_q_u4,
+    __half* __restrict__ out_d,
+    int n_tiles,
+    int n_groups) {
+  const int warp_global = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int total_warps = n_tiles * n_groups;
+  if (warp_global >= total_warps) return;
+  const int tile = warp_global / n_groups;
+  const int grp = warp_global - tile * n_groups;
+  const int lane = threadIdx.x & 31;
+  const int row = tile * 32 + hmma_col_of_lane(lane);
+  const size_t cgroups = static_cast<size_t>(n_groups) * 4u;
+
+  out_d[static_cast<size_t>(warp_global) * 32u + lane] =
+      d_f16[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + static_cast<size_t>(grp)];
+
+  const uint4* src = q_u4 + static_cast<size_t>(row) * cgroups + static_cast<size_t>(grp) * 4u;
+  const size_t dst0 = (static_cast<size_t>(tile) * cgroups + static_cast<size_t>(grp) * 4u) * 32u + lane;
+#pragma unroll
+  for (int sub = 0; sub < 4; ++sub) {
+    out_q_u4[dst0 + static_cast<size_t>(sub) * 32u] = src[sub];
+  }
+}
+
+// 32-col HMMA-tiled split-plane VQ6 G=64 repack (pure transpose, bit-exact!):
+//   q4 [N, K/2] u8 + q2 [N, K/4] u8 + dm_f16 [N, K/64, 2] f16 ->
+//     out_ql_u2 [N/32, K/16, 32] uint2 + out_qh_u32 [N/32, K/16, 32] uint32 + out_dm [N/32, K/64, 32] uint32.
+__global__ void __launch_bounds__(256, 4)
+k_repack_vq6_split_to_tiled(
+    const uint2* __restrict__ q4_u2,
+    const unsigned* __restrict__ q2_u32,
+    const unsigned* __restrict__ dm_u32,
+    uint2* __restrict__ out_ql_u2,
+    unsigned* __restrict__ out_qh_u32,
+    unsigned* __restrict__ out_dm_u32,
+    int n_tiles,
+    int n_groups) {
+  const int warp_global = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int total_warps = n_tiles * n_groups;
+  if (warp_global >= total_warps) return;
+  const int tile = warp_global / n_groups;
+  const int grp = warp_global - tile * n_groups;
+  const int lane = threadIdx.x & 31;
+  const int row = tile * 32 + hmma_col_of_lane(lane);
+  const size_t cgroups = static_cast<size_t>(n_groups) * 4u;
+
+  out_dm_u32[static_cast<size_t>(warp_global) * 32u + lane] =
+      dm_u32[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + static_cast<size_t>(grp)];
+
+  const size_t src_off = static_cast<size_t>(row) * cgroups + static_cast<size_t>(grp) * 4u;
+  const size_t dst0 = (static_cast<size_t>(tile) * cgroups + static_cast<size_t>(grp) * 4u) * 32u + lane;
+#pragma unroll
+  for (int sub = 0; sub < 4; ++sub) {
+    out_ql_u2[dst0 + static_cast<size_t>(sub) * 32u] = q4_u2[src_off + sub];
+    out_qh_u32[dst0 + static_cast<size_t>(sub) * 32u] = q2_u32[src_off + sub];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Persistent 80-CTA Volta sm_70 HMMA.884 EP=4 GGUF MoE Kernel (M <= 8)
 // ---------------------------------------------------------------------------
@@ -778,6 +960,14 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
           const float2 f3 = __half22float2(wh[3]);
           fw0 = f0.x; fw1 = f0.y; fw2 = f1.x; fw3 = f1.y;
           fw4 = f2.x; fw5 = f2.y; fw6 = f3.x; fw7 = f3.y;
+        } else if constexpr (SH_MODE == kShVQ8_G64) {
+          const int8_t* gu_q = reinterpret_cast<const int8_t*>(sh_gu_w);
+          const uint2 wq = __ldg(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
+          const float sc = __half2float(__ldg(sh_gu_d + static_cast<size_t>(sh_row) * (kH / 64) + (t >> 3)));
+          unpack_i8x4(wq.x, fw0, fw1, fw2, fw3);
+          unpack_i8x4(wq.y, fw4, fw5, fw6, fw7);
+          fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
+          fw4 *= sc; fw5 *= sc; fw6 *= sc; fw7 *= sc;
         } else {
           const int8_t* gu_q = reinterpret_cast<const int8_t*>(sh_gu_w);
           const uint2 wq = __ldg(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
@@ -1149,6 +1339,12 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
         const float2 f0 = __half22float2(wh[0]);
         const float2 f1 = __half22float2(wh[1]);
         fw0 = f0.x; fw1 = f0.y; fw2 = f1.x; fw3 = f1.y;
+      } else if constexpr (SH_MODE == kShVQ8_G64) {
+        const int8_t* dn_q = reinterpret_cast<const int8_t*>(sh_dn_w);
+        const unsigned wq = __ldg(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
+        const float sc = __half2float(__ldg(sh_dn_d + static_cast<size_t>(out_col) * (kShI / 64) + (lane >> 4)));
+        unpack_i8x4(wq, fw0, fw1, fw2, fw3);
+        fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
       } else {
         const int8_t* dn_q = reinterpret_cast<const int8_t*>(sh_dn_w);
         const unsigned wq = __ldg(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
@@ -1243,6 +1439,18 @@ void ensure_device_ready(int dev) {
   configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShNone>(sm_count);
   configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShFp16>(sm_count);
   configure_one_kernel<kQTypeQ8_0, kQTypeQ6_K, kShQ8_0>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ8_G64, kShNone>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ8_G64, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ8_G64, kShVQ8_G64>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ6_G64, kShNone>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ6_G64, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ6_G64, kShVQ8_G64>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ8_G64, kShNone>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ8_G64, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeVQ6_G64, kQTypeVQ8_G64, kShVQ8_G64>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ6_G64, kShNone>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ6_G64, kShFp16>(sm_count);
+  configure_one_kernel<kQTypeVQ8_G64, kQTypeVQ6_G64, kShVQ8_G64>(sm_count);
 
   g_dev_ready[dev] = true;
 }
@@ -1409,6 +1617,66 @@ void repack_q6_k_raw_to_tiled(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void repack_vq8_split_to_tiled(
+    torch::Tensor q_i8,
+    torch::Tensor d_f16,
+    torch::Tensor out_q,
+    torch::Tensor out_d) {
+  TORCH_CHECK(q_i8.is_cuda() && q_i8.is_contiguous() && q_i8.scalar_type() == torch::kInt8 && q_i8.dim() == 2);
+  TORCH_CHECK(d_f16.is_cuda() && d_f16.is_contiguous() && d_f16.scalar_type() == torch::kFloat16 && d_f16.dim() == 2);
+  const int64_t N = q_i8.size(0);
+  const int64_t K = q_i8.size(1);
+  TORCH_CHECK(N % 32 == 0 && K % 64 == 0, "VQ8 tiled repack requires N%32==0, K%64==0");
+  const int64_t ng = K / 64;
+  TORCH_CHECK(d_f16.size(0) == N && d_f16.size(1) == ng);
+  TORCH_CHECK(out_q.is_cuda() && out_q.is_contiguous() && out_q.scalar_type() == torch::kInt8 && out_q.numel() == N * K);
+  TORCH_CHECK(out_d.is_cuda() && out_d.is_contiguous() && out_d.scalar_type() == torch::kFloat16 && out_d.numel() == N * ng);
+  const at::cuda::CUDAGuard guard(q_i8.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int64_t total_warps = (N / 32) * ng;
+  k_repack_vq8_split_to_tiled<<<static_cast<int>((total_warps + 7) / 8), 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(q_i8.data_ptr<int8_t>()),
+      reinterpret_cast<const __half*>(d_f16.data_ptr<at::Half>()),
+      reinterpret_cast<uint4*>(out_q.data_ptr<int8_t>()),
+      reinterpret_cast<__half*>(out_d.data_ptr<at::Half>()),
+      static_cast<int>(N / 32),
+      static_cast<int>(ng));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void repack_vq6_split_to_tiled(
+    torch::Tensor q4,
+    torch::Tensor q2,
+    torch::Tensor dm_f16,
+    torch::Tensor out_ql,
+    torch::Tensor out_qh,
+    torch::Tensor out_dm) {
+  TORCH_CHECK(q4.is_cuda() && q4.is_contiguous() && q4.scalar_type() == torch::kUInt8 && q4.dim() == 2);
+  TORCH_CHECK(q2.is_cuda() && q2.is_contiguous() && q2.scalar_type() == torch::kUInt8 && q2.dim() == 2);
+  TORCH_CHECK(dm_f16.is_cuda() && dm_f16.is_contiguous() && dm_f16.scalar_type() == torch::kFloat16);
+  const int64_t N = q4.size(0);
+  const int64_t K = q4.size(1) * 2;
+  TORCH_CHECK(N % 32 == 0 && K % 64 == 0, "VQ6 tiled repack requires N%32==0, K%64==0");
+  const int64_t ng = K / 64;
+  TORCH_CHECK(q2.size(0) == N && q2.size(1) == K / 4 && dm_f16.numel() == N * ng * 2);
+  TORCH_CHECK(out_ql.is_cuda() && out_ql.is_contiguous() && out_ql.scalar_type() == torch::kUInt8 && out_ql.numel() == N * (K / 2));
+  TORCH_CHECK(out_qh.is_cuda() && out_qh.is_contiguous() && out_qh.scalar_type() == torch::kUInt8 && out_qh.numel() == N * (K / 4));
+  TORCH_CHECK(out_dm.is_cuda() && out_dm.is_contiguous() && out_dm.scalar_type() == torch::kFloat16 && out_dm.numel() == N * ng * 2);
+  const at::cuda::CUDAGuard guard(q4.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int64_t total_warps = (N / 32) * ng;
+  k_repack_vq6_split_to_tiled<<<static_cast<int>((total_warps + 7) / 8), 256, 0, stream>>>(
+      reinterpret_cast<const uint2*>(q4.data_ptr<uint8_t>()),
+      reinterpret_cast<const unsigned*>(q2.data_ptr<uint8_t>()),
+      reinterpret_cast<const unsigned*>(dm_f16.data_ptr<at::Half>()),
+      reinterpret_cast<uint2*>(out_ql.data_ptr<uint8_t>()),
+      reinterpret_cast<unsigned*>(out_qh.data_ptr<uint8_t>()),
+      reinterpret_cast<unsigned*>(out_dm.data_ptr<at::Half>()),
+      static_cast<int>(N / 32),
+      static_cast<int>(ng));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void init_q4s_ep4_gguf_fused(int64_t device_index) {
   ensure_device_ready(static_cast<int>(device_index));
 }
@@ -1437,6 +1705,18 @@ std::vector<int64_t> q4s_ep4_gguf_fused_kernel_info(
   DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShNone)
   DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShFp16)
   DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShQ8_0)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShNone)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShFp16)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShVQ8_G64)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShNone)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShFp16)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShVQ8_G64)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShNone)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShFp16)
+  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShVQ8_G64)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShNone)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShFp16)
+  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShVQ8_G64)
 #undef DISPATCH_INFO
   TORCH_CHECK(false, "q4s_ep4_gguf_fused_kernel_info: unsupported tuple");
 }
@@ -1518,6 +1798,28 @@ void ep4_gguf_moe_fused_sm70(
     w13_p0_ptr = w13_p0.data_ptr<uint8_t>();
     w13_p1_ptr = qh.data_ptr<uint8_t>();
     w13_p2_ptr = sc.data_ptr<int8_t>();
+  } else if (w13_type == kQTypeVQ8_G64) {
+    TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kInt8 &&
+                w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
+                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH);
+    TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
+                w13_d.is_contiguous() && w13_d.dim() == 3 &&
+                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 64);
+    w13_p0_ptr = reinterpret_cast<const uint8_t*>(w13_p0.data_ptr<int8_t>());
+  } else if (w13_type == kQTypeVQ6_G64) {
+    TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kUInt8 &&
+                w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
+                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH / 2);
+    TORCH_CHECK(w13_p1.has_value() && w13_p1.value().defined());
+    const auto& qh = w13_p1.value();
+    TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
+                qh.is_contiguous() && qh.dim() == 3 &&
+                qh.size(0) == kELocal && qh.size(1) == kN13 && qh.size(2) == kH / 4);
+    TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
+                w13_d.is_contiguous() && w13_d.dim() == 3 &&
+                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == (kH / 64) * 2);
+    w13_p0_ptr = w13_p0.data_ptr<uint8_t>();
+    w13_p1_ptr = qh.data_ptr<uint8_t>();
   } else {
     TORCH_CHECK(false, "q4s_ep4_gguf_fused: unsupported w13_type ", w13_type);
   }
@@ -1553,6 +1855,28 @@ void ep4_gguf_moe_fused_sm70(
     w2_p0_ptr = w2_p0.data_ptr<uint8_t>();
     w2_p1_ptr = qh.data_ptr<uint8_t>();
     w2_p2_ptr = sc.data_ptr<int8_t>();
+  } else if (w2_type == kQTypeVQ8_G64) {
+    TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kInt8 &&
+                w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
+                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI);
+    TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
+                w2_d.is_contiguous() && w2_d.dim() == 3 &&
+                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == kI / 64);
+    w2_p0_ptr = reinterpret_cast<const uint8_t*>(w2_p0.data_ptr<int8_t>());
+  } else if (w2_type == kQTypeVQ6_G64) {
+    TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kUInt8 &&
+                w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
+                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI / 2);
+    TORCH_CHECK(w2_p1.has_value() && w2_p1.value().defined());
+    const auto& qh = w2_p1.value();
+    TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
+                qh.is_contiguous() && qh.dim() == 3 &&
+                qh.size(0) == kELocal && qh.size(1) == kH && qh.size(2) == kI / 4);
+    TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
+                w2_d.is_contiguous() && w2_d.dim() == 3 &&
+                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == (kI / 64) * 2);
+    w2_p0_ptr = w2_p0.data_ptr<uint8_t>();
+    w2_p1_ptr = qh.data_ptr<uint8_t>();
   } else {
     TORCH_CHECK(false, "q4s_ep4_gguf_fused: unsupported w2_type ", w2_type);
   }
@@ -1576,7 +1900,7 @@ void ep4_gguf_moe_fused_sm70(
     sh_gu_ptr = gu.data_ptr<at::Half>();
     sh_dn_ptr = dn.data_ptr<at::Half>();
     sh_gt_ptr = reinterpret_cast<const __half*>(gt.data_ptr<at::Half>());
-  } else if (sh_mode == kShQ8_0) {
+  } else if (sh_mode == kShQ8_0 || sh_mode == kShVQ8_G64) {
     TORCH_CHECK(sh_gu_w.has_value() && sh_gu_d.has_value() &&
                 sh_dn_w.has_value() && sh_dn_d.has_value() && sh_gt_w.has_value());
     const auto& gu = sh_gu_w.value();
@@ -1584,14 +1908,15 @@ void ep4_gguf_moe_fused_sm70(
     const auto& dn = sh_dn_w.value();
     const auto& dnd = sh_dn_d.value();
     const auto& gt = sh_gt_w.value();
+    const int sh_g = (sh_mode == kShVQ8_G64) ? 64 : 32;
     TORCH_CHECK(gu.is_cuda() && gu.device() == dev && gu.scalar_type() == torch::kInt8 &&
                 gu.is_contiguous() && gu.dim() == 2 && gu.size(0) == 2 * kShI && gu.size(1) == kH);
     TORCH_CHECK(gud.is_cuda() && gud.device() == dev && gud.scalar_type() == torch::kFloat16 &&
-                gud.is_contiguous() && gud.dim() == 2 && gud.size(0) == 2 * kShI && gud.size(1) == kH / 32);
+                gud.is_contiguous() && gud.dim() == 2 && gud.size(0) == 2 * kShI && gud.size(1) == kH / sh_g);
     TORCH_CHECK(dn.is_cuda() && dn.device() == dev && dn.scalar_type() == torch::kInt8 &&
                 dn.is_contiguous() && dn.dim() == 2 && dn.size(0) == kH && dn.size(1) == kShI);
     TORCH_CHECK(dnd.is_cuda() && dnd.device() == dev && dnd.scalar_type() == torch::kFloat16 &&
-                dnd.is_contiguous() && dnd.dim() == 2 && dnd.size(0) == kH && dnd.size(1) == kShI / 32);
+                dnd.is_contiguous() && dnd.dim() == 2 && dnd.size(0) == kH && dnd.size(1) == kShI / sh_g);
     TORCH_CHECK(gt.is_cuda() && gt.device() == dev && gt.scalar_type() == torch::kFloat16 &&
                 gt.is_contiguous() && gt.numel() == kH);
     sh_gu_ptr = gu.data_ptr<int8_t>();
@@ -1654,7 +1979,20 @@ void ep4_gguf_moe_fused_sm70(
   LAUNCH_FUSED(kQTypeQ8_0, kQTypeQ6_K, kShNone)
   LAUNCH_FUSED(kQTypeQ8_0, kQTypeQ6_K, kShFp16)
   LAUNCH_FUSED(kQTypeQ8_0, kQTypeQ6_K, kShQ8_0)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ8_G64, kShNone)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ8_G64, kShFp16)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ8_G64, kShVQ8_G64)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ6_G64, kShNone)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ6_G64, kShFp16)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ6_G64, kShVQ8_G64)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ8_G64, kShNone)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ8_G64, kShFp16)
+  LAUNCH_FUSED(kQTypeVQ6_G64, kQTypeVQ8_G64, kShVQ8_G64)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ6_G64, kShNone)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ6_G64, kShFp16)
+  LAUNCH_FUSED(kQTypeVQ8_G64, kQTypeVQ6_G64, kShVQ8_G64)
 #undef LAUNCH_FUSED
+  TORCH_CHECK(false, "q4s_ep4_gguf_fused: unsupported launch tuple ", w13_type, "/", w2_type, "/", sh_mode);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1666,6 +2004,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "GPU repack raw GGUF Q6_K -> linear split (ql, qh, sc, d)");
   m.def("repack_q6_k_raw_to_tiled", &repack_q6_k_raw_to_tiled,
         "GPU repack raw GGUF Q6_K -> 32-col HMMA-tiled split (ql, qh, sc, d)");
+  m.def("repack_vq8_split_to_tiled", &repack_vq8_split_to_tiled,
+        "GPU repack linear split VQ8 G=64 -> 32-col HMMA-tiled split (q, d)");
+  m.def("repack_vq6_split_to_tiled", &repack_vq6_split_to_tiled,
+        "GPU repack linear split VQ6 G=64 -> 32-col HMMA-tiled split (ql, qh, dm)");
   m.def("init_q4s_ep4_gguf_fused", &init_q4s_ep4_gguf_fused,
         "Configure dynamic SMEM and verify >=1 CTA/SM occupancy for Q4S EP4 GGUF fused kernels");
   m.def("q4s_ep4_gguf_fused_kernel_info", &q4s_ep4_gguf_fused_kernel_info,

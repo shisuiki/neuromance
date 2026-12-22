@@ -265,6 +265,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             )
             row_lengths = (seq_lens.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1).clamp_(min=0)
             if (
+                self.head_size == 128
+                and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                and num_reqs >= 1
+            ):
+                from vllm.platforms.sm70_muse import sm70_grouped_attn_d128
+
+                if sm70_grouped_attn_d128(
+                    q_act,
+                    k_u8,
+                    v_u8,
+                    bt,
+                    seq_lens,
+                    o_act,
+                    q_per_req=q_per_req,
+                    window_left=self.sliding_window[0],
+                    causal=True,
+                    softmax_scale=self.scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                ):
+                    return output
+            if (
                 self.sliding_window == (-1, -1)
                 and self.head_size == 256
                 and self.num_heads == 6 * self.num_kv_heads
@@ -446,6 +469,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                     max_seq_len_hint=sl,
                 )
                 continue
+            if (
+                2 <= ql <= 16
+                and self.head_size == 128
+                and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            ):
+                from vllm.platforms.sm70_muse import sm70_grouped_attn_d128
+
+                if sm70_grouped_attn_d128(
+                    q_i,
+                    k_u8,
+                    v_u8,
+                    bt[i : i + 1],
+                    seq_lens[i : i + 1],
+                    o_i,
+                    q_per_req=ql,
+                    window_left=self.sliding_window[0],
+                    causal=True,
+                    softmax_scale=self.scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    max_seq_len_hint=sl,
+                ):
+                    continue
             if (
                 2 <= ql <= 8
                 and self.sliding_window == (-1, -1)
@@ -687,6 +733,106 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                     window_size=self.sliding_window,
                 )
                 return output
+
+        # Native SM70 Split-K non-causal paged attention (D=128, FP8 E4M3 or FP16 KV)
+        # for DFlash/DFlash2 draft layers: saturates all 80 V100 SMs and supports FP8 draft KV.
+        if (
+            self.attn_type == AttentionType.DECODER
+            and query.is_cuda
+            and query.dtype == torch.float16
+            and not self._is_per_token_head_quant
+            and self.head_size == 128
+            and self.alibi_slopes is None
+            and self.sinks is None
+            and not self.logits_soft_cap
+            and output_scale is None
+            and output_block_scale is None
+            and attn_metadata.mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and isinstance(attn_metadata.causal, bool)
+            and not attn_metadata.causal
+            and output is not None
+            and (
+                self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                or (
+                    kv_cache.dtype == torch.float16
+                    and not is_quantized_kv_cache(self.kv_cache_dtype)
+                )
+            )
+        ):
+            from vllm.platforms.sm70_muse import sm70_grouped_attn_d128
+
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            if num_actual_tokens <= 0:
+                return output
+            num_reqs = attn_metadata.query_start_loc.shape[0] - 1
+            key_cache, value_cache = split_paged_kv_cache(kv_cache)
+            is_fp8_kv = self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            k_c = key_cache.view(torch.uint8) if is_fp8_kv else key_cache
+            v_c = value_cache.view(torch.uint8) if is_fp8_kv else value_cache
+            k_scale = float(getattr(layer, "_k_scale_float", 1.0)) if is_fp8_kv else 1.0
+            v_scale = float(getattr(layer, "_v_scale_float", 1.0)) if is_fp8_kv else 1.0
+            bt = attn_metadata.block_table[:num_reqs]
+            seq_lens = attn_metadata.seq_lens[:num_reqs]
+            q_act = query[:num_actual_tokens]
+            o_act = output[:num_actual_tokens]
+            capturing = torch.cuda.is_current_stream_capturing()
+
+            if (
+                num_reqs > 0
+                and 1 <= attn_metadata.max_query_len <= 32
+                and num_actual_tokens == num_reqs * attn_metadata.max_query_len
+            ):
+                if sm70_grouped_attn_d128(
+                    q_act,
+                    k_c,
+                    v_c,
+                    bt,
+                    seq_lens,
+                    o_act,
+                    q_per_req=attn_metadata.max_query_len,
+                    window_left=self.sliding_window[0],
+                    causal=False,
+                    softmax_scale=self.scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                ):
+                    return output
+            elif num_reqs > 0 and not capturing:
+                qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+                if qsl_cpu is None:
+                    qsl_cpu = attn_metadata.query_start_loc[: num_reqs + 1].cpu()
+                seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
+                if seq_lens_cpu is None or seq_lens_cpu.numel() < num_reqs:
+                    seq_lens_cpu = seq_lens.cpu()
+                all_ok = True
+                for i in range(num_reqs):
+                    qs = int(qsl_cpu[i].item())
+                    qe = min(int(qsl_cpu[i + 1].item()), num_actual_tokens)
+                    ql = qe - qs
+                    sl = int(seq_lens_cpu[i].item())
+                    if ql <= 0 or sl <= 0:
+                        continue
+                    if not sm70_grouped_attn_d128(
+                        q_act[qs:qe],
+                        k_c,
+                        v_c,
+                        bt[i : i + 1],
+                        seq_lens[i : i + 1],
+                        o_act[qs:qe],
+                        q_per_req=ql,
+                        window_left=self.sliding_window[0],
+                        causal=False,
+                        softmax_scale=self.scale,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                        max_seq_len_hint=sl,
+                    ):
+                        all_ok = False
+                        break
+                if all_ok:
+                    return output
 
         if self._is_sm70_fp8_kv():
             raise RuntimeError(

@@ -46,7 +46,31 @@ def resolve_dflash_kv_cache_dtype(
         from vllm.platforms.volta import is_volta_gpu
 
         if is_volta_gpu():
+            import os
+
             from vllm.logger import init_logger
+            from vllm.platforms.sm70_muse import is_sm70_muse_enabled
+
+            draft_head_dim = int(
+                getattr(
+                    speculative_config.draft_model_config.hf_config,
+                    "head_dim",
+                    0,
+                )
+                or 0
+            )
+            if (
+                draft_head_dim == 128
+                and vllm_config.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
+                and is_sm70_muse_enabled()
+                and os.environ.get("NEUROMANCE_DFLASH_FP8_KV", "1") != "0"
+            ):
+                init_logger(__name__).info_once(
+                    "Enabling native SM70 Split-K non-causal FP8 KV cache for DFlash/DFlash2 "
+                    "(head_dim=128, kv_cache_dtype=%s).",
+                    vllm_config.cache_config.cache_dtype,
+                )
+                return None
 
             init_logger(__name__).info_once(
                 "Auto-defaulting non-causal DFlash/DFlash2 draft KV cache dtype "
@@ -127,5 +151,10 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         for module in dflash_model.modules():
             if isinstance(module, LogitsProcessor):
                 module.head_dtype = vllm_config.model_config.head_dtype
+
+    # Pre-initialize SM70 H=6656 1-bit Hadamard draftscreen against the final
+    # (possibly shared) lm_head BEFORE warmup / CUDA graph capture.
+    if hasattr(dflash_model, "_maybe_get_sm70_draftscreen"):
+        dflash_model._maybe_get_sm70_draftscreen()
 
     return dflash_model

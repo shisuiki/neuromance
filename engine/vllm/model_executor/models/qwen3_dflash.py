@@ -840,6 +840,82 @@ class DFlashQwen3Model(nn.Module):
             and len({attn.attn.kv_cache_dtype for attn in layers_attn}) == 1
         )
         self._fused_context_kv_writer = ContextKVWriter() if fuse_context else None
+        # SM70 Volta fast path: extract K/V-only rows from quantized qkv_projs into one
+        # contiguous VQ8 G=64 linear (eliminating 67% wasted Q compute & L separate GEMMs)
+        # + prebuild metadata for single-launch SM70 multi-layer context KV insert.
+        self._sm70_ctx_kv_q8: torch.Tensor | None = None
+        self._sm70_ctx_kv_d: torch.Tensor | None = None
+        self._sm70_ctx_kv_cache_addrs: tuple[int, ...] = ()
+        self._sm70_ctx_kv_ptrs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._maybe_build_sm70_context_kv_vq8(layers_attn)
+
+    def _maybe_build_sm70_context_kv_vq8(self, layers_attn: list[nn.Module]) -> None:
+        import os
+
+        if (
+            self._fused_kv_weight is not None
+            or self._context_kv_proj is not None
+            or not self._context_qkv_projs
+            or os.environ.get("NEUROMANCE_DFLASH_VQ8_CTX_KV", "1") == "0"
+            or self._head_dim != 128
+            or any(getattr(p, "bias", None) is not None for p in self._context_qkv_projs)
+        ):
+            return
+        from vllm.platforms.volta import is_volta_gpu
+
+        if not is_volta_gpu():
+            return
+        first_p = next(self._context_qkv_projs[0].parameters(), None)
+        if first_p is None or not first_p.is_cuda:
+            return
+        dev = first_p.device
+        h = int(self.config.hidden_size)
+        if h % 64 != 0:
+            return
+        try:
+            kv_rows_all = []
+            chunk = 1024
+            eye_buf = torch.zeros((chunk, h), dtype=torch.float16, device=dev)
+            with torch.no_grad():
+                for proj, q_size in zip(
+                    self._context_qkv_projs, self._context_q_sizes, strict=True
+                ):
+                    w_kv = torch.empty((2 * self._kv_size, h), dtype=torch.float16, device=dev)
+                    for c0 in range(0, h, chunk):
+                        c1 = min(h, c0 + chunk)
+                        n_c = c1 - c0
+                        eye_buf[:n_c].zero_()
+                        eye_buf[:n_c, c0:c1].fill_diagonal_(1.0)
+                        out_c, _ = proj(eye_buf[:n_c])
+                        # out_c: [n_c, q_size + 2*kv_size] -> transpose K/V columns to [2*kv_size, n_c]
+                        w_kv[:, c0:c1] = out_c[:, q_size:].to(torch.float16).t()
+                    kv_rows_all.append(w_kv)
+            del eye_buf
+            w_cat = torch.cat(kv_rows_all, dim=0)  # [L * 2 * kv_size, H]
+            del kv_rows_all
+            wf = w_cat.float().view(w_cat.shape[0], h // 64, 64)
+            d = (wf.abs().amax(dim=-1) / 127.0).to(torch.float16)
+            d_f32 = d.float().unsqueeze(-1)
+            q8 = (
+                torch.where(d_f32 > 0.0, torch.round(wf / d_f32.clamp(min=1e-7)), 0.0)
+                .clamp(-127.0, 127.0)
+                .to(torch.int8)
+                .view(w_cat.shape[0], h)
+                .contiguous()
+            )
+            self._sm70_ctx_kv_q8 = q8
+            self._sm70_ctx_kv_d = d.contiguous()
+            del w_cat, wf, d_f32
+            logger.info_once(
+                "NEUROMANCE SM70 DFlash fused K/V-only VQ8 context proj built: [%d, %d] (%.1f MiB).",
+                q8.shape[0],
+                q8.shape[1],
+                (q8.numel() + d.numel() * 2) / (1024 * 1024),
+            )
+        except Exception as exc:
+            logger.warning_once("SM70 DFlash VQ8 context KV extraction skipped: %s", exc)
+            self._sm70_ctx_kv_q8 = None
+            self._sm70_ctx_kv_d = None
 
     def context_kv_modules(self) -> list[nn.Module]:
         """The modules whose weights the context K/V path (`combine_hidden_states`
@@ -879,6 +955,16 @@ class DFlashQwen3Model(nn.Module):
         if self._fused_kv_weight is not None:
             all_kv_flat = F.linear(
                 normed_context_states, self._fused_kv_weight, self._fused_kv_bias
+            )
+            all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
+        elif self._sm70_ctx_kv_q8 is not None and self._sm70_ctx_kv_d is not None:
+            from vllm.platforms.sm70_vq import vq8_linear
+
+            all_kv_flat = vq8_linear(
+                normed_context_states,
+                self._sm70_ctx_kv_q8,
+                self._sm70_ctx_kv_d,
+                group_size=64,
             )
             all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
         elif self._context_kv_proj is not None:
@@ -992,6 +1078,77 @@ class DFlashQwen3Model(nn.Module):
                 self._rms_norm_eps,
             )
             return
+
+        # SM70 Volta single-launch multi-layer context KV insert (FP16 -> planar FP8/FP16 KV).
+        if (
+            slots is not None
+            and context_states.is_cuda
+            and context_states.dtype == torch.float16
+            and hd == 128
+            and self._rope_is_neox
+            and getattr(self.layers[0].self_attn, "v_scale", None) is None
+            and self._attn_layers[0].attn_backend.get_name() == "FLASH_ATTN_V100"
+            and self._attn_layers[0].kv_cache_dtype in ("auto", "fp8", "fp8_e4m3")
+        ):
+            from vllm.platforms.sm70_muse import ensure_sm70_muse_loaded
+            from vllm.v1.attention.backends.flash_v100.kv_layout import (
+                split_paged_kv_cache,
+            )
+
+            sm70_ext = ensure_sm70_muse_loaded()
+            if sm70_ext is not None:
+                is_fp8 = self._attn_layers[0].kv_cache_dtype in ("fp8", "fp8_e4m3")
+                kv_views = [split_paged_kv_cache(a.kv_cache) for a in self._attn_layers]
+                addrs = tuple(
+                    p for k_v, v_v in kv_views for p in (k_v.data_ptr(), v_v.data_ptr())
+                )
+                if addrs != self._sm70_ctx_kv_cache_addrs:
+                    k_ptrs = torch.tensor(
+                        [k_v.data_ptr() for k_v, _ in kv_views],
+                        dtype=torch.int64,
+                        device=context_states.device,
+                    )
+                    v_ptrs = torch.tensor(
+                        [v_v.data_ptr() for _, v_v in kv_views],
+                        dtype=torch.int64,
+                        device=context_states.device,
+                    )
+                    inv_ks = torch.tensor(
+                        [1.0 / float(getattr(a, "_k_scale_float", 1.0)) for a in self._attn_layers],
+                        dtype=torch.float32,
+                        device=context_states.device,
+                    )
+                    inv_vs = torch.tensor(
+                        [1.0 / float(getattr(a, "_v_scale_float", 1.0)) for a in self._attn_layers],
+                        dtype=torch.float32,
+                        device=context_states.device,
+                    )
+                    self._sm70_ctx_kv_ptrs = (k_ptrs, v_ptrs, inv_ks, inv_vs)
+                    self._sm70_ctx_kv_cache_addrs = addrs
+                assert self._sm70_ctx_kv_ptrs is not None
+                k_ptrs, v_ptrs, inv_ks, inv_vs = self._sm70_ctx_kv_ptrs
+                k0 = kv_views[0][0]
+                all_kv = self._project_context_kv_token_major(
+                    context_states, num_ctx, L, nkv, hd
+                ).contiguous()
+                sm70_ext.sm70_dflash_context_kv_insert(
+                    all_kv,
+                    self._k_norm_weights,
+                    context_positions,
+                    self._rope_cos_sin_cache,
+                    slots,
+                    k_ptrs,
+                    v_ptrs,
+                    inv_ks,
+                    inv_vs,
+                    int(k0.shape[1]),
+                    int(k0.stride(0)),
+                    int(k0.stride(1)),
+                    int(k0.stride(2)),
+                    float(self._rms_norm_eps),
+                    bool(is_fp8),
+                )
+                return
 
         all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
         all_k_normed = self._normalize_context_k(all_k)

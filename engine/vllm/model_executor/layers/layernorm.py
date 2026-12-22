@@ -175,6 +175,18 @@ class GemmaRMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            residual is None
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and (x.shape[-1] % 8) == 0
+        ):
+            from vllm.platforms.sm70_muse import is_sm70_muse_enabled
+
+            if is_sm70_muse_enabled():
+                return torch.ops.vllm.sm70_gemma_rmsnorm(
+                    x, self.weight, self.variance_epsilon, True
+                )
         return self.forward_native(x, residual)
 
     def forward_xpu(

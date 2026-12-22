@@ -1561,6 +1561,7 @@ class MuseGlimmerAttention(nn.Module):
         # (populated in `process_weights_after_loading`).
         self._fused_qkvg_scheme: str | None = None
         self._fused_qkvg_gs: int = 64
+        self._sm70_muse_ready: bool = False
         self.register_buffer("_fused_qkvg_q8", None, persistent=False)
         self.register_buffer("_fused_qkvg_d", None, persistent=False)
 
@@ -1675,6 +1676,40 @@ class MuseGlimmerAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if (
+            self._fused_qkvg_scheme == "vq8"
+            and self._sm70_muse_ready
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float16
+            and self.head_dim == 128
+        ):
+            qkvg = torch.ops.vllm.volta_vq8_linear(
+                hidden_states,
+                self._fused_qkvg_q8,
+                self._fused_qkvg_d,
+                self._fused_qkvg_gs,
+            )
+            cos_sin = (
+                self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None
+            )
+            q, k = torch.ops.vllm.sm70_muse_qk_rope(
+                qkvg,
+                positions,
+                cos_sin,
+                self.num_heads,
+                self.num_kv_heads,
+                self.qk_norm.variance_epsilon,
+                self.scale_query_by,
+                self.rotary_emb is not None,
+            )
+            v = qkvg[:, self.q_size + self.kv_size : self.q_size + 2 * self.kv_size]
+            attn_output = self.attn(q, k, v)
+            attn_output = torch.ops.vllm.sm70_sigmoid_mul_qkvg(
+                qkvg, attn_output, self.q_size + 2 * self.kv_size
+            )
+            output, _ = self.o_proj(attn_output)
+            return output
+
         if self._fused_qkvg_scheme == "vq8":
             qkvg = torch.ops.vllm.volta_vq8_linear(
                 hidden_states,
@@ -1804,9 +1839,51 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
+        self._use_sm70_tp4_sandwich: bool = False
+
+    def process_weights_after_loading(self) -> None:
+        import os
+
+        from vllm.platforms.sm70_muse import (
+            ensure_sm70_muse_loaded,
+            get_splitk_workspace,
+            init_tp4_sandwich_if_needed,
+            is_sm70_muse_enabled,
+        )
+
+        if not is_sm70_muse_enabled():
+            return
+        ext = ensure_sm70_muse_loaded()
+        if ext is None:
+            return
+        dev = self.norm.weight.device
+        if not dev.type == "cuda":
+            return
+        # Preallocate Split-K attention workspace before CUDA graph capture.
+        get_splitk_workspace(dev, 32768)
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer.self_attn._sm70_muse_ready = True
+
+        if (
+            os.environ.get("NEUROMANCE_MUSE_TP4_SANDWICH", "1") != "0"
+            and get_pp_group().world_size == 1
+            and get_tensor_model_parallel_world_size() == 4
+            and self.config.hidden_size == 6656
+            and self.end_layer > self.start_layer
+        ):
+            init_tp4_sandwich_if_needed(dev)
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                layer.self_attn.o_proj.reduce_results = False
+                layer.mlp.down_proj.reduce_results = False
+            self._use_sm70_tp4_sandwich = True
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_norm(self.embed_tokens(input_ids))
+        emb = self.embed_tokens(input_ids)
+        if self._use_sm70_tp4_sandwich and emb.is_cuda and emb.dtype == torch.float16:
+            return torch.ops.vllm.sm70_gemma_rmsnorm(
+                emb, None, self.embed_norm.variance_epsilon, False
+            )
+        return self.embed_norm(emb)
 
     def forward(
         self,
@@ -1828,6 +1905,55 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, None
         )
+        if (
+            self._use_sm70_tp4_sandwich
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float16
+        ):
+            layer0 = self.layers[self.start_layer]
+            normed = torch.ops.vllm.sm70_gemma_rmsnorm(
+                hidden_states,
+                layer0.input_layernorm.weight,
+                layer0.input_layernorm.variance_epsilon,
+                True,
+            )
+            for layer_idx in range(self.start_layer, self.end_layer):
+                layer = self.layers[layer_idx]
+                attn_partial = layer.self_attn(
+                    positions=positions, hidden_states=normed
+                )
+                hidden_states, mlp_in = torch.ops.vllm.sm70_tp4_sandwich_h6656(
+                    attn_partial,
+                    hidden_states,
+                    layer.post_attention_layernorm.weight,
+                    layer.pre_feedforward_layernorm.weight,
+                    layer.post_attention_layernorm.variance_epsilon,
+                    layer.pre_feedforward_layernorm.variance_epsilon,
+                    True,
+                )
+                mlp_partial = layer.mlp(mlp_in)
+                if layer_idx + 1 < self.end_layer:
+                    next_norm = self.layers[layer_idx + 1].input_layernorm
+                    next_add_one = True
+                else:
+                    next_norm = self.norm
+                    next_add_one = False
+                hidden_states, normed = torch.ops.vllm.sm70_tp4_sandwich_h6656(
+                    mlp_partial,
+                    hidden_states,
+                    layer.post_feedforward_layernorm.weight,
+                    next_norm.weight,
+                    layer.post_feedforward_layernorm.variance_epsilon,
+                    next_norm.variance_epsilon,
+                    next_add_one,
+                )
+                self._maybe_add_hidden_state(
+                    aux_hidden_states, layer_idx + 1, hidden_states, None
+                )
+            if len(aux_hidden_states) > 0:
+                return normed, aux_hidden_states
+            return normed
+
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,

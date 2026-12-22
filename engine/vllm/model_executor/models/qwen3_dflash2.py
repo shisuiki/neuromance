@@ -345,8 +345,10 @@ def _dflash2_score_edges_kernel(
     )
     weighted = predecessors.to(tl.float32) * hidden[None, :].to(tl.float32)
     if successors.dtype == tl.float16:
+        # Use FP16 HMMA tensor cores with FP32 accumulator (8x faster on Volta SM70
+        # than scalar FP32 `ieee` dot, with negligible edge-score delta on draft graph).
         edges = tl.dot(
-            weighted, tl.trans(successors.to(tl.float32)), input_precision="ieee"
+            weighted.to(tl.float16), tl.trans(successors), out_dtype=tl.float32
         )
     else:
         edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
@@ -570,9 +572,81 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             soft_cap=softcap if softcap > 0 else None,
         )
 
+        self._sm70_ds_init = False
+        self._sm70_ds = None
+
+    def _maybe_get_sm70_draftscreen(self):
+        if self._sm70_ds_init:
+            return self._sm70_ds
+        self._sm70_ds_init = True
+        try:
+            from vllm.platforms.sm70_draftscreen_h6656 import (
+                HD,
+                MuseDraftScreenH6656,
+                is_draftscreen_h6656_enabled,
+            )
+
+            if (
+                is_draftscreen_h6656_enabled()
+                and getattr(self.lm_head, "_volta_q68_scheme", None) == "vq8"
+                and int(getattr(self.lm_head, "_volta_q68_group_size", 64)) == 64
+                and hasattr(self.lm_head, "vq_q8")
+                and int(self.lm_head.vq_q8.shape[1]) == HD
+                and getattr(self.lm_head, "bias", None) is None
+                and self.candidate_logits_processor.scale > 0.0
+            ):
+                self._sm70_ds = MuseDraftScreenH6656(self.lm_head)
+        except Exception:
+            self._sm70_ds = None
+        return self._sm70_ds
+
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        top_k = self.model.candidate_selector.top_k
+        ds = self._maybe_get_sm70_draftscreen()
+        if ds is not None and hidden_states.is_cuda and hidden_states.dtype == torch.float16:
+            orig_shape = hidden_states.shape
+            h2 = hidden_states.reshape(-1, orig_shape[-1])
+            local = ds.local_topk(h2, top_k)
+            if local is not None:
+                local_ids, local_vals = local
+                lp = self.candidate_logits_processor
+                # Mask any vocab rows beyond org_vocab_size.
+                oob = local_ids >= lp.org_vocab_size
+                if oob.any():
+                    local_vals = local_vals.masked_fill(oob, float("-inf"))
+                if self.lm_head.tp_size > 1:
+                    packed = None
+                    try:
+                        from vllm.model_executor.layers.sm70_topk_gather import (
+                            gather_topk_pairs,
+                        )
+
+                        packed = gather_topk_pairs(
+                            local_vals.contiguous(), local_ids.contiguous()
+                        )
+                    except Exception:
+                        packed = None
+                    if packed is not None:
+                        all_vals, all_ids = packed
+                    else:
+                        from vllm.distributed import tensor_model_parallel_all_gather
+
+                        all_vals = tensor_model_parallel_all_gather(local_vals, dim=-1)
+                        all_ids = tensor_model_parallel_all_gather(local_ids, dim=-1)
+                    vals, pos = torch.topk(all_vals, k=top_k, dim=-1)
+                    ids = torch.gather(all_ids, -1, pos)
+                else:
+                    vals, ids = local_vals, local_ids
+                if lp.soft_cap is not None:
+                    vals = torch.tanh(vals / lp.soft_cap) * lp.soft_cap
+                if lp.scale != 1.0:
+                    vals = vals * lp.scale
+                return (
+                    ids.reshape(*orig_shape[:-1], top_k),
+                    vals.reshape(*orig_shape[:-1], top_k),
+                )
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            self.lm_head, hidden_states, top_k
         )

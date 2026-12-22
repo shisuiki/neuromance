@@ -183,8 +183,18 @@ def _patch_target_graphs(cfg: list[tuple[int, int]]) -> None:
                     if 1 <= q <= self.decode_query_len and lo <= hi_c:
                         if hi_c > new_dmr.get(q, 0):
                             new_dmr[q] = hi_c
-                        allowed_by_q.setdefault(q, set()).update(capture_counts(lo, hi_c))
+                        # Keep low-B transition sizes (down to B=1 when lo<=4) so draining
+                        # batches carrying prior-step drafts never miss FULL CUDA graphs.
+                        lo_c = 1 if lo <= 4 else lo
+                        allowed_by_q.setdefault(q, set()).update(capture_counts(lo_c, hi_c))
                 if new_dmr:
+                    # Always keep compact q=1 FULL decode graphs (draft-free / first step).
+                    q1_max = min(self.max_num_reqs, 16)
+                    if 1 not in new_dmr:
+                        new_dmr[1] = q1_max
+                        allowed_by_q[1] = {
+                            b for b in (1, 2, 4, 8, 16) if b <= q1_max
+                        } | {q1_max}
                     self.decode_max_reqs = new_dmr
                     self.decode_query_len = max(new_dmr)
                 orig(self)

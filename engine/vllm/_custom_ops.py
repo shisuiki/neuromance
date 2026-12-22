@@ -3774,6 +3774,15 @@ def ggml_dequantize(
     return torch.ops._C.ggml_dequantize(W, quant_type, m, n, dtype)
 
 
+def ggml_dequantize_out(
+    W: torch.Tensor,
+    out: torch.Tensor,
+    quant_type: int,
+) -> None:
+    _ensure_sm70_gguf_ops()
+    torch.ops._C.ggml_dequantize_out(W, out, quant_type)
+
+
 def ggml_mul_mat_vec_a8(
     W: torch.Tensor,
     X: torch.Tensor,

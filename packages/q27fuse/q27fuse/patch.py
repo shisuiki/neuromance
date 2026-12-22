@@ -59,8 +59,16 @@ def apply():
             log.info("q27fuse.patch: skipped 1Cat-only %s (%s)", _name, exc)
     if _on("Q27_ATTNV"):         # [merge] opt-out knob Q27_ATTNV=0 (p14's attention routing)
         try:
-            from . import attnv      # [attnv] verify rows / drafter first pass / B = 1 decode -> csrc/attn_mq.cu
-            attnv.apply()            # [attnv]
+            from . import attnv      # [attnv] verify rows / drafter first pass / decode -> csrc/attn_mq.cu
+            try:
+                attnv.apply()        # [attnv]
+            except (ImportError, AttributeError) as exc:
+                # On NEUROMANCE (no 1Cat sm70_grouped_long module), FlashAttnV100 calls
+                # attnv.run_mq directly, so still install workspace pre-allocation.
+                attnv.mq_ext()
+                if attnv.PREALLOC:
+                    attnv.install_prealloc()
+                log.info("q27fuse.patch: installed attnv workspace prealloc for FlashAttnV100 (%s)", exc)
         except (ImportError, AttributeError) as exc:
             log.info("q27fuse.patch: skipped 1Cat-only attnv (%s)", exc)
     # q27_gdn_core reads each batch's GDN metadata, so it must split the compiled graph like 1Cat's GDN core ops (the
@@ -469,16 +477,23 @@ def apply_qkprep():
               and self.num_heads == 6 * self.num_kv_heads and self.head_dim == 256
               and getattr(rope, "rotary_dim", None) == 64 and getattr(rope, "mrope_interleaved", False)
               and getattr(rope, "mrope_section", None) == [11, 11, 10]
-              and rope.cos_sin_cache.dtype == torch.float16 and not self.attn.calculate_kv_scales
+              and rope.cos_sin_cache.dtype in (torch.float16, torch.float32)
+              and not getattr(self.attn, "calculate_kv_scales", False)
               and self.attn.attn_backend.get_name() == "FLASH_ATTN_V100"
-              and self.attn.kv_sharing_target_layer_name is None
-              and get_current_vllm_config().speculative_config is None)
+              and getattr(self.attn, "kv_cache_dtype", None) in ("fp8", "fp8_e4m3")
+              and self.attn.kv_sharing_target_layer_name is None)
+        _lidx = getattr(self, "layer_idx", -1)
+        if _lidx < 0 and ".layers." in prefix:
+            try:
+                _lidx = int(prefix.split(".layers.", 1)[1].split(".", 1)[0])
+            except ValueError:
+                _lidx = -1
         if ok:
             from vllm.model_executor.layers.attention import sm70_qwen38_qk_rope  # noqa: F401 (registers the op)
             self.sm70_qk_rope_prep = True
-            if self.layer_idx == 3:
-                log.warning("q27fuse: fused attention prep (1Cat sm70_qwen38_qk_norm_rope_cache) on %s", prefix)
-        elif self.layer_idx == 3:
+            if _lidx == 3:
+                log.warning("q27fuse: fused attention prep (sm70_qwen38_qk_norm_rope_cache) on %s", prefix)
+        elif _lidx == 3:
             log.warning("q27fuse: %s is not eligible for the fused attention prep; unfused prep kept", prefix)
 
     cls.__init__ = __init__

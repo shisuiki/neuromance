@@ -1677,7 +1677,9 @@ def _dflash2_sparse_topk_rejection_kernel(
                     mask=draft_mask,
                     other=float("-inf"),
                 ).to(tl.float32)
-                draft_max, draft_sumexp = _compute_block_max_and_sumexp(draft_logits)
+                if temperature != 1.0:
+                    draft_logits = draft_logits / temperature
+                draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
                 draft_lse = draft_max + tl.log(draft_sumexp)
                 draft_proposed_logit = tl.max(
                     tl.where(
@@ -1745,7 +1747,9 @@ def _dflash2_sparse_topk_rejection_kernel(
             mask=draft_mask,
             other=float("-inf"),
         ).to(tl.float32)
-        draft_max, draft_sumexp = _compute_block_max_and_sumexp(draft_logits)
+        if temperature != 1.0:
+            draft_logits = draft_logits / temperature
+        draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
         draft_lse = draft_max + tl.log(draft_sumexp)
 
         id_match = target_ids[:, None] == draft_ids[None, :]

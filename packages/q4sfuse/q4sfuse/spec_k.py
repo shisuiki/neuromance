@@ -272,12 +272,18 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
                     q = k + 1
                     if 1 <= q <= self.decode_query_len:
                         hi_c = min(hi, self.max_num_reqs)
+                        # Keep low-B transition graphs (down to B=1) for tiers starting at
+                        # B <= 6 so draining batches carrying prior-step drafts never miss
+                        # FULL CUDA graphs or over-pad.
+                        lo_c = 1 if lo <= 6 else lo
                         if q in tier_bounds:
                             prev_lo, prev_hi = tier_bounds[q]
-                            tier_bounds[q] = (min(prev_lo, lo), max(prev_hi, hi_c))
+                            tier_bounds[q] = (min(prev_lo, lo_c), max(prev_hi, hi_c))
                         else:
-                            tier_bounds[q] = (lo, hi_c)
+                            tier_bounds[q] = (lo_c, hi_c)
                 if tier_bounds:
+                    # Always preserve q=1 (draft-free / first step post-prefill) FULL graphs.
+                    tier_bounds.setdefault(1, (1, min(self.max_num_reqs, 16)))
                     self.decode_max_reqs = {
                         q: hi for q, (_, hi) in sorted(tier_bounds.items())
                     }
@@ -290,12 +296,16 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
                     # Track surviving uniform decode descs per (q, loras, ubatches)
                     surviving_groups: dict[tuple[int, int, int], list] = {}
                     dropped_groups: dict[tuple[int, int, int], list] = {}
+                    q1_keep = {1, 2, 4, 8, 16, min(self.max_num_reqs, 16)}
                     for d in self._capture_descs[decode_mode]:
                         q = d.uniform_token_count
                         if q is not None and q in tier_bounds and d.num_reqs is not None:
                             lo, hi = tier_bounds[q]
                             gkey = (q, d.num_active_loras, d.num_ubatches)
-                            if lo <= d.num_reqs <= hi:
+                            keep = lo <= d.num_reqs <= hi
+                            if q == 1 and all(k != 0 for k, _, _ in rng):
+                                keep = keep and d.num_reqs in q1_keep
+                            if keep:
                                 kept_descs.append(d)
                                 surviving_groups.setdefault(gkey, []).append(d)
                             else:

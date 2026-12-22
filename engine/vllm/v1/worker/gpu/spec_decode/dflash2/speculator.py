@@ -84,6 +84,7 @@ def _selector_walk_kernel(
 def _cache_draft_logits_kernel(
     draft_logits_ptr,
     cached_candidate_ptr,
+    cached_scores_ptr,
     candidate_ptr,
     scores_ptr,
     req_state_ptr,
@@ -111,6 +112,7 @@ def _cache_draft_logits_kernel(
     scores = tl.load(scores_ptr + candidate_base + offsets, mask=mask)
     tl.store(logits_base + token_ids, scores, mask=mask)
     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
+    tl.store(cached_scores_ptr + cache_base + offsets, scores, mask=mask)
 
 
 class CandidateSampler:
@@ -126,6 +128,9 @@ class CandidateSampler:
         )
         self.cached_candidate_ids = torch.zeros(
             self.scores.shape, dtype=torch.int64, device=device
+        )
+        self.cached_candidate_scores = torch.full(
+            self.scores.shape, -float("inf"), dtype=torch.float32, device=device
         )
 
     def sample(
@@ -194,6 +199,7 @@ class CandidateSampler:
         _cache_draft_logits_kernel[(num_sample,)](
             draft_logits.values,
             self.cached_candidate_ids,
+            self.cached_candidate_scores,
             candidate_ids,
             self.scores,
             idx_mapping,
@@ -291,4 +297,60 @@ class DFlash2Speculator(DFlashSpeculator):
         ]
         return self.model.model.candidate_selector(
             candidate_ids, unary_logits, hidden_states, anchor_token_ids
+        )
+
+    def get_sparse_draft_logits(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self.draft_logits is None or self.draft_logits.row_mapping is not None:
+            return None
+        return (
+            self.candidate_sampler.cached_candidate_ids,
+            self.candidate_sampler.cached_candidate_scores,
+        )
+
+    def try_sample_target(
+        self,
+        model: Any,
+        rejection_sampler: Any,
+        sample_hidden_states: torch.Tensor,
+        input_batch: Any,
+        grammar_output: Any,
+        *,
+        allow_graph: bool = True,
+    ) -> Any:
+        if not bool(
+            getattr(
+                self.vllm_config.kernel_config,
+                "sm70_sparse_target_sampling",
+                False,
+            )
+        ):
+            return None
+        if self.draft_logits is not None:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
+                try_dflash2_sparse_target_rejection,
+            )
+
+            return try_dflash2_sparse_target_rejection(
+                model,
+                self,
+                rejection_sampler,
+                sample_hidden_states,
+                input_batch,
+                grammar_output,
+                allow_graph=False,
+            )
+        from vllm.v1.worker.gpu.spec_decode.sm70_sparse_target import (
+            try_sm70_sparse_target_rejection,
+        )
+
+        return try_sm70_sparse_target_rejection(
+            model,
+            self,
+            rejection_sampler,
+            sample_hidden_states,
+            input_batch,
+            grammar_output,
+            allow_graph=allow_graph,
         )

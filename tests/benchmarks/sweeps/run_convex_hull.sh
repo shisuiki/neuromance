@@ -159,6 +159,8 @@ case "$MODE" in
     )
     if [[ "$IS_NEUROMANCE" -eq 0 ]]; then
       VLLM_ARGS+=(--prefix-cache-retention-interval 8192 --mamba-cache-mode align --no-split-mtp-phase-pure)
+    else
+      VLLM_ARGS+=(--no-split-mtp-phase-pure)
     fi
     BENCH_ARGS=(--batches 1,4,8 --ctx-shared 20000 --ctx-unique 3000 --max-tokens 256 --skip-mixed)
     ;;
@@ -182,9 +184,7 @@ case "$MODE" in
       -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
       --speculative-config '{"method":"dflash","model":"/data/models/Inkling-2-Mini-DFly2-Pilot","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
     )
-    if [[ "$IS_NEUROMANCE" -eq 0 ]]; then
-      VLLM_ARGS+=(--no-split-mtp-phase-pure)
-    fi
+    VLLM_ARGS+=(--no-split-mtp-phase-pure)
     BENCH_ARGS=(--batches 1,4,8 --ctx-shared 20000 --ctx-unique 3000 --max-tokens 256 --skip-mixed)
     ;;
 

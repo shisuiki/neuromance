@@ -3,6 +3,7 @@
 """Native GGUF quantization config and Volta/CUDA kernel dispatch."""
 
 from collections.abc import Mapping
+import os
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -184,6 +185,75 @@ MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
 MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES
 
 
+_GGUF_DEQUANT_SCRATCH: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+_GGUF_SCRATCH_MAX_ELEMS = 8 * 1024 * 1024  # 16 MiB in FP16
+
+
+def clear_gguf_dequant_scratch() -> None:
+    """Release reusable GGUF FP16 dequant scratch (e.g. after startup profiling)."""
+    _GGUF_DEQUANT_SCRATCH.clear()
+
+
+def _get_gguf_dequant_scratch(
+    device: torch.device,
+    dtype: torch.dtype,
+    min_elems: int,
+) -> torch.Tensor | None:
+    dev_idx = device.index if device.index is not None else 0
+    key = (dev_idx, dtype)
+    buf = _GGUF_DEQUANT_SCRATCH.get(key)
+    if buf is not None and buf.numel() >= min_elems:
+        return buf
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    alloc_elems = max(min_elems, _GGUF_SCRATCH_MAX_ELEMS)
+    buf = torch.empty((alloc_elems,), dtype=dtype, device=device)
+    _GGUF_DEQUANT_SCRATCH[key] = buf
+    return buf
+
+
+def _gguf_hmma_min_m() -> int:
+    raw = os.environ.get("NEUROMANCE_SM70_GGUF_HMMA_MIN_M", "128").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 128
+
+
+def _gguf_dequant_hmma_gemm(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    qweight_type: int,
+) -> torch.Tensor | None:
+    """N-chunked zero-alloc GGML dequant -> cuBLAS FP16 HMMA Tensor Core GEMM."""
+    if not hasattr(torch.ops._C, "ggml_dequantize_out"):
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(qweight.shape[0])
+    if k <= 0 or n <= 0 or k > _GGUF_SCRATCH_MAX_ELEMS:
+        return None
+    chunk_n = min(n, _GGUF_SCRATCH_MAX_ELEMS // k)
+    if chunk_n < n and chunk_n >= 64:
+        chunk_n = (chunk_n // 64) * 64
+    chunk_n = max(1, chunk_n)
+    scratch = _get_gguf_dequant_scratch(x.device, x.dtype, chunk_n * k)
+    if scratch is None:
+        return None
+    qw = qweight if qweight.is_contiguous() else qweight.contiguous()
+    if chunk_n >= n:
+        w_fp16 = scratch[: n * k].view(n, k)
+        ops.ggml_dequantize_out(qw, w_fp16, qweight_type)
+        return torch.mm(x, w_fp16.T)
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for n0 in range(0, n, chunk_n):
+        n1 = min(n0 + chunk_n, n)
+        cn = n1 - n0
+        w_fp16 = scratch[: cn * k].view(cn, k)
+        ops.ggml_dequantize_out(qw[n0:n1], w_fp16, qweight_type)
+        torch.mm(x, w_fp16.T, out=out[:, n0:n1])
+    return out
+
+
 def _ensure_gguf_cuda_ops() -> None:
     if not hasattr(torch.ops._C, "ggml_dequantize"):
         from vllm.platforms.sm70_gguf import ensure_sm70_gguf_loaded
@@ -199,7 +269,7 @@ def _fused_mul_mat_gguf(
     if qweight_type in IMATRIX_QUANT_TYPES:
         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
     else:
-        mmvq_safe = 2 if qweight.shape[0] > 5120 else 6
+        mmvq_safe = 2
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     if qweight_type in UNQUANTIZED_TYPES:
@@ -207,6 +277,17 @@ def _fused_mul_mat_gguf(
     _ensure_gguf_cuda_ops()
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         return ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+    hmma_min_m = _gguf_hmma_min_m()
+    if (
+        hmma_min_m > 0
+        and x.shape[0] >= hmma_min_m
+        and x.dtype == torch.float16
+        and x.is_cuda
+        and qweight_type in DEQUANT_TYPES
+    ):
+        res = _gguf_dequant_hmma_gemm(x, qweight, qweight_type)
+        if res is not None:
+            return res
     if qweight_type in MMQ_QUANT_TYPES:
         return ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
     if qweight_type in DEQUANT_TYPES:
@@ -543,41 +624,59 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id_map = qweight.shard_id_map
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
-            dtypes = {data.dtype for data in data_container}
-            if len(dtypes) > 1:
-                order = ["q", "k", "v"] if "q" in shard_id else sorted(shard_id)
-                layer.gguf_shard_weights = torch.nn.ParameterList(
-                    Parameter(
-                        data_container[shard_id_map[index]].to(device=qweight.device),
-                        requires_grad=False,
+            order = ["q", "k", "v"] if "q" in shard_id else sorted(shard_id)
+            ordered_tensors = [
+                data_container[shard_id_map[index]]
+                .to(device=qweight.device)
+                .contiguous()
+                for index in order
+            ]
+            ordered_types = [
+                layer.qweight_type.shard_weight_type[index] for index in order
+            ]
+            # Merge consecutive shards with identical quant type, dtype, and
+            # packed byte width into one contiguous weight (eliminates redundant
+            # quantize_q8_1, .contiguous() copies, and CUDA graph pool leaks).
+            merged_weights: list[torch.Tensor] = []
+            merged_types: list[int] = []
+            for tensor, wtype in zip(ordered_tensors, ordered_types):
+                if (
+                    merged_weights
+                    and merged_types[-1] == wtype
+                    and merged_weights[-1].dtype == tensor.dtype
+                    and merged_weights[-1].size(1) == tensor.size(1)
+                ):
+                    merged_weights[-1] = torch.cat(
+                        (merged_weights[-1], tensor), dim=0
                     )
-                    for index in order
+                else:
+                    merged_weights.append(tensor)
+                    merged_types.append(wtype)
+            data_container.clear()
+            if len(merged_weights) == 1:
+                fused_param = Parameter(
+                    merged_weights[0].contiguous(), requires_grad=False
                 )
-                layer.gguf_shard_types = tuple(
-                    layer.qweight_type.shard_weight_type[index] for index in order
-                )
-                data_container.clear()
-                qweight.materialize((0,), dtype=self.params_dtype)
+                fused_attrs = {
+                    k: v
+                    for k, v in vars(qweight).items()
+                    if k not in ("shard_id", "shard_offset_map")
+                }
+                fused_attrs["shard_id"] = []
+                fused_attrs["shard_offset_map"] = {}
+                set_weight_attrs(fused_param, fused_attrs)
+                layer.register_parameter("qweight", fused_param)
+                layer.qweight_type.weight_type = merged_types[0]
                 return
-            dtype = next(iter(dtypes))
-            padded_side = max(x.size(1) for x in data_container)
-            concat_side = sum(x.size(0) for x in data_container)
-            padded_data = torch.zeros(
-                (concat_side, padded_side), dtype=dtype, device=qweight.device
+            layer.gguf_shard_weights = torch.nn.ParameterList(
+                Parameter(w.contiguous(), requires_grad=False)
+                for w in merged_weights
             )
-            shard_offset_map: dict[Any, tuple[int, int, int]] = {}
-            for idx in shard_id:
-                id_in_container = shard_id_map[idx]
-                start = sum(x.size(0) for x in data_container[:id_in_container])
-                end = start + data_container[id_in_container].size(0)
-                size = data_container[id_in_container].size(1)
-                padded_data[start:end, :size] = data_container[id_in_container]
-                shard_offset_map[idx] = (start, end, size)
-            qweight.data_container.clear()
-            padded_param = Parameter(padded_data, requires_grad=False)
-            set_weight_attrs(padded_param, vars(qweight))
-            set_weight_attrs(padded_param, {"shard_offset_map": shard_offset_map})
-            layer.register_parameter("qweight", padded_param)
+            layer.gguf_shard_types = tuple(merged_types)
+            qweight.materialize(
+                (0,), dtype=getattr(self, "params_dtype", torch.uint8)
+            )
+            return
 
     def apply(
         self,

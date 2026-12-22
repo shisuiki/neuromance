@@ -1989,8 +1989,9 @@ class MuseGlimmerForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        logits = self.logits_processor(self.lm_head, hidden_states)
+    def _apply_output_transform(
+        self, logits: torch.Tensor | None
+    ) -> torch.Tensor | None:
         if logits is None:
             return None
         if logits.dtype != torch.float32:
@@ -2001,6 +2002,90 @@ class MuseGlimmerForCausalLM(
             cap = self.final_logit_softcapping
             logits = cap * torch.tanh(logits / cap)
         return logits
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        return self._apply_output_transform(logits)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+
+    def _supports_monotone_topk(self) -> bool:
+        return (
+            self.output_multiplier > 0.0
+            and (
+                self.final_logit_softcapping is None
+                or self.final_logit_softcapping > 0.0
+            )
+        )
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not self._supports_monotone_topk():
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            return logits.argmax(dim=-1)
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    def get_topk_tokens_and_logits(
+        self, hidden_states: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._supports_monotone_topk():
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            vals, ids = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
+            return ids.to(torch.int64), vals.float()
+        ids, vals = self.logits_processor.get_topk_tokens_and_logits(
+            self.lm_head, hidden_states, top_k
+        )
+        vals_t = self._apply_output_transform(vals)
+        assert vals_t is not None
+        return ids, vals_t
+
+    def get_topk_tokens_and_logits_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        if not self._supports_monotone_topk():
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            vals, ids = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
+            return ids.to(torch.int64), vals.float(), (lambda: logits)
+        ids, vals, raw_fallback = (
+            self.logits_processor.get_topk_tokens_and_logits_with_fallback(
+                self.lm_head, hidden_states, top_k
+            )
+        )
+        vals_t = self._apply_output_transform(vals)
+        assert vals_t is not None
+        fallback = (
+            (lambda: self._apply_output_transform(raw_fallback()))
+            if raw_fallback is not None
+            else None
+        )
+        return ids, vals_t, fallback
+
+    def get_compact_target_probe_with_fallback(
+        self, hidden_states: torch.Tensor, top_k: int
+    ):
+        if not self._supports_monotone_topk():
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            vals, ids = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
+            return ids.to(torch.int64), vals.float(), (lambda: logits)
+        ids, vals, raw_fallback = (
+            self.logits_processor.get_compact_target_probe_with_fallback(
+                self.lm_head, hidden_states, top_k
+            )
+        )
+        vals_t = self._apply_output_transform(vals)
+        assert vals_t is not None
+        fallback = (
+            (lambda: self._apply_output_transform(raw_fallback()))
+            if raw_fallback is not None
+            else None
+        )
+        return ids, vals_t, fallback
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

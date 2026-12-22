@@ -108,8 +108,8 @@ static __device__ __forceinline__ void mul_mat_q(
 #define  MMQ_Y_Q4_0  128
 #define NWARPS_Q4_0  8
 #else
-#define  MMQ_X_Q4_0 4
-#define  MMQ_Y_Q4_0 32
+#define  MMQ_X_Q4_0 16
+#define  MMQ_Y_Q4_0 64
 #define NWARPS_Q4_0 4
 #endif
 
@@ -159,8 +159,8 @@ static void ggml_mul_mat_q4_0_q8_1_cuda(
 #define  MMQ_Y_Q4_1 128
 #define NWARPS_Q4_1 8
 #else
-#define  MMQ_X_Q4_1 4
-#define  MMQ_Y_Q4_1 32
+#define  MMQ_X_Q4_1 16
+#define  MMQ_Y_Q4_1 64
 #define NWARPS_Q4_1 4
 #endif
 
@@ -210,8 +210,8 @@ static void ggml_mul_mat_q4_1_q8_1_cuda(
 #define  MMQ_Y_Q5_0 128
 #define NWARPS_Q5_0 8
 #else
-#define  MMQ_X_Q5_0 4
-#define  MMQ_Y_Q5_0 32
+#define  MMQ_X_Q5_0 16
+#define  MMQ_Y_Q5_0 64
 #define NWARPS_Q5_0 4
 #endif
 
@@ -261,8 +261,8 @@ static void ggml_mul_mat_q5_0_q8_1_cuda(
 #define  MMQ_Y_Q5_1 128
 #define NWARPS_Q5_1 8
 #else
-#define  MMQ_X_Q5_1 4
-#define  MMQ_Y_Q5_1 32
+#define  MMQ_X_Q5_1 16
+#define  MMQ_Y_Q5_1 64
 #define NWARPS_Q5_1 4
 #endif
 
@@ -311,19 +311,18 @@ static void ggml_mul_mat_q5_1_q8_1_cuda(
 #define  MMQ_Y_Q8_0 128
 #define NWARPS_Q8_0 8
 #else
-#define  MMQ_X_Q8_0 4
-#define  MMQ_Y_Q8_0 32
+#define  MMQ_X_Q8_0 16
+#define  MMQ_Y_Q8_0 64
 #define NWARPS_Q8_0 4
 #endif
 
-template<typename scalar_t, bool need_check> static __global__ void
+template<typename scalar_t, int mmq_x, bool need_check> static __global__ void
 #if defined(USE_ROCM)
 __launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q8_0, 2)
 #endif
 mul_mat_q8_0(
     const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q8_0;
     const int mmq_y  =  MMQ_Y_Q8_0;
     const int nwarps = NWARPS_Q8_0;
 
@@ -332,28 +331,44 @@ mul_mat_q8_0(
         (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
 }
 
-template<typename scalar_t>
-static void ggml_mul_mat_q8_0_q8_1_cuda(
+template<typename scalar_t, int mmq_x>
+static inline void launch_mul_mat_q8_0_q8_1(
     const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
     const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q8_0;
     const int mmq_y  =  MMQ_Y_Q8_0;
     const int nwarps = NWARPS_Q8_0;
-
     const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
     const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
     const dim3 block_nums(block_num_x, block_num_y, 1);
     const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
     if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
+        mul_mat_q8_0<scalar_t, mmq_x, false><<<block_nums, block_dims, 0, stream>>>
             (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
     } else {
-        const bool need_check = true;
-        mul_mat_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
+        mul_mat_q8_0<scalar_t, mmq_x, true><<<block_nums, block_dims, 0, stream>>>
             (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
     }
+}
+
+template<typename scalar_t>
+static void ggml_mul_mat_q8_0_q8_1_cuda(
+    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
+    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
+#if defined(USE_ROCM)
+    launch_mul_mat_q8_0_q8_1<scalar_t, MMQ_X_Q8_0>(
+        vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+#else
+    if (ncols_y <= 8) {
+        launch_mul_mat_q8_0_q8_1<scalar_t, 8>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    } else if (ncols_y <= 16) {
+        launch_mul_mat_q8_0_q8_1<scalar_t, 16>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    } else {
+        launch_mul_mat_q8_0_q8_1<scalar_t, 32>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    }
+#endif
 }
 
 #if defined(USE_ROCM)
@@ -361,8 +376,8 @@ static void ggml_mul_mat_q8_0_q8_1_cuda(
 #define  MMQ_Y_Q2_K 128
 #define NWARPS_Q2_K 8
 #else
-#define  MMQ_X_Q2_K 4
-#define  MMQ_Y_Q2_K 32
+#define  MMQ_X_Q2_K 16
+#define  MMQ_Y_Q2_K 64
 #define NWARPS_Q2_K 4
 #endif
 
@@ -411,8 +426,8 @@ static void ggml_mul_mat_q2_K_q8_1_cuda(
 #define  MMQ_Y_Q3_K 128
 #define NWARPS_Q3_K 8
 #else
-#define  MMQ_X_Q3_K 4
-#define  MMQ_Y_Q3_K 32
+#define  MMQ_X_Q3_K 16
+#define  MMQ_Y_Q3_K 64
 #define NWARPS_Q3_K 4
 #endif
 
@@ -463,8 +478,8 @@ static void ggml_mul_mat_q3_K_q8_1_cuda(
 #define  MMQ_Y_Q4_K 128
 #define NWARPS_Q4_K 8
 #else
-#define  MMQ_X_Q4_K 4
-#define  MMQ_Y_Q4_K 32
+#define  MMQ_X_Q4_K 16
+#define  MMQ_Y_Q4_K 64
 #define NWARPS_Q4_K 4
 #endif
 
@@ -513,8 +528,8 @@ static void ggml_mul_mat_q4_K_q8_1_cuda(
 #define  MMQ_Y_Q5_K 128
 #define NWARPS_Q5_K 8
 #else
-#define  MMQ_X_Q5_K 4
-#define  MMQ_Y_Q5_K 32
+#define  MMQ_X_Q5_K 16
+#define  MMQ_Y_Q5_K 64
 #define NWARPS_Q5_K 4
 #endif
 
@@ -564,19 +579,18 @@ static void ggml_mul_mat_q5_K_q8_1_cuda(
 #define  MMQ_Y_Q6_K 128
 #define NWARPS_Q6_K 8
 #else
-#define  MMQ_X_Q6_K 4
-#define  MMQ_Y_Q6_K 32
+#define  MMQ_X_Q6_K 16
+#define  MMQ_Y_Q6_K 64
 #define NWARPS_Q6_K 4
 #endif
 
-template<typename scalar_t, bool need_check> static __global__ void
+template<typename scalar_t, int mmq_x, bool need_check> static __global__ void
 #if defined(USE_ROCM)
 __launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q6_K, 2)
 #endif
 mul_mat_q6_K(
     const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q6_K;
     const int mmq_y  =  MMQ_Y_Q6_K;
     const int nwarps = NWARPS_Q6_K;
 
@@ -585,26 +599,42 @@ mul_mat_q6_K(
         (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
 }
 
-template<typename scalar_t>
-static void ggml_mul_mat_q6_K_q8_1_cuda(
+template<typename scalar_t, int mmq_x>
+static inline void launch_mul_mat_q6_K_q8_1(
     const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
     const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q6_K;
     const int mmq_y  =  MMQ_Y_Q6_K;
     const int nwarps = NWARPS_Q6_K;
-
     const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
     const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
     const dim3 block_nums(block_num_x, block_num_y, 1);
     const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
     if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q6_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
+        mul_mat_q6_K<scalar_t, mmq_x, false><<<block_nums, block_dims, 0, stream>>>
             (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
     } else {
-        const bool need_check = true;
-        mul_mat_q6_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
+        mul_mat_q6_K<scalar_t, mmq_x, true><<<block_nums, block_dims, 0, stream>>>
             (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
     }
+}
+
+template<typename scalar_t>
+static void ggml_mul_mat_q6_K_q8_1_cuda(
+    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
+    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
+#if defined(USE_ROCM)
+    launch_mul_mat_q6_K_q8_1<scalar_t, MMQ_X_Q6_K>(
+        vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+#else
+    if (ncols_y <= 8) {
+        launch_mul_mat_q6_K_q8_1<scalar_t, 8>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    } else if (ncols_y <= 16) {
+        launch_mul_mat_q6_K_q8_1<scalar_t, 16>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    } else {
+        launch_mul_mat_q6_K_q8_1<scalar_t, 32>(
+            vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream);
+    }
+#endif
 }

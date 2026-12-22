@@ -412,6 +412,38 @@ class Qwen3NextAttention(nn.Module):
         # kernel post-construction (see Qwen3_5DecoderLayer).
         self.use_fused_output_gate = False
 
+        # Volta SM70 fused Q/K Gemma-RMSNorm + interleaved MRoPE + gate split
+        # + FP8/INT8 paged KV-cache write in a single Triton launch (1Cat parity).
+        self.sm70_qk_rope_prep = bool(
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(
+                70, device_id=torch.accelerator.current_device_index()
+            )
+            and model_config is not None
+            and model_config.dtype == torch.float16
+            and getattr(config, "model_type", None) == "qwen3_5_text"
+            and self.attn_output_gate
+            and self.num_kv_heads > 0
+            and self.num_heads == 6 * self.num_kv_heads
+            and self.head_dim == 256
+            and getattr(self.rotary_emb, "rotary_dim", None) == 64
+            and getattr(self.rotary_emb, "mrope_interleaved", False)
+            and getattr(self.rotary_emb, "mrope_section", None) == [11, 11, 10]
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float16, torch.float32)
+            and not getattr(self.attn, "calculate_kv_scales", False)
+            and self.attn.attn_backend.get_name() == "FLASH_ATTN_V100"
+            and getattr(self.attn, "kv_cache_dtype", None) in ("fp8", "fp8_e4m3")
+            and self.attn.kv_sharing_target_layer_name is None
+        )
+        if self.sm70_qk_rope_prep:
+            from vllm.model_executor.layers.attention import sm70_qwen38_qk_rope
+
+            _ = sm70_qwen38_qk_rope
+            logger.info_once(
+                "SM70 fused QK-RMSNorm + MRoPE + gate + FP8 KV write "
+                "(sm70_qwen38_qk_norm_rope_cache) active."
+            )
+
     def _project_qkv_gate(
         self,
         qkv: torch.Tensor,
@@ -480,8 +512,33 @@ class Qwen3NextAttention(nn.Module):
         hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
-        attn_output = self.attn(q, k, v)
+        if getattr(self, "sm70_qk_rope_prep", False):
+            from vllm.utils.torch_utils import _encode_layer_name
+
+            q = torch.empty(
+                (qkv.shape[0], self.q_size), device=qkv.device, dtype=qkv.dtype
+            )
+            k = torch.empty(
+                (qkv.shape[0], self.kv_size), device=qkv.device, dtype=qkv.dtype
+            )
+            gate = torch.empty_like(q)
+            v = qkv[:, self.q_size * 2 + self.kv_size :]
+            torch.ops.vllm.sm70_qwen38_qk_norm_rope_cache(
+                qkv,
+                q,
+                k,
+                gate,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                float(self.q_norm.variance_epsilon),
+                _encode_layer_name(self.attn.layer_name),
+            )
+            attn_output = self.attn(q, k, v, kv_cache_updated=True)
+        else:
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
+            attn_output = self.attn(q, k, v)
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)

@@ -1092,7 +1092,7 @@ def _get_prefill_hot_deps() -> dict[str, Any]:
             _get_skinny_prefill_ws as _gsw,
         )
 
-        skinny_max_chunk = int(_smc)
+        skinny_max_chunk = min(int(_smc), 2048)
         get_skinny_ws = _gsw
     except Exception:
         pass
@@ -1115,6 +1115,13 @@ def _get_prefill_hot_deps() -> dict[str, Any]:
         skip_padding = bool(getattr(envs, "VLLM_MOE_SKIP_PADDING", False))
         get_fc = get_forward_context
         is_fc_avail = is_forward_context_available
+    except Exception:
+        pass
+
+    try:
+        from vllm.platforms.sm70_moe import ensure_sm70_moe_loaded
+
+        ensure_sm70_moe_loaded()
     except Exception:
         pass
 
@@ -1990,7 +1997,14 @@ def install() -> None:
                 pass
         if getattr(self, "_sm70_partial_output", False):
             # NEUROMANCE SM70 partial-HC mode: return unreduced local partial so
-            # attn_hc.combine_and_mix_partial fuses TP4 AllReduce + HC4 + Norm (+ Down/Up).
+            # attn_hc.combine_and_mix_partial / combine_and_mix_sp fuses TP4 AllReduce + HC4 + Norm.
+            if not torch.cuda.is_current_stream_capturing() and m >= 448:
+                d = _get_prefill_hot_deps()
+                fast = _run_ep4_skinny_prefill_block(
+                    x, self, allow_rs_ipc=False, deps=d
+                )
+                if fast is not None:
+                    return fast[0].view(orig_shape)
             if m <= _chunk_cap():
                 x_c = x.contiguous()
                 sh_weights = _extract_fused_shared_weights(self)

@@ -1015,6 +1015,38 @@ __device__ __forceinline__ float dot_qk_cache(const __half* __restrict__ q_ptr,
       acc = fmaf(qv.y, kv.y, acc);
     }
     return warp_reduce_sum(acc);
+  } else if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP8_E4M3 &&
+                       E4M3_BITS && (D % 2 == 0)) {
+    if ((k_index_base & 1) == 0) {
+      const __half2* q_ptr2 = reinterpret_cast<const __half2*>(q_ptr);
+      const uint16_t* k_u16 = reinterpret_cast<const uint16_t*>(k_cache);
+      const int64_t k_pair_base = k_index_base >> 1;
+      float acc = 0.f;
+#pragma unroll
+      for (int i = lane; i < D / 2; i += kWarpSize) {
+        const float2 qv = __half22float2(q_ptr2[i]);
+        const uint16_t raw_pair = __ldg(&k_u16[k_pair_base + i]);
+        union {
+          uint32_t u;
+          __half2 h2;
+        } conv;
+        conv.u = fp8_e4m3fn_pair_to_half2_bits_fast(raw_pair);
+        const float2 kv = __half22float2(conv.h2);
+        acc = fmaf(qv.x, kv.x, acc);
+        acc = fmaf(qv.y, kv.y, acc);
+      }
+      return warp_reduce_sum(acc);
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (int d = lane; d < D; d += kWarpSize) {
+      const float qv = __half2float(q_ptr[d]);
+      const float kv =
+          flash_v100::load_kv_cache_float_unscaled<KV_DTYPE, true>(
+              k_cache, k_index_base + d);
+      acc = fmaf(qv, kv, acc);
+    }
+    return warp_reduce_sum(acc);
   } else {
     float acc = 0.f;
 #pragma unroll
@@ -1115,8 +1147,10 @@ __global__ void flash_attention_decode_partition_kernel(
       static_cast<int64_t>(head_idx) * tmp_out_stride1 +
       static_cast<int64_t>(partition_idx) * tmp_out_stride2;
   if (part_start >= part_end) {
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-      tmp_out[tmp_out_base + d] = __float2half(0.f);
+    if (window_size_left < 0 && window_size_right < 0) {
+      for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        tmp_out[tmp_out_base + d] = __float2half(0.f);
+      }
     }
     if (threadIdx.x == 0) {
       const int64_t stats_index =
@@ -1200,43 +1234,104 @@ __global__ void flash_attention_decode_partition_kernel(
   const float inv_part_sum = part_sum > 0.f ? 1.f / part_sum : 0.f;
   __syncthreads();
 
-  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+  if constexpr (D <= 128 && kThreadsPerBlock >= 2 * D) {
+    __shared__ float v_half_shared[D];
+    const int half_id = threadIdx.x / D;
+    const int d = threadIdx.x - half_id * D;
+    const int mid = part_tokens >> 1;
+    const int i_begin = (half_id == 0) ? 0 : mid;
+    const int i_end = (half_id == 0) ? mid : part_tokens;
     float acc = 0.f;
-    if constexpr (TP2_E4M3_FAST) {
-      // Expose independent loads while retaining the ascending-token FMA chain.
+    if (half_id < 2) {
+      if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP8_E4M3 &&
+                    TP2_E4M3_FAST) {
+        const uint8_t* v_u8 = reinterpret_cast<const uint8_t*>(v_cache);
 #pragma unroll 8
-      for (int i = 0; i < part_tokens; ++i) {
-        const int physical_block = block_idx_shared[i];
-        const int block_offset = block_offset_shared[i];
-        const int64_t v_index =
-            static_cast<int64_t>(physical_block) * v_block_stride +
-            static_cast<int64_t>(block_offset) * v_token_stride +
-            static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
-        const float vv =
-            flash_v100::load_kv_cache_float_unscaled<KV_DTYPE, true>(v_cache,
-                                                                     v_index);
-        acc = fmaf(scores_shared[i], vv, acc);
+        for (int i = i_begin; i < i_end; ++i) {
+          const int physical_block = block_idx_shared[i];
+          const int block_offset = block_offset_shared[i];
+          const int64_t v_index =
+              static_cast<int64_t>(physical_block) * v_block_stride +
+              static_cast<int64_t>(block_offset) * v_token_stride +
+              static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
+          const float vv =
+              flash_v100::fp8_e4m3fn_to_float_bits_div256(__ldg(&v_u8[v_index]));
+          acc = fmaf(scores_shared[i], vv, acc);
+        }
+      } else {
+#pragma unroll 8
+        for (int i = i_begin; i < i_end; ++i) {
+          const int physical_block = block_idx_shared[i];
+          const int block_offset = block_offset_shared[i];
+          const int64_t v_index =
+              static_cast<int64_t>(physical_block) * v_block_stride +
+              static_cast<int64_t>(block_offset) * v_token_stride +
+              static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
+          const float vv =
+              flash_v100::load_kv_cache_float_unscaled<KV_DTYPE, TP2_E4M3_FAST>(
+                  v_cache, v_index);
+          acc = fmaf(scores_shared[i], vv, acc);
+        }
       }
-    } else {
-      for (int i = 0; i < part_tokens; ++i) {
-        const int physical_block = block_idx_shared[i];
-        const int block_offset = block_offset_shared[i];
-        const int64_t v_index =
-            static_cast<int64_t>(physical_block) * v_block_stride +
-            static_cast<int64_t>(block_offset) * v_token_stride +
-            static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
-        const float vv = flash_v100::load_kv_cache_float_unscaled<KV_DTYPE>(
-            v_cache, v_index);
-        acc = fmaf(scores_shared[i], vv, acc);
+      if (half_id == 1) {
+        v_half_shared[d] = acc;
       }
     }
-    const float out_scale = KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP16
-                                ? inv_part_sum
-                                : inv_part_sum * v_scale;
-    if constexpr (std::is_same_v<PARTIAL_T, float>) {
-      tmp_out[tmp_out_base + d] = acc * out_scale;
-    } else {
-      tmp_out[tmp_out_base + d] = __float2half(acc * out_scale);
+    __syncthreads();
+    if (half_id == 0) {
+      acc += v_half_shared[d];
+      const float out_scale =
+          (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP16)
+              ? inv_part_sum
+              : ((KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP8_E4M3 &&
+                  TP2_E4M3_FAST)
+                     ? (inv_part_sum * v_scale * 256.0f)
+                     : (inv_part_sum * v_scale));
+      if constexpr (std::is_same_v<PARTIAL_T, float>) {
+        tmp_out[tmp_out_base + d] = acc * out_scale;
+      } else {
+        tmp_out[tmp_out_base + d] = __float2half(acc * out_scale);
+      }
+    }
+  } else {
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      float acc = 0.f;
+      if constexpr (TP2_E4M3_FAST) {
+        // Expose independent loads while retaining the ascending-token FMA chain.
+#pragma unroll 8
+        for (int i = 0; i < part_tokens; ++i) {
+          const int physical_block = block_idx_shared[i];
+          const int block_offset = block_offset_shared[i];
+          const int64_t v_index =
+              static_cast<int64_t>(physical_block) * v_block_stride +
+              static_cast<int64_t>(block_offset) * v_token_stride +
+              static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
+          const float vv =
+              flash_v100::load_kv_cache_float_unscaled<KV_DTYPE, true>(v_cache,
+                                                                       v_index);
+          acc = fmaf(scores_shared[i], vv, acc);
+        }
+      } else {
+        for (int i = 0; i < part_tokens; ++i) {
+          const int physical_block = block_idx_shared[i];
+          const int block_offset = block_offset_shared[i];
+          const int64_t v_index =
+              static_cast<int64_t>(physical_block) * v_block_stride +
+              static_cast<int64_t>(block_offset) * v_token_stride +
+              static_cast<int64_t>(kv_head_idx) * v_head_stride + d;
+          const float vv = flash_v100::load_kv_cache_float_unscaled<KV_DTYPE>(
+              v_cache, v_index);
+          acc = fmaf(scores_shared[i], vv, acc);
+        }
+      }
+      const float out_scale = KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP16
+                                  ? inv_part_sum
+                                  : inv_part_sum * v_scale;
+      if constexpr (std::is_same_v<PARTIAL_T, float>) {
+        tmp_out[tmp_out_base + d] = acc * out_scale;
+      } else {
+        tmp_out[tmp_out_base + d] = __float2half(acc * out_scale);
+      }
     }
   }
 
@@ -2869,11 +2964,14 @@ __global__ void flash_attention_decode_reduce_kernel(
   for (int d = threadIdx.x; d < D; d += blockDim.x) {
     float acc = 0.f;
     for (int i = 0; i < num_partitions; ++i) {
-      acc = fmaf(weight_shared[i],
-                 static_cast<float>(
-                     tmp_out[tmp_out_base +
-                             static_cast<int64_t>(i) * tmp_out_stride2 + d]),
-                 acc);
+      const float w = weight_shared[i];
+      if (w != 0.f) {
+        acc = fmaf(w,
+                   static_cast<float>(
+                       tmp_out[tmp_out_base +
+                               static_cast<int64_t>(i) * tmp_out_stride2 + d]),
+                   acc);
+      }
     }
     out[out_base + d] = __float2half(acc * inv_global_sum);
   }
@@ -3610,6 +3708,9 @@ void launch_flash_attention_decode_paged(
       } else {
         launch_partition(std::false_type{}, std::false_type{});
       }
+    } else if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP8_E4M3 &&
+                         D <= 128 && std::is_same_v<PARTIAL_T, float>) {
+      launch_partition(std::false_type{}, std::true_type{});
     } else {
       launch_partition(std::false_type{}, std::false_type{});
     }

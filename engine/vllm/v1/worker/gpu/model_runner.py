@@ -1210,7 +1210,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
         self.reset_encoder_cache()
+        try:
+            from vllm.model_executor.layers.quantization.vision_affine import (
+                clear_vision_dequant_scratch,
+            )
+
+            clear_vision_dequant_scratch()
+        except Exception:
+            pass
+        try:
+            from vllm.platforms.sm70_qpn import clear_sm70_qpn_workspaces
+
+            clear_sm70_qpn_workspaces()
+        except Exception:
+            pass
+        try:
+            from vllm.model_executor.layers.quantization.gguf import (
+                clear_gguf_dequant_scratch,
+            )
+
+            clear_gguf_dequant_scratch()
+        except Exception:
+            pass
         gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:
@@ -2601,6 +2625,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        proposed_draft_tokens: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2634,6 +2659,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            proposed_draft_tokens = draft_tokens
             if self.draft_early_exit is not None:
                 self.draft_early_exit.record_num_drafted(
                     input_batch.idx_mapping, num_spec_tokens
@@ -2645,8 +2671,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
-            # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            # not have a speculator (i.e. self.speculator is None). Reuse the local
+            # `proposed_draft_tokens` tensor when available to avoid a redundant GPU gather.
+            draft_tokens = (
+                proposed_draft_tokens
+                if proposed_draft_tokens is not None
+                else self.req_states.draft_tokens[input_batch.idx_mapping]
+            )
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )

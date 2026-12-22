@@ -369,15 +369,64 @@ class LogitsProcessor(PluggableLayer):
                     keepdim=True,
                 )
 
-        values, ids = _topk(logits, k)
+        local_k = min(k, logits.shape[-1])
+        selected = None
+        if (
+            not return_log_probs
+            and 1 <= local_k <= 64
+            and logits.dtype == torch.float16
+            and logits.is_cuda
+        ):
+            try:
+                from vllm.model_executor.layers.sm70_compact_topk import (
+                    compact_half_topk,
+                )
+
+                selected = compact_half_topk(logits)
+                if selected is not None:
+                    if local_k < 64:
+                        selected = (
+                            selected[0][..., :local_k].float().contiguous(),
+                            selected[1][..., :local_k].contiguous(),
+                        )
+                    else:
+                        selected = (
+                            selected[0].float().contiguous(),
+                            selected[1].contiguous(),
+                        )
+            except Exception:
+                selected = None
+
+        if selected is None:
+            values, ids = _topk(logits, local_k)
+        else:
+            values, ids = selected
         # Convert shard-local indices to global vocab indices.
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
-            values, selected = _topk(values, k)
-            ids = ids.gather(-1, selected)
+            packed = None
+            if not return_log_probs and values.is_cuda:
+                try:
+                    from vllm.model_executor.layers.sm70_topk_gather import (
+                        gather_topk_pairs,
+                    )
+
+                    packed = gather_topk_pairs(
+                        values.float(),
+                        ids,
+                        vocab_size=lm_head.num_embeddings_padded,
+                        enabled=True,
+                    )
+                except Exception:
+                    packed = None
+            if packed is None:
+                values = tensor_model_parallel_all_gather(values, dim=-1)
+                ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            else:
+                values, ids = packed
+            values, selected_pos = _topk(values, min(k, values.shape[-1]))
+            ids = ids.gather(-1, selected_pos)
 
         values = values.float()
         if return_log_probs:

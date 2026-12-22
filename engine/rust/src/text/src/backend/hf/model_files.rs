@@ -153,16 +153,20 @@ impl ResolvedModelFiles {
         let model_files = SourceFiles::open(model, model_required, hf_token).await?;
         // Under `skip_tokenizer_init` no tokenizer-side file is read: not the
         // tokenizer, its config, or the chat template.
-        let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
-            (None, None, None)
+        let tokenizer_files_opt = if *skip_tokenizer_init {
+            None
         } else {
-            let tokenizer_files = match tokenizer {
+            match tokenizer {
                 Some(source) => {
                     Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
                 }
                 None => None,
-            };
-            let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
+            }
+        };
+        let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
+            (None, None, None)
+        } else {
+            let tokenizer_files = tokenizer_files_opt.as_ref().unwrap_or(&model_files);
             let tokenizer_config_path =
                 tokenizer_files.get_optional("tokenizer_config.json").await?;
             let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
@@ -178,7 +182,7 @@ impl ResolvedModelFiles {
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get_required("config.json").await?;
+        let mut config_path = config_files.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -190,6 +194,11 @@ impl ResolvedModelFiles {
                     " in its cached snapshot, and listing it on the Hub failed: {error}"
                 )),
             )));
+        }
+        if config_path.is_none()
+            && let Some(tok_files) = tokenizer_files_opt.as_ref()
+        {
+            config_path = tok_files.get_optional("config.json").await?;
         }
 
         let preprocessor_config_path = match model_files.get_optional("preprocessor_config.json").await? {

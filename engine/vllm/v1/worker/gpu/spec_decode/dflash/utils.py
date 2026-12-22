@@ -30,6 +30,33 @@ def with_draft_dtype(vllm_config: VllmConfig, dtype: torch.dtype) -> VllmConfig:
     return vllm_config
 
 
+def resolve_dflash_kv_cache_dtype(
+    vllm_config: VllmConfig, use_non_causal: bool
+) -> str | None:
+    """Resolve draft KV cache dtype, auto-defaulting non-causal SM70 drafts to FP16
+    when the target uses FP8 KV (FlashAttnV100 planar FP8 KV is causal-only)."""
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is not None and speculative_config.kv_cache_dtype is not None:
+        return speculative_config.kv_cache_dtype
+    if use_non_causal and vllm_config.cache_config.cache_dtype in (
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e5m2",
+    ):
+        from vllm.platforms.volta import is_volta_gpu
+
+        if is_volta_gpu():
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once(
+                "Auto-defaulting non-causal DFlash/DFlash2 draft KV cache dtype "
+                "to 'auto' (FP16) on Volta SM70 while target uses %s KV.",
+                vllm_config.cache_config.cache_dtype,
+            )
+            return "auto"
+    return None
+
+
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import (
@@ -39,21 +66,23 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
+    use_non_causal = dflash_has_any_non_causal(draft_model_config.hf_config)
+    draft_kv_dtype = resolve_dflash_kv_cache_dtype(vllm_config, use_non_causal)
     # Select an attention backend that supports the drafter's attention: mixing
     # a non-causal layer onto a causal-only backend would fail.
     draft_vllm_config = replace(
         vllm_config,
         attention_config=replace(
             vllm_config.attention_config,
-            use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
+            use_non_causal=use_non_causal,
             backend=speculative_config.attention_backend,
         ),
         cache_config=(
             replace(
                 vllm_config.cache_config,
-                cache_dtype=speculative_config.kv_cache_dtype,
+                cache_dtype=draft_kv_dtype,
             )
-            if speculative_config.kv_cache_dtype is not None
+            if draft_kv_dtype is not None
             else vllm_config.cache_config
         ),
         load_config=get_draft_load_config(vllm_config),

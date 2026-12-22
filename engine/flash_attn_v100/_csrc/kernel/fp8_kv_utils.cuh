@@ -50,11 +50,15 @@ __device__ __forceinline__ __half fp8_e5m2_to_half(uint8_t raw) {
 
 // Finite E4M3 values map exactly to FP16 bits followed by FP32 scaling.
 // Preserve the original NaN payload and signed zeros, including subnormals.
-__device__ __forceinline__ float fp8_e4m3fn_to_float_bits(uint8_t raw) {
+__device__ __forceinline__ float fp8_e4m3fn_to_float_bits_div256(uint8_t raw) {
   const uint16_t half_bits = ((static_cast<uint16_t>(raw) << 7) & 0x3f80u) |
                              ((static_cast<uint16_t>(raw) << 8) & 0x8000u);
-  const float value = __half2float(__ushort_as_half(half_bits)) * 256.0f;
+  const float value = __half2float(__ushort_as_half(half_bits));
   return (raw & 0x7fu) == 0x7fu ? quiet_nan_f() : value;
+}
+
+__device__ __forceinline__ float fp8_e4m3fn_to_float_bits(uint8_t raw) {
+  return fp8_e4m3fn_to_float_bits_div256(raw) * 256.0f;
 }
 
 __device__ __forceinline__ __half2 fp8_e5m2_pair_to_half2(uint16_t raw_pair) {

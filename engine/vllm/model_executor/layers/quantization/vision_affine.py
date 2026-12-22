@@ -23,6 +23,11 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 _VISION_DEQUANT_SCRATCH: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 
+def clear_vision_dequant_scratch() -> None:
+    """Release transient vision dequant scratch after startup profiling."""
+    _VISION_DEQUANT_SCRATCH.clear()
+
+
 def _get_vision_dequant_scratch(
     device: torch.device,
     numel: int,

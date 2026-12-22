@@ -213,7 +213,8 @@ def peek_waiting_request(kcm: Any, req: Any) -> tuple[int, Any]:
         if coord is not None and hasattr(coord, "find_longest_cache_hit"):
             prev_spb = getattr(coord, "shared_prefix_boundary", 0)
             try:
-                _, cached = coord.find_longest_cache_hit(hashes, max_hit)
+                hit = coord.find_longest_cache_hit(hashes, max_hit)
+                cached = int(hit[1]) if isinstance(hit, tuple) and len(hit) >= 2 else int(hit or 0)
             except Exception:
                 cached = 0
             finally:
@@ -745,21 +746,26 @@ def install() -> None:
             self._split_mtp_decode_steps_due = 0
             self._q4s_yield_cooldown = 2
 
-        # 4. Burst ramp-up: when <= 2 decoders are active and >= 3 requests are queued with free
-        # running slots, tighten post-prefill decode steps due (4 -> 2) to fill batch faster.
+        # 4. Burst ramp-up: when <= 2 decoders are active and peer prefills are running or
+        # queued, tighten post-prefill decode steps due so early decoders do not finish far
+        # ahead of concurrent prefills (preserves C=2..4 decode overlap while keeping S>=3 ITL).
         if (
             cfg["burst_ramp"]
             and is_conc_pf
-            and int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0) > 2
+            and int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0) > 1
         ):
             active_decoders = sum(
                 1 for r in self.running if _prefill_remaining(r) == 0
             )
+            active_prefills = len(self.running) - active_decoders
             queued = len(self.waiting) + len(getattr(self, "skipped_waiting", ()) or ())
-            if (
-                active_decoders <= 2
-                and queued >= 3
-                and len(self.running) < self.max_num_running_reqs
+            if active_decoders == 1 and (active_prefills + queued) >= 1:
+                self._split_mtp_decode_steps_due = 1
+                stats["burst_ramps"] += 1
+            elif (
+                active_decoders == 2
+                and (active_prefills >= 1 or queued >= 2)
+                and int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0) > 2
             ):
                 self._split_mtp_decode_steps_due = 2
                 stats["burst_ramps"] += 1

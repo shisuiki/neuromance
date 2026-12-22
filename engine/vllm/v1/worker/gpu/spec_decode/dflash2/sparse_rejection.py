@@ -612,23 +612,24 @@ def try_dflash2_sparse_target_rejection(
     states = rejection_sampler.sampler.sampling_states
     raw_top_k = int(states.top_k.np[idx[0]])
     req_top_k = raw_top_k if 1 <= raw_top_k < _TARGET_PROBE_K else _TARGET_TOP_K
-    if (
-        allow_graph
-        and req_top_k == _TARGET_TOP_K
-        and not speculator._trace.value("alignment")
-    ):
-        from .sampler_graph import try_graph_rejection
-
-        result = try_graph_rejection(
-            model,
-            speculator,
-            rejection_sampler,
-            sample_hidden_states,
-            input_batch,
-            sparse_draft_logits,
-        )
-        if result is not None:
-            return result
+    _trace = getattr(speculator, "_trace", None)
+    _trace_alignment = bool(_trace.value("alignment")) if _trace is not None else False
+    if allow_graph and req_top_k == _TARGET_TOP_K and not _trace_alignment:
+        try:
+            from .sampler_graph import try_graph_rejection
+        except ImportError:
+            try_graph_rejection = None
+        if try_graph_rejection is not None:
+            result = try_graph_rejection(
+                model,
+                speculator,
+                rejection_sampler,
+                sample_hidden_states,
+                input_batch,
+                sparse_draft_logits,
+            )
+            if result is not None:
+                return result
     draft_topk_ids, draft_topk_logits = sparse_draft_logits
     # The reference sampler dispatches on logit rows, not request count.
     # A single q8 verifier has eight rows and uses the same large-vocabulary
@@ -754,7 +755,7 @@ def try_dflash2_sparse_target_rejection(
         )
         sampled.index_copy_(0, reqs, dense_sampled)
         num_sampled.index_copy_(0, reqs, dense_num_sampled)
-    if speculator._trace.value("alignment"):
+    if _trace_alignment:
         _maybe_dump_selector_alignment(
             speculator=speculator,
             rejection_sampler=rejection_sampler,

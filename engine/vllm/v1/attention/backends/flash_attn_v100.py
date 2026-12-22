@@ -208,6 +208,15 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                     q_act, k_u8, v_u8, o_act, bt, seq_lens, self.scale, k_scale, v_scale
                 ):
                     return output
+            _part_hint = (
+                256
+                if (
+                    self.sliding_window != (-1, -1)
+                    and 0 < self.sliding_window[0] <= 4096
+                    and q_act.shape[0] <= 16
+                )
+                else None
+            )
             fa.flash_attn_decode_paged(
                 q=q_act,
                 k_cache=k_u8,
@@ -221,13 +230,14 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 v_scale=v_scale,
                 window_size=self.sliding_window,
                 max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                partition_size_hint=_part_hint,
             )
             return output
 
         # 2. Uniform small-Q speculative verify / multi-query decode (Q in 2..16).
         #    Let cold single-sequence prefills (max_seq_len == num_actual_tokens,
         #    non-capturing) fall through to path 3 (direct FP16 flash_attn_func).
-        _max_small_q = 8
+        _max_small_q = 16
         if hasattr(fa, "flash_attn_grouped_verify_max_query_tokens"):
             try:
                 _max_small_q = max(_max_small_q, int(fa.flash_attn_grouped_verify_max_query_tokens()))
@@ -261,7 +271,7 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             ):
                 attnv = _get_q27_attnv()
-                if attnv is not None and num_reqs >= 2:
+                if attnv is not None and num_reqs >= 1:
                     if not capturing:
                         try:
                             attnv.workspace(query.device, self.num_kv_heads)
@@ -290,6 +300,15 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             # General CUDA-graph-safe fallback for any head_size / GQA / sliding_window:
             # treat each (req, q_offset) row as an independent causal decode query.
             bt_rep = bt.repeat_interleave(q_per_req, dim=0)
+            _part_hint = (
+                256
+                if (
+                    self.sliding_window != (-1, -1)
+                    and 0 < self.sliding_window[0] <= 4096
+                    and q_act.shape[0] <= 16
+                )
+                else None
+            )
             fa.flash_attn_decode_paged(
                 q=q_act,
                 k_cache=k_u8,
@@ -303,6 +322,7 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 v_scale=v_scale,
                 window_size=self.sliding_window,
                 max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                partition_size_hint=_part_hint,
             )
             return output
 
@@ -353,7 +373,9 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
         if qsl_cpu is None:
             qsl_cpu = attn_metadata.query_start_loc[: num_reqs + 1].cpu()
-        seq_lens_cpu = seq_lens.cpu()
+        seq_lens_cpu = getattr(attn_metadata, "seq_lens_cpu", None)
+        if seq_lens_cpu is None or seq_lens_cpu.numel() < num_reqs:
+            seq_lens_cpu = seq_lens.cpu()
         block_size = int(k_u8.shape[1])
         bridge_fn = (
             fa.fp8_e5m2_paged_kv_to_fp16
@@ -565,12 +587,66 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             # 1. Pure decode batch (1 query token per sequence): native split-KV paged decode.
             if attn_metadata.max_query_len == 1 and num_actual_tokens == num_reqs:
                 capturing = torch.cuda.is_current_stream_capturing()
+                _part_hint = (
+                    256
+                    if (
+                        self.sliding_window != (-1, -1)
+                        and 0 < self.sliding_window[0] <= 4096
+                        and num_actual_tokens <= 16
+                    )
+                    else None
+                )
                 fa.flash_attn_decode_paged(
                     q=query[:num_actual_tokens],
                     k_cache=key_cache,
                     v_cache=value_cache,
                     block_table=attn_metadata.block_table[:num_reqs],
                     seq_lens=attn_metadata.seq_lens[:num_reqs],
+                    softmax_scale=self.scale,
+                    out=output[:num_actual_tokens],
+                    window_size=self.sliding_window,
+                    max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                    partition_size_hint=_part_hint,
+                )
+                return output
+
+            # 1b. Uniform small-Q speculative verify (Q in 2..16): CUDA-graph-safe
+            #     split-KV paged decode per (req, q_offset) row.
+            capturing = torch.cuda.is_current_stream_capturing()
+            _is_cold_single_fp16_prefill = (
+                not capturing
+                and num_reqs == 1
+                and attn_metadata.max_seq_len == num_actual_tokens
+                and key is not None
+                and value is not None
+                and key.dtype == torch.float16
+                and value.dtype == torch.float16
+            )
+            if (
+                1 < attn_metadata.max_query_len <= 16
+                and num_reqs > 0
+                and num_actual_tokens == num_reqs * attn_metadata.max_query_len
+                and not _is_cold_single_fp16_prefill
+            ):
+                q_per_req = attn_metadata.max_query_len
+                seq_lens_req = attn_metadata.seq_lens[:num_reqs]
+                offsets = torch.arange(
+                    -(q_per_req - 1), 1, dtype=torch.int32, device=seq_lens_req.device
+                )
+                row_lengths = (
+                    (seq_lens_req.unsqueeze(1) + offsets.unsqueeze(0))
+                    .reshape(-1)
+                    .clamp_(min=0)
+                )
+                bt_rep = attn_metadata.block_table[:num_reqs].repeat_interleave(
+                    q_per_req, dim=0
+                )
+                fa.flash_attn_decode_paged(
+                    q=query[:num_actual_tokens],
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    block_table=bt_rep,
+                    seq_lens=row_lengths,
                     softmax_scale=self.scale,
                     out=output[:num_actual_tokens],
                     window_size=self.sliding_window,

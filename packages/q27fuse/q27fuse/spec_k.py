@@ -176,22 +176,34 @@ def _patch_graphs(cfg):
                     q = k + 1
                     if 1 <= q <= self.decode_query_len:
                         hi_c = min(hi, self.max_num_reqs)
-                        lo_c = min(lo, hi_c)
+                        # Keep low-B transition sizes (down to B=1 when lo<=4) so draining
+                        # batches carrying prior-step drafts stay on exact FULL CUDA graphs.
+                        lo_c = 1 if lo <= 4 else min(lo, hi_c)
                         tier_bounds.setdefault(q, []).append((lo_c, hi_c))
                         if hi_c > new_max.get(q, 0):
                             new_max[q] = hi_c
                 if new_max:
+                    # Always preserve compact q=1 FULL decode graphs (draft-free / first step).
+                    q1_max = min(self.max_num_reqs, 16)
+                    if 1 not in new_max:
+                        new_max[1] = q1_max
+                        tier_bounds.setdefault(1, []).append((1, q1_max))
                     self.decode_max_reqs = new_max
             orig(self)
             if verifier and tier_bounds and not getattr(self, "varlen_decode", False):
                 decode_mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
                 if decode_mode in self._capture_descs:
+                    q1_explicit = any(k == 0 for k, _, _ in rng)
+                    q1_keep = {1, 2, 4, 8, 16, min(self.max_num_reqs, 16)}
+
                     def _keep_desc(d) -> bool:
                         if d.uniform_token_count is None or d.num_reqs is None:
                             return True
                         bounds = tier_bounds.get(d.uniform_token_count)
                         if not bounds:
                             return False
+                        if d.uniform_token_count == 1 and not q1_explicit:
+                            return d.num_reqs in q1_keep
                         return any(lo <= d.num_reqs <= hi for lo, hi in bounds)
 
                     prev_descs = self._capture_descs[decode_mode]

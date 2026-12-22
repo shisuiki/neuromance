@@ -2954,29 +2954,66 @@ def _run_v035_hmma_prefill(
     k_cache = tmp_kv[:, 0]  # [U, block_size, 1, 256]
     v_cache = tmp_kv[:, 1]  # [U, block_size, 1, 256]
 
-    # 1. Dense short prefill (max_seq_len <= 2051): Flash-V100 HMMA causal paged prefill
+    # 1. Dense short prefill (max_seq_len <= 2051): SM70 D=256 cuBLAS HMMA (cold >=128) or Flash-V100 paged
     if dense_prefill:
         try:
             from flash_attn_v100 import flash_attn_prefill_paged
+            from vllm.v1.attention.backends.flash_v100.dense_prefill import (
+                try_sm70_fa2_d256_prefill,
+            )
 
+            n_reqs_d = int(seq_lens.shape[0])
             qsl = getattr(main_metadata, "query_start_loc_cpu", None)
             if qsl is not None:
-                q_starts = qsl[: seq_lens.shape[0] + 1].tolist()
+                q_starts = qsl[: n_reqs_d + 1].tolist()
             elif hasattr(main_metadata, "query_start_loc"):
-                q_starts = main_metadata.query_start_loc[: seq_lens.shape[0] + 1].tolist()
+                q_starts = main_metadata.query_start_loc[: n_reqs_d + 1].tolist()
             else:
                 counts = torch.bincount(
                     tok_to_req[:num_tokens].to(torch.int64),
-                    minlength=int(seq_lens.shape[0]),
+                    minlength=n_reqs_d,
                 ).tolist()
                 q_starts = [0]
                 for c in counts:
                     q_starts.append(q_starts[-1] + int(c))
+            sl_cpu = getattr(main_metadata, "seq_lens_cpu", None)
+            sl_list = (
+                sl_cpu[:n_reqs_d].tolist()
+                if (sl_cpu is not None and sl_cpu.numel() >= n_reqs_d)
+                else None
+            )
+            bs_d = int(k_cache.shape[1])
+            cbt0_list: list[int] | None = None
+            if n_reqs_d == 1:
+                cbt0_list = [0]
+            elif int(compact_bt.shape[1]) == 1 and n_reqs_d <= 16:
+                cbt0_list = compact_bt[:n_reqs_d, 0].tolist()
             for req_i in range(len(q_starts) - 1):
                 st = int(q_starts[req_i])
                 ed = int(q_starts[req_i + 1])
                 if ed <= st:
                     continue
+                ql_i = ed - st
+                sl_i = int(sl_list[req_i]) if sl_list is not None else -1
+                blk0 = cbt0_list[req_i] if cbt0_list is not None else -1
+                if (
+                    ql_i >= 128
+                    and sl_i == ql_i
+                    and sl_i <= bs_d
+                    and 0 <= blk0 < int(k_cache.shape[0])
+                ):
+                    if (
+                        try_sm70_fa2_d256_prefill(
+                            query[st:ed],
+                            k_cache[blk0, :sl_i],
+                            v_cache[blk0, :sl_i],
+                            softmax_scale=float(layer.scaling),
+                            causal=True,
+                            out=output[st:ed],
+                        )
+                        is not None
+                    ):
+                        continue
                 q_seq = query[st:ed].unsqueeze(0)
                 out_seq = output[st:ed].unsqueeze(0)
                 res = flash_attn_prefill_paged(

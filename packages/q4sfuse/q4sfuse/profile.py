@@ -120,7 +120,11 @@ def _install_v035_profile() -> None:
                     if getattr(self, "decode_context_parallel_size", None) in (None, 0):
                         self.decode_context_parallel_size = 1
 
-                # Cap prefill CUDA graph capture tokens to 1024 unless explicitly overridden.
+                # Cap prefill CUDA graph capture tokens to 256 (the HCX 1-hop limit)
+                # unless explicitly overridden. Above 256 tokens, CUDA-graph capture
+                # disables `dynamic_hc_sp` and bakes 160 NCCL weight AllGathers (~480 MiB/step)
+                # into M=384..1024 piecewise graphs; running M>256 eager uses lockless
+                # NVLink P2P HC sequence-parallel prefill instead.
                 cc = getattr(self, "compilation_config", None)
                 no_legacy_cg = getattr(self, "cudagraph_capture_sizes", None) is None
                 if cc is not None and no_legacy_cg:
@@ -130,14 +134,14 @@ def _install_v035_profile() -> None:
                             and cc.get("prefill_cudagraph_capture_token_sizes") is None
                             and cc.get("cudagraph_capture_sizes") is None
                         ):
-                            cc["max_prefill_cudagraph_capture_tokens"] = 1024
+                            cc["max_prefill_cudagraph_capture_tokens"] = 256
                     else:
                         if (
                             getattr(cc, "max_prefill_cudagraph_capture_tokens", None) is None
                             and getattr(cc, "prefill_cudagraph_capture_token_sizes", None) is None
                             and getattr(cc, "cudagraph_capture_sizes", None) is None
                         ):
-                            cc.max_prefill_cudagraph_capture_tokens = 1024
+                            cc.max_prefill_cudagraph_capture_tokens = 256
 
                 log.info(
                     "q4sfuse.profile[v0.35]: Q4S profile active (gguf=%s, nvfp4_kv=%s, "

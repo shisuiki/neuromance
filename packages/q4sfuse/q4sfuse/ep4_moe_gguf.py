@@ -1116,21 +1116,24 @@ def _q4s_ep4_gguf_partial_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
         )
 
     out = torch.empty_like(x_c)
+    sh_full = (
+        block.shared_expert(x_c)
+        if (block.shared_expert is not None and x_c.dtype == torch.float16)
+        else None
+    )
+    if sh_full is not None and not sh_full.is_contiguous():
+        sh_full = sh_full.contiguous()
     for t0 in range(0, m, cap):
         t1 = min(t0 + cap, m)
-        xc = x_c[t0:t1].contiguous()
+        xc = x_c[t0:t1]
         pad_c = None if is_padding is None else is_padding[t0:t1]
-        sh_out = (
-            block.shared_expert(xc)
-            if (block.shared_expert is not None and xc.dtype == torch.float16)
-            else None
-        )
-        out[t0:t1] = _run_q4s_ep4_gguf_chunk(
+        _run_q4s_ep4_gguf_chunk(
             xc,
             block.gate.weight,
             experts,
             pad_c,
-            shared_out=sh_out,
+            shared_out=sh_full[t0:t1] if sh_full is not None else None,
+            out=out[t0:t1],
         )
     return out
 

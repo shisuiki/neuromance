@@ -745,8 +745,10 @@ class KernelConfig:
 
         if self.sm70_sparse_target_sampling is None:
             self.sm70_sparse_target_sampling = bool(is_volta_gpu())
-        if self.sm70_sparse_target_reference_check is None:
-            self.sm70_sparse_target_reference_check = True
+        # Leave `sm70_sparse_target_reference_check` as None unless explicitly
+        # configured so `sm70_sparse_target._sparse_target_reference_check_enabled`
+        # can disable eager host-sync reference checks on Volta CUDA >= 12.8
+        # where conditional graph dispatch is unavailable.
 
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)

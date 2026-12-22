@@ -271,8 +271,6 @@ def apply_gated():
                     and sc.dtype == torch.float16 and sc.numel() == w.shape[1]
                     and w.shape[1] % 64 == 0 and gu.output_size_per_partition == w.shape[1]):
                 x2 = x.reshape(-1, x.shape[-1])
-                if x2.shape[0] > GATED_MAX:
-                    return orig_mlp_forward(self, x)
                 if not x2.is_contiguous():
                     x2 = x2.contiguous()
                 i = gu.output_size_per_partition // 2

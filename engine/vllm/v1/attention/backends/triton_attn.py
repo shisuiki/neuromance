@@ -78,9 +78,9 @@ class TritonAttentionMetadata:
 
     seq_threshold_3D: int
     num_par_softmax_segments: int
-    softmax_segm_output: torch.Tensor
-    softmax_segm_max: torch.Tensor
-    softmax_segm_expsum: torch.Tensor
+    softmax_segm_output: torch.Tensor | None
+    softmax_segm_max: torch.Tensor | None
+    softmax_segm_expsum: torch.Tensor | None
 
     causal: bool | torch.Tensor
 
@@ -202,26 +202,46 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
                 ),
             )
-        self.softmax_segm_output = torch.empty(
-            (
-                max_num_tokens_3d,
-                self.num_heads_q,
-                self.num_par_softmax_segments,
-                headdim_padded,
-            ),
-            dtype=torch.float32,
-            device=device,
+        # Skip allocating large 3D Triton split-K softmax scratch (64-192 MiB/GPU)
+        # when FlashAttnV100 handles causal decode/verify natively, or when
+        # non-causal multi-query attention (e.g. DFlash/DFlash2 draft) always
+        # takes the 2D Triton path (triton_unified_attention disables 3D whenever
+        # `not use_causal`).
+        _backend = vllm_config.attention_config.backend
+        _backend_name = getattr(_backend, "name", str(_backend))
+        skip_3d_scratch = (
+            _backend_name == "FLASH_ATTN_V100"
+            and not vllm_config.attention_config.use_non_causal
+        ) or (
+            vllm_config.attention_config.use_non_causal and max_query_len_3d > 1
         )
-        self.softmax_segm_max = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.softmax_segm_expsum = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
+        if skip_3d_scratch:
+            self.seq_threshold_3D = 0
+            self.max_seqs_64_segments = 0
+            self.softmax_segm_output: torch.Tensor | None = None
+            self.softmax_segm_max: torch.Tensor | None = None
+            self.softmax_segm_expsum: torch.Tensor | None = None
+        else:
+            self.softmax_segm_output = torch.empty(
+                (
+                    max_num_tokens_3d,
+                    self.num_heads_q,
+                    self.num_par_softmax_segments,
+                    headdim_padded,
+                ),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.softmax_segm_max = torch.empty(
+                (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.softmax_segm_expsum = torch.empty(
+                (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
+                dtype=torch.float32,
+                device=device,
+            )
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -294,9 +314,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             has_prefix_context_bool=has_prefix_ctx,
             is_uniform_qlen=is_uniform_qlen,
         )
-        if self.max_seqs_64_segments > 0 and (
-            self.max_seqs_64_segments < seq_lens.shape[0]
-            or self.softmax_segm_max.shape[0] < num_actual_tokens
+        if (
+            self.softmax_segm_output is not None
+            and self.softmax_segm_max is not None
+            and self.softmax_segm_expsum is not None
+            and self.max_seqs_64_segments > 0
+            and (
+                self.max_seqs_64_segments < seq_lens.shape[0]
+                or self.softmax_segm_max.shape[0] < num_actual_tokens
+            )
         ):
             # The 16-segment grid fills the SMs, or the 64-segment rows cannot
             # hold every query token: same scratch, 16-segment layout.

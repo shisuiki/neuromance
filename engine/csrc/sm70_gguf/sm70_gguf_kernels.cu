@@ -117,6 +117,24 @@ torch::Tensor ggml_dequantize(torch::Tensor W, int64_t type, int64_t m,
   return DW;
 }
 
+void ggml_dequantize_out(torch::Tensor W, torch::Tensor out, int64_t type) {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(W));
+  TORCH_CHECK(W.is_cuda() && W.is_contiguous(),
+              "ggml_dequantize_out: W must be contiguous CUDA tensor");
+  TORCH_CHECK(out.is_cuda() && out.is_contiguous(),
+              "ggml_dequantize_out: out must be contiguous CUDA tensor");
+  const int64_t total = out.numel();
+  if (total == 0) {
+    return;
+  }
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  VLLM_DISPATCH_FLOATING_TYPES(out.scalar_type(), "ggml_dequantize_out", [&] {
+    auto to_cuda = ggml_get_to_cuda<scalar_t>(type);
+    to_cuda((void*)W.data_ptr(), (scalar_t*)out.data_ptr(), total, stream);
+  });
+}
+
 torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X,
                                   int64_t type, int64_t row) {
   int col = static_cast<int>(X.size(1));

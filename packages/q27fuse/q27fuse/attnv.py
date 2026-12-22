@@ -67,7 +67,33 @@ MQ_CFG = {
 MAX_B = 256
 
 
+def _use_b1_mq() -> bool:
+    """Enable attn_mq.cu for B=1 verify rows (Q=2..8) when 1Cat's sm70_grouped_long is absent."""
+    env = (os.environ.get("Q27_ATTNV_B1", "") or "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    try:
+        import vllm.v1.attention.ops.sm70_grouped_long  # noqa: F401
+        return False
+    except ImportError:
+        return True
+
+
+_B1_MQ_ON: bool | None = None
+
+
 def mq_cfg(q_rows: int, b: int):
+    global _B1_MQ_ON
+    if b == 1 and 2 <= q_rows <= 8:
+        if _B1_MQ_ON is None:
+            _B1_MQ_ON = _use_b1_mq()
+        if _B1_MQ_ON:
+            # Use the multi-batch Q-row config (all sep=1, 25.4 us vs 33.8 us on 8K B=1).
+            for m, c in MQ_CFG[q_rows]:
+                if c is not None:
+                    return c
     for m, c in MQ_CFG[q_rows]:
         if b <= m:
             return c

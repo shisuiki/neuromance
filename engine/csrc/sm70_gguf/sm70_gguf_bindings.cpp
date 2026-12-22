@@ -9,6 +9,7 @@
 torch::Tensor ggml_dequantize(torch::Tensor W, int64_t type, int64_t m,
                               int64_t n,
                               std::optional<at::ScalarType> const& dtype);
+void ggml_dequantize_out(torch::Tensor W, torch::Tensor out, int64_t type);
 torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X,
                                   int64_t type, int64_t row);
 torch::Tensor ggml_mul_mat_a8(torch::Tensor W, torch::Tensor X, int64_t type,
@@ -28,6 +29,10 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "ggml_dequantize(Tensor W, int type, SymInt m, SymInt n, "
       "ScalarType? dtype) -> Tensor");
   ops.impl("ggml_dequantize", torch::kCUDA, &ggml_dequantize);
+
+  ops.def(
+      "ggml_dequantize_out(Tensor W, Tensor(a!) out, int type) -> ()");
+  ops.impl("ggml_dequantize_out", torch::kCUDA, &ggml_dequantize_out);
 
   ops.def(
       "ggml_mul_mat_vec_a8(Tensor W, Tensor X, int type, SymInt row) -> Tensor");

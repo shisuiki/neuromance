@@ -1487,9 +1487,25 @@ class MuseGlimmerMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_mid(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            getattr(self.gate_up_proj, "_volta_q68_scheme", None) == "vq6"
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and x.is_cuda
+            and x.dtype == torch.float16
+        ):
+            return torch.ops.vllm.volta_vq6_gated_linear(
+                x,
+                self.gate_up_proj.vq_q4,
+                self.gate_up_proj.vq_q2,
+                self.gate_up_proj.vq_dm,
+                int(self.gate_up_proj._volta_q68_group_size),
+            )
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        return self.act_fn(gate_up)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.forward_mid(x)
         x, _ = self.down_proj(x)
         return x
 
@@ -1671,6 +1687,56 @@ class MuseGlimmerAttention(nn.Module):
         elif hasattr(self.output_gate_proj, "weight"):
             self.output_gate_proj.weight.data = empty_f16
 
+    def forward_attn_raw(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        qkvg = torch.ops.vllm.volta_vq8_linear(
+            hidden_states,
+            self._fused_qkvg_q8,
+            self._fused_qkvg_d,
+            self._fused_qkvg_gs,
+        )
+        cos_sin = (
+            self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None
+        )
+        use_fused_cache = (
+            self.attn.kv_sharing_target_layer_name is None
+            and not self.attn.attn_backend.forward_includes_kv_cache_update
+        )
+        if use_fused_cache:
+            m = int(qkvg.shape[0])
+            q = torch.empty((m, self.q_size), dtype=torch.float16, device=qkvg.device)
+            k = torch.empty((m, self.kv_size), dtype=torch.float16, device=qkvg.device)
+            torch.ops.vllm.sm70_muse_qk_rope_cache(
+                qkvg,
+                q,
+                k,
+                positions,
+                cos_sin,
+                self.num_heads,
+                self.num_kv_heads,
+                self.qk_norm.variance_epsilon,
+                self.scale_query_by,
+                self.rotary_emb is not None,
+                self.attn.layer_name,
+            )
+        else:
+            q, k = torch.ops.vllm.sm70_muse_qk_rope(
+                qkvg,
+                positions,
+                cos_sin,
+                self.num_heads,
+                self.num_kv_heads,
+                self.qk_norm.variance_epsilon,
+                self.scale_query_by,
+                self.rotary_emb is not None,
+            )
+        v = qkvg[:, self.q_size + self.kv_size : self.q_size + 2 * self.kv_size]
+        attn_output = self.attn(q, k, v, kv_cache_updated=use_fused_cache)
+        return attn_output, qkvg
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1683,27 +1749,7 @@ class MuseGlimmerAttention(nn.Module):
             and hidden_states.dtype == torch.float16
             and self.head_dim == 128
         ):
-            qkvg = torch.ops.vllm.volta_vq8_linear(
-                hidden_states,
-                self._fused_qkvg_q8,
-                self._fused_qkvg_d,
-                self._fused_qkvg_gs,
-            )
-            cos_sin = (
-                self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None
-            )
-            q, k = torch.ops.vllm.sm70_muse_qk_rope(
-                qkvg,
-                positions,
-                cos_sin,
-                self.num_heads,
-                self.num_kv_heads,
-                self.qk_norm.variance_epsilon,
-                self.scale_query_by,
-                self.rotary_emb is not None,
-            )
-            v = qkvg[:, self.q_size + self.kv_size : self.q_size + 2 * self.kv_size]
-            attn_output = self.attn(q, k, v)
+            attn_output, qkvg = self.forward_attn_raw(positions, hidden_states)
             attn_output = torch.ops.vllm.sm70_sigmoid_mul_qkvg(
                 qkvg, attn_output, self.q_size + 2 * self.kv_size
             )
@@ -1919,34 +1965,101 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             )
             for layer_idx in range(self.start_layer, self.end_layer):
                 layer = self.layers[layer_idx]
-                attn_partial = layer.self_attn(
-                    positions=positions, hidden_states=normed
-                )
-                hidden_states, mlp_in = torch.ops.vllm.sm70_tp4_sandwich_h6656(
-                    attn_partial,
-                    hidden_states,
-                    layer.post_attention_layernorm.weight,
-                    layer.pre_feedforward_layernorm.weight,
-                    layer.post_attention_layernorm.variance_epsilon,
-                    layer.pre_feedforward_layernorm.variance_epsilon,
-                    True,
-                )
-                mlp_partial = layer.mlp(mlp_in)
+                attn = layer.self_attn
+                if (
+                    attn._fused_qkvg_scheme == "vq8"
+                    and attn._sm70_muse_ready
+                    and attn.head_dim == 128
+                    and getattr(attn.o_proj, "_volta_q68_scheme", None) == "vq8"
+                    and getattr(attn.o_proj, "bias", None) is None
+                ):
+                    attn_out, qkvg = attn.forward_attn_raw(
+                        positions=positions, hidden_states=normed
+                    )
+                    hidden_states, mlp_in = (
+                        torch.ops.vllm.sm70_muse_oproj_siggate_sandwich(
+                            attn_out,
+                            qkvg,
+                            attn.q_size + 2 * attn.kv_size,
+                            attn.o_proj.vq_q8,
+                            attn.o_proj.vq_d,
+                            int(attn.o_proj._volta_q68_group_size),
+                            hidden_states,
+                            layer.post_attention_layernorm.weight,
+                            layer.pre_feedforward_layernorm.weight,
+                            layer.post_attention_layernorm.variance_epsilon,
+                            layer.pre_feedforward_layernorm.variance_epsilon,
+                        )
+                    )
+                else:
+                    attn_partial = attn(
+                        positions=positions, hidden_states=normed
+                    )
+                    hidden_states, mlp_in = torch.ops.vllm.sm70_tp4_sandwich_h6656(
+                        attn_partial,
+                        hidden_states,
+                        layer.post_attention_layernorm.weight,
+                        layer.pre_feedforward_layernorm.weight,
+                        layer.post_attention_layernorm.variance_epsilon,
+                        layer.pre_feedforward_layernorm.variance_epsilon,
+                        True,
+                    )
                 if layer_idx + 1 < self.end_layer:
                     next_norm = self.layers[layer_idx + 1].input_layernorm
                     next_add_one = True
                 else:
                     next_norm = self.norm
                     next_add_one = False
-                hidden_states, normed = torch.ops.vllm.sm70_tp4_sandwich_h6656(
-                    mlp_partial,
-                    hidden_states,
-                    layer.post_feedforward_layernorm.weight,
-                    next_norm.weight,
-                    layer.post_feedforward_layernorm.variance_epsilon,
-                    next_norm.variance_epsilon,
-                    next_add_one,
-                )
+                mlp = layer.mlp
+                down = mlp.down_proj
+                down_scheme = getattr(down, "_volta_q68_scheme", None)
+                if (
+                    down_scheme in ("vq6", "vq8")
+                    and getattr(down, "bias", None) is None
+                ):
+                    mlp_mid = mlp.forward_mid(mlp_in)
+                    if down_scheme == "vq6":
+                        hidden_states, normed = (
+                            torch.ops.vllm.sm70_muse_down_vq6_sandwich(
+                                mlp_mid,
+                                down.vq_q4,
+                                down.vq_q2,
+                                down.vq_dm,
+                                int(down._volta_q68_group_size),
+                                hidden_states,
+                                layer.post_feedforward_layernorm.weight,
+                                next_norm.weight,
+                                layer.post_feedforward_layernorm.variance_epsilon,
+                                next_norm.variance_epsilon,
+                                next_add_one,
+                            )
+                        )
+                    else:
+                        hidden_states, normed = (
+                            torch.ops.vllm.sm70_muse_down_vq8_sandwich(
+                                mlp_mid,
+                                down.vq_q8,
+                                down.vq_d,
+                                int(down._volta_q68_group_size),
+                                hidden_states,
+                                layer.post_feedforward_layernorm.weight,
+                                next_norm.weight,
+                                layer.post_feedforward_layernorm.variance_epsilon,
+                                next_norm.variance_epsilon,
+                                next_add_one,
+                            )
+                        )
+                else:
+                    mlp_partial = mlp(mlp_in)
+                    hidden_states, normed = torch.ops.vllm.sm70_tp4_sandwich_h6656(
+                        mlp_partial,
+                        hidden_states,
+                        layer.post_feedforward_layernorm.weight,
+                        next_norm.weight,
+                        layer.post_feedforward_layernorm.variance_epsilon,
+                        next_norm.variance_epsilon,
+                        next_add_one,
+                    )
                 self._maybe_add_hidden_state(
                     aux_hidden_states, layer_idx + 1, hidden_states, None
                 )

@@ -25,11 +25,11 @@ _SCRATCH_WS: dict[int, torch.Tensor] = {}
 
 _GEMV_MAX_M = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M", "4"))
 _GEMV_MAX_M_VQ6_MED = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_MED", "3"))
-_GEMV_MAX_M_VQ6_LARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_LARGE", "4"))
-_GEMV_MAX_M_VQ6_XLARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_XLARGE", "6"))
+_GEMV_MAX_M_VQ6_LARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_LARGE", "3"))
+_GEMV_MAX_M_VQ6_XLARGE = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_VQ6_XLARGE", "3"))
 _GEMV_MAX_M_SMALL_N = int(os.environ.get("NEUROMANCE_VQ_GEMV_MAX_M_SMALL_N", "8"))
 _HMMA_MAX_M_VQ8 = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M", "192"))
-_HMMA_MAX_M_VQ6 = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_VQ6", "128"))
+_HMMA_MAX_M_VQ6 = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_VQ6", "192"))
 _HMMA_MAX_M_LM_HEAD = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_LM_HEAD", "160"))
 _HMMA_MAX_M_SMALL_N = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_N", "512"))
 _HMMA_MAX_M_SMALL_K = int(os.environ.get("NEUROMANCE_VQ_HMMA_MAX_M_SMALL_K", "384"))
@@ -65,6 +65,11 @@ def ensure_sm70_vq_loaded(*, force_rebuild: bool = False, verbose: bool = False)
             ],
             extra_cflags=["-O3"],
             extra_ldflags=["-lcublas"],
+            extra_include_paths=[csrc / "sm70_vq"],
+            watch_headers=[
+                csrc / "sm70_vq" / "sm70_tp4_dp_h6656.cuh",
+                csrc / "sm70_vq" / "sm70_vq_fused_ext.cuh",
+            ],
             is_python_module=True,
             force_rebuild=rebuild,
             verbose=verbose,
@@ -133,8 +138,9 @@ def _gemv_limit_vq8(n: int, k: int) -> int:
         return 6
     if n <= 1536 and k >= 4096:
         return 8
-    if n <= 2560 and k >= 4096:
-        return 6
+    if n <= 3072 and k >= 4096:
+        # WK=8 HMMA (31.8 us) beats GEMV (33.9+ us) starting at M=5!
+        return 4
     if n >= 4096 and k <= 2048:
         return 2
     return _GEMV_MAX_M
@@ -289,6 +295,65 @@ def vq8_linear(
     return out2.reshape(*orig_shape[:-1], n)
 
 
+def vq6_gated_linear(
+    x: torch.Tensor,
+    q4: torch.Tensor,
+    q2: torch.Tensor,
+    dm_f16: torch.Tensor,
+    *,
+    group_size: int = 64,
+) -> torch.Tensor:
+    """Fused Volta VQ6 gate_up + SiLU-and-Mul across all M regimes."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1])
+    m, k = int(x2.shape[0]), int(x2.shape[1])
+    n = int(q4.shape[0])
+    i_dim = n // 2
+    if m == 0:
+        return torch.empty((*orig_shape[:-1], i_dim), dtype=x.dtype, device=x.device)
+
+    x_fp16 = x2 if (x2.dtype == torch.float16 and x2.is_contiguous()) else x2.to(torch.float16).contiguous()
+    if not x_fp16.is_cuda or (k % 128) != 0 or (i_dim % 8) != 0:
+        gu = vq6_linear(x_fp16, q4, q2, dm_f16, group_size=group_size)
+        out2 = torch.nn.functional.silu(gu[:, :i_dim].float()) * gu[:, i_dim:].float()
+        return out2.to(x.dtype).reshape(*orig_shape[:-1], i_dim)
+
+    ext = ensure_sm70_vq_loaded()
+    q4c = q4 if q4.is_contiguous() else q4.contiguous()
+    q2c = q2 if q2.is_contiguous() else q2.contiguous()
+    dmc = dm_f16 if dm_f16.is_contiguous() else dm_f16.contiguous()
+    out2 = torch.empty((m, i_dim), dtype=torch.float16, device=x_fp16.device)
+
+    if m <= 3 and k >= 512:
+        # Regime A fused GEMV + SiLU (1 launch, 0 intermediate buffer)
+        ext.vq6_gated_linear(x_fp16, q4c, q2c, dmc, out2, int(group_size), -2)
+    elif 65 <= m <= 128 and n >= 8192:
+        # Regime B2 fused BK=128 2D HMMA + SiLU (1 launch, 360-412 us vs 525-534 us!)
+        gcfg = 3 if m <= 96 else 4
+        ext.vq6_gated_linear(x_fp16, q4c, q2c, dmc, out2, int(group_size), gcfg)
+    elif m <= _hmma_limit_vq6(n, k):
+        # Regime B1 coalesced BK=128 HMMA (full 312/156-CTA occupancy) + native SM70 SiLU
+        gu = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
+        ext.vq6_hmma_gemm(x_fp16, q4c, q2c, dmc, gu, int(group_size), -1)
+        ext.sm70_silu_and_mul(gu, out2)
+    else:
+        # Regime C chunked dequant + cuBLAS + native SM70 SiLU
+        chunk_n = min(n, max(1, _SCRATCH_MAX_ELEMS // k))
+        if chunk_n < n and chunk_n >= 64:
+            chunk_n = (chunk_n // 64) * 64
+        scratch = _get_scratch_ws(x_fp16.device, chunk_n * k)
+        gu = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
+        if scratch is None:
+            ext.vq6_hmma_gemm(x_fp16, q4c, q2c, dmc, gu, int(group_size), -1)
+        else:
+            ext.vq6_prefill_gemm(x_fp16, q4c, q2c, dmc, scratch, gu, int(group_size), int(chunk_n))
+        ext.sm70_silu_and_mul(gu, out2)
+
+    if out2.dtype != x.dtype:
+        out2 = out2.to(x.dtype)
+    return out2.reshape(*orig_shape[:-1], i_dim)
+
+
 def vq6_linear(
     x: torch.Tensor,
     q4: torch.Tensor,
@@ -340,6 +405,65 @@ def vq6_linear(
     if bias is not None:
         out2.add_(bias)
     return out2.reshape(*orig_shape[:-1], n)
+
+
+def vq6_gated_linear(
+    x: torch.Tensor,
+    q4: torch.Tensor,
+    q2: torch.Tensor,
+    dm_f16: torch.Tensor,
+    *,
+    group_size: int = 64,
+) -> torch.Tensor:
+    """Fused Volta VQ6 gate_up + SiLU-and-Mul across all M regimes."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1])
+    m, k = int(x2.shape[0]), int(x2.shape[1])
+    n = int(q4.shape[0])
+    i_dim = n // 2
+    if m == 0:
+        return torch.empty((*orig_shape[:-1], i_dim), dtype=x.dtype, device=x.device)
+
+    x_fp16 = x2 if (x2.dtype == torch.float16 and x2.is_contiguous()) else x2.to(torch.float16).contiguous()
+    if not x_fp16.is_cuda or (k % 128) != 0 or (i_dim % 8) != 0:
+        gu = vq6_linear(x_fp16, q4, q2, dm_f16, group_size=group_size)
+        out2 = torch.nn.functional.silu(gu[:, :i_dim].float()) * gu[:, i_dim:].float()
+        return out2.to(x.dtype).reshape(*orig_shape[:-1], i_dim)
+
+    ext = ensure_sm70_vq_loaded()
+    q4c = q4 if q4.is_contiguous() else q4.contiguous()
+    q2c = q2 if q2.is_contiguous() else q2.contiguous()
+    dmc = dm_f16 if dm_f16.is_contiguous() else dm_f16.contiguous()
+    out2 = torch.empty((m, i_dim), dtype=torch.float16, device=x_fp16.device)
+
+    if m <= 3 and k >= 512:
+        # Regime A fused GEMV + SiLU (1 launch, 0 intermediate buffer)
+        ext.vq6_gated_linear(x_fp16, q4c, q2c, dmc, out2, int(group_size), -2)
+    elif 65 <= m <= 128 and n >= 8192:
+        # Regime B2 fused BK=128 2D HMMA + SiLU (1 launch, 360-412 us vs 525-534 us!)
+        gcfg = 3 if m <= 96 else 4
+        ext.vq6_gated_linear(x_fp16, q4c, q2c, dmc, out2, int(group_size), gcfg)
+    elif m <= _hmma_limit_vq6(n, k):
+        # Regime B1 coalesced BK=128 HMMA (full 312/156-CTA occupancy) + native SM70 SiLU
+        gu = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
+        ext.vq6_hmma_gemm(x_fp16, q4c, q2c, dmc, gu, int(group_size), -1)
+        ext.sm70_silu_and_mul(gu, out2)
+    else:
+        # Regime C chunked dequant + cuBLAS + native SM70 SiLU
+        chunk_n = min(n, max(1, _SCRATCH_MAX_ELEMS // k))
+        if chunk_n < n and chunk_n >= 64:
+            chunk_n = (chunk_n // 64) * 64
+        scratch = _get_scratch_ws(x_fp16.device, chunk_n * k)
+        gu = torch.empty((m, n), dtype=torch.float16, device=x_fp16.device)
+        if scratch is None:
+            ext.vq6_hmma_gemm(x_fp16, q4c, q2c, dmc, gu, int(group_size), -1)
+        else:
+            ext.vq6_prefill_gemm(x_fp16, q4c, q2c, dmc, scratch, gu, int(group_size), int(chunk_n))
+        ext.sm70_silu_and_mul(gu, out2)
+
+    if out2.dtype != x.dtype:
+        out2 = out2.to(x.dtype)
+    return out2.reshape(*orig_shape[:-1], i_dim)
 
 
 def vq8_embedding(

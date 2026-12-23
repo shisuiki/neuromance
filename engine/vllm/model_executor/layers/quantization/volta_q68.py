@@ -59,6 +59,7 @@ from vllm.platforms.sm70_vq import (
     preallocate_vq_scratch,
     vq6_dequant_to_fp16,
     vq6_embedding,
+    vq6_gated_linear,
     vq6_linear,
     vq8_dequant_to_fp16,
     vq8_embedding,
@@ -133,6 +134,34 @@ direct_register_custom_op(
     op_name="volta_vq6_linear",
     op_func=_volta_vq6_linear_impl,
     fake_impl=_volta_vq6_linear_fake,
+)
+
+
+def _volta_vq6_gated_linear_impl(
+    x: torch.Tensor,
+    vq_q4: torch.Tensor,
+    vq_q2: torch.Tensor,
+    vq_dm: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    return vq6_gated_linear(x, vq_q4, vq_q2, vq_dm, group_size=group_size)
+
+
+def _volta_vq6_gated_linear_fake(
+    x: torch.Tensor,
+    vq_q4: torch.Tensor,
+    vq_q2: torch.Tensor,
+    vq_dm: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    del vq_q2, vq_dm, group_size
+    return x.new_empty((*x.shape[:-1], int(vq_q4.shape[0]) // 2))
+
+
+direct_register_custom_op(
+    op_name="volta_vq6_gated_linear",
+    op_func=_volta_vq6_gated_linear_impl,
+    fake_impl=_volta_vq6_gated_linear_fake,
 )
 
 

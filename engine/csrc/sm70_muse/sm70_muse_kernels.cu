@@ -126,6 +126,8 @@ __device__ __forceinline__ float hw16_max(float v) {
   return v;
 }
 
+#include "sm70_attn_mq_d128.cuh"
+
 // ===========================================================================
 // 1. Unified Split-K Grouped Multi-Query Paged Attention (D = 128)
 //    - FP8 E4M3FN or FP16 paged KV cache (arbitrary strided 4D/5D views)
@@ -505,6 +507,45 @@ void sm70_grouped_attn_d128_op(
   const int64_t kb_s0 = k_cache.stride(0);
   const int64_t kb_s1 = k_cache.stride(1);
   const int64_t kb_s2 = k_cache.stride(2);
+
+  // Fast Volta Tensor-Core HMMA.884 FP8 E4M3FN attention (ported from Q27B attn_mq.cu)!
+  if (is_fp8 && block_size >= 16) {
+    const float sl2 = static_cast<float>(softmax_scale * k_scale * 256.0 * attnmq128::kLog2E);
+    const float vsc_mq = static_cast<float>(v_scale * 256.0);
+    const uint8_t* Kpu = reinterpret_cast<const uint8_t*>(Kp);
+    const uint8_t* Vpu = reinterpret_cast<const uint8_t*>(Vp);
+    auto launch_mq = [&](auto causal_tag) {
+      constexpr bool C = decltype(causal_tag)::value;
+      if (Q_TOT <= 8) {
+        dim3 grid(splits, 1, num_reqs * num_kv_heads);
+        attnmq128::k_sm70_attn_mq_fp8_d128<1, C><<<grid, attnmq128::NT, 0, st>>>(
+            Qp, Kpu, Vpu, block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(),
+            Op, POp, PMp, PLp, num_reqs, (int)q_per_req, num_q_heads, num_kv_heads, G,
+            block_size, max_blocks, splits, (int)window_left, kb_s0, kb_s1, kb_s2, sl2, vsc_mq);
+      } else if (Q_TOT <= 16) {
+        dim3 grid(splits, 1, num_reqs * num_kv_heads);
+        attnmq128::k_sm70_attn_mq_fp8_d128<2, C><<<grid, attnmq128::NT, 0, st>>>(
+            Qp, Kpu, Vpu, block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(),
+            Op, POp, PMp, PLp, num_reqs, (int)q_per_req, num_q_heads, num_kv_heads, G,
+            block_size, max_blocks, splits, (int)window_left, kb_s0, kb_s1, kb_s2, sl2, vsc_mq);
+      } else {
+        const int n_qtiles = (Q_TOT + 31) / 32;
+        dim3 grid(splits, n_qtiles, num_reqs * num_kv_heads);
+        attnmq128::k_sm70_attn_mq_fp8_d128<4, C><<<grid, attnmq128::NT, 0, st>>>(
+            Qp, Kpu, Vpu, block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(),
+            Op, POp, PMp, PLp, num_reqs, (int)q_per_req, num_q_heads, num_kv_heads, G,
+            block_size, max_blocks, splits, (int)window_left, kb_s0, kb_s1, kb_s2, sl2, vsc_mq);
+      }
+    };
+    if (causal) launch_mq(std::true_type{});
+    else launch_mq(std::false_type{});
+
+    if (splits > 1) {
+      k_sm70_splitk_reduce_d128<<<static_cast<unsigned>(total_rh), 128, 0, st>>>(
+          POp, PMp, PLp, Op, splits);
+    }
+    return;
+  }
 
   auto launch = [&](auto fp8_tag, auto causal_tag) {
     constexpr bool F = decltype(fp8_tag)::value;
@@ -1073,6 +1114,191 @@ bool tp4_sandwich_init_op(int rank, const std::vector<std::string>& peer_handles
 
 bool tp4_sandwich_is_ready_op() { return g_sw_ready; }
 
+#include "sm70_tp4_arn_h6656.cuh"
+
+std::vector<int64_t> tp4_dp_args_op() {
+  TORCH_CHECK(g_sw_ready, "tp4_dp_args: sm70_tp4_sandwich not initialized");
+  return {
+      static_cast<int64_t>(g_sw_ctx.peers[0]),
+      static_cast<int64_t>(g_sw_ctx.peers[1]),
+      static_cast<int64_t>(g_sw_ctx.peers[2]),
+      static_cast<int64_t>(g_sw_ctx.peers[3]),
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(g_sw_ctx.state)),
+      static_cast<int64_t>(g_sw_ctx.rank),
+  };
+}
+
+void sm70_tp4_dp_sandwich_h6656_op(
+    const torch::Tensor& res_in,
+    const torch::Tensor& w_post,
+    const torch::Tensor& w_pre,
+    torch::Tensor& res_out,
+    torch::Tensor& norm_out,
+    double eps_post,
+    double eps_pre,
+    bool pre_add_one) {
+  TORCH_CHECK(g_sw_ready, "sm70_tp4_dp_sandwich_h6656 not initialized");
+  TORCH_CHECK(res_in.is_cuda() && res_in.dtype() == torch::kFloat16 && res_in.is_contiguous());
+  TORCH_CHECK(res_out.is_cuda() && res_out.dtype() == torch::kFloat16 && res_out.is_contiguous());
+  TORCH_CHECK(norm_out.is_cuda() && norm_out.dtype() == torch::kFloat16 && norm_out.is_contiguous());
+  const int M = static_cast<int>(res_in.numel() / sm70dp6656::kHidden);
+  TORCH_CHECK(M > 0 && M <= sm70dp6656::kMaxM && res_in.numel() == M * sm70dp6656::kHidden);
+
+  const at::cuda::OptionalCUDAGuard guard(res_in.device());
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  sm70dp6656::DpArgs dp = {
+      {g_sw_ctx.peers[0], g_sw_ctx.peers[1], g_sw_ctx.peers[2], g_sw_ctx.peers[3]},
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_sw_ctx.state)),
+      g_sw_ctx.rank};
+  const __half* Rp = reinterpret_cast<const __half*>(res_in.data_ptr<at::Half>());
+  __half* ROp = reinterpret_cast<__half*>(res_out.data_ptr<at::Half>());
+  __half* NOp = reinterpret_cast<__half*>(norm_out.data_ptr<at::Half>());
+  const float ep1 = static_cast<float>(eps_post);
+  const float ep2 = static_cast<float>(eps_pre);
+  const bool post_f32 = (w_post.dtype() == torch::kFloat32);
+  const bool pre_f32 = (w_pre.dtype() == torch::kFloat32);
+
+#define LAUNCH_DP_SW(WPOST_T, WPRE_T, ADD1) \
+  k_sm70_tp4_dp_sandwich_h6656<WPOST_T, WPRE_T, ADD1><<<M, sm70dp6656::kNV, 0, st>>>( \
+      dp, Rp, reinterpret_cast<const WPOST_T*>(w_post.data_ptr()), \
+      reinterpret_cast<const WPRE_T*>(w_pre.data_ptr()), ROp, NOp, ep1, ep2, M)
+
+  if (post_f32 && pre_f32) {
+    if (pre_add_one) LAUNCH_DP_SW(float, float, true);
+    else             LAUNCH_DP_SW(float, float, false);
+  } else if (!post_f32 && pre_f32) {
+    if (pre_add_one) LAUNCH_DP_SW(__half, float, true);
+    else             LAUNCH_DP_SW(__half, float, false);
+  } else if (post_f32 && !pre_f32) {
+    if (pre_add_one) LAUNCH_DP_SW(float, __half, true);
+    else             LAUNCH_DP_SW(float, __half, false);
+  } else {
+    if (pre_add_one) LAUNCH_DP_SW(__half, __half, true);
+    else             LAUNCH_DP_SW(__half, __half, false);
+  }
+#undef LAUNCH_DP_SW
+}
+
+py::bytes tp4_arn_alloc_handle_op(int device_idx) {
+  const at::cuda::CUDAGuard guard(device_idx);
+  if (arn6656::g_local_buf == nullptr) {
+    TORCH_CHECK(cudaMalloc(&arn6656::g_local_buf, arn6656::BUF_BYTES) == cudaSuccess,
+                "cudaMalloc failed for arn6656 IPC buffer");
+    TORCH_CHECK(cudaMemset(arn6656::g_local_buf, 0, arn6656::BUF_BYTES) == cudaSuccess);
+  }
+  if (arn6656::g_dev_state == nullptr) {
+    TORCH_CHECK(cudaMalloc(&arn6656::g_dev_state, sizeof(arn6656::DevState)) == cudaSuccess);
+    const arn6656::DevState init_st{1ull, 0u};
+    TORCH_CHECK(cudaMemcpy(arn6656::g_dev_state, &init_st, sizeof(arn6656::DevState), cudaMemcpyHostToDevice) == cudaSuccess);
+  }
+  cudaIpcMemHandle_t handle;
+  TORCH_CHECK(cudaIpcGetMemHandle(&handle, arn6656::g_local_buf) == cudaSuccess,
+              "cudaIpcGetMemHandle failed for arn6656");
+  return py::bytes(reinterpret_cast<const char*>(&handle), sizeof(handle));
+}
+
+bool tp4_arn_init_op(int rank, const std::vector<std::string>& peer_handles, int device_idx) {
+  TORCH_CHECK(rank >= 0 && rank < arn6656::NRK && peer_handles.size() == arn6656::NRK);
+  const at::cuda::CUDAGuard guard(device_idx);
+  TORCH_CHECK(arn6656::g_local_buf != nullptr && arn6656::g_dev_state != nullptr);
+  arn6656::g_comm.rank = rank;
+  for (int p = 0; p < arn6656::NRK; ++p) {
+    if (p == rank) {
+      arn6656::g_comm.base[p] = reinterpret_cast<char*>(arn6656::g_local_buf);
+    } else {
+      TORCH_CHECK(peer_handles[p].size() == sizeof(cudaIpcMemHandle_t));
+      cudaIpcMemHandle_t h;
+      std::memcpy(&h, peer_handles[p].data(), sizeof(h));
+      void* ptr = nullptr;
+      cudaError_t err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
+      if (err != cudaSuccess) {
+        cudaGetLastError();
+        arn6656::g_ready = false;
+        return false;
+      }
+      arn6656::g_comm.base[p] = reinterpret_cast<char*>(ptr);
+    }
+  }
+  // Verify occupancy guarantees >= 80 co-resident CTAs on this GPU!
+  int num_sms = 0, occ = 0;
+  cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_idx);
+  cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &occ, arn6656::k_arn_sandwich_h6656<__half, __half, true>, arn6656::NV, 0);
+  if (occ * num_sms < 80) {
+    arn6656::g_ready = false;
+    return false;
+  }
+  arn6656::g_ready = true;
+  return true;
+}
+
+bool tp4_arn_is_ready_op() { return arn6656::g_ready; }
+
+void sm70_tp4_arn_sandwich_h6656_op(
+    const torch::Tensor& partial,
+    const torch::Tensor& res_in,
+    const torch::Tensor& w_post,
+    const torch::Tensor& w_pre,
+    torch::Tensor& res_out,
+    torch::Tensor& norm_out,
+    double eps_post,
+    double eps_pre,
+    bool pre_add_one,
+    int64_t cfg) {
+  TORCH_CHECK(arn6656::g_ready, "sm70_tp4_arn_sandwich_h6656 not initialized");
+  TORCH_CHECK(partial.is_cuda() && partial.dtype() == torch::kFloat16 && partial.is_contiguous());
+  TORCH_CHECK(res_in.is_cuda() && res_in.dtype() == torch::kFloat16 && res_in.is_contiguous());
+  TORCH_CHECK(res_out.is_cuda() && res_out.dtype() == torch::kFloat16 && res_out.is_contiguous());
+  TORCH_CHECK(norm_out.is_cuda() && norm_out.dtype() == torch::kFloat16 && norm_out.is_contiguous());
+  const int M_tot = static_cast<int>(partial.numel() / arn6656::H);
+  TORCH_CHECK(M_tot >= 4 && partial.numel() == static_cast<int64_t>(M_tot) * arn6656::H);
+
+  const at::cuda::OptionalCUDAGuard guard(partial.device());
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const __half* Pp_base = reinterpret_cast<const __half*>(partial.data_ptr<at::Half>());
+  const __half* Rp_base = reinterpret_cast<const __half*>(res_in.data_ptr<at::Half>());
+  __half* ROp_base = reinterpret_cast<__half*>(res_out.data_ptr<at::Half>());
+  __half* NOp_base = reinterpret_cast<__half*>(norm_out.data_ptr<at::Half>());
+  const bool post_f32 = (w_post.dtype() == torch::kFloat32);
+  const bool pre_f32 = (w_pre.dtype() == torch::kFloat32);
+
+  for (int m0 = 0; m0 < M_tot; m0 += arn6656::MAXM) {
+    int mc = std::min(arn6656::MAXM, M_tot - m0);
+    // Avoid tail < 4 rows by balancing final two chunks when M_tot > MAXM.
+    if (M_tot - (m0 + mc) > 0 && M_tot - (m0 + mc) < 4) {
+      mc -= 4;
+    }
+    const int sel_cfg = (cfg < 0) ? arn6656::auto_cfg(mc) : static_cast<int>(cfg);
+    arn6656::Args a{};
+    a.c = arn6656::g_comm;
+    a.dev_state = arn6656::g_dev_state;
+    a.x = Pp_base + static_cast<size_t>(m0) * arn6656::H;
+    a.res_in = Rp_base + static_cast<size_t>(m0) * arn6656::H;
+    a.w_post = w_post.data_ptr();
+    a.w_pre = w_pre.data_ptr();
+    a.res_out = ROp_base + static_cast<size_t>(m0) * arn6656::H;
+    a.norm_out = NOp_base + static_cast<size_t>(m0) * arn6656::H;
+    a.eps_post = static_cast<float>(eps_post);
+    a.eps_pre = static_cast<float>(eps_pre);
+    arn6656::fill_geometry(a, mc, sel_cfg);
+    const int grid = a.GP + a.GR + a.GA;
+
+    if (post_f32 && pre_f32) {
+      if (pre_add_one) arn6656::k_arn_sandwich_h6656<float, float, true><<<grid, arn6656::NV, 0, st>>>(a);
+      else             arn6656::k_arn_sandwich_h6656<float, float, false><<<grid, arn6656::NV, 0, st>>>(a);
+    } else if (!post_f32 && pre_f32) {
+      if (pre_add_one) arn6656::k_arn_sandwich_h6656<__half, float, true><<<grid, arn6656::NV, 0, st>>>(a);
+      else             arn6656::k_arn_sandwich_h6656<__half, float, false><<<grid, arn6656::NV, 0, st>>>(a);
+    } else if (post_f32 && !pre_f32) {
+      if (pre_add_one) arn6656::k_arn_sandwich_h6656<float, __half, true><<<grid, arn6656::NV, 0, st>>>(a);
+      else             arn6656::k_arn_sandwich_h6656<float, __half, false><<<grid, arn6656::NV, 0, st>>>(a);
+    } else {
+      if (pre_add_one) arn6656::k_arn_sandwich_h6656<__half, __half, true><<<grid, arn6656::NV, 0, st>>>(a);
+      else             arn6656::k_arn_sandwich_h6656<__half, __half, false><<<grid, arn6656::NV, 0, st>>>(a);
+    }
+  }
+}
+
 void sm70_tp4_sandwich_h6656_op(
     const torch::Tensor& partial,
     const torch::Tensor& res_in,
@@ -1289,6 +1515,191 @@ void sm70_muse_qk_rope_op(
         qkvg_p, pos_i64.data_ptr<int64_t>(), reinterpret_cast<const __half*>(cs.data_ptr<at::Half>()),
         qp, kp, qkvg.stride(0), (int)num_q_heads, (int)num_kv_heads, (float)eps, (float)scale_query_by);
   }
+}
+
+// ===========================================================================
+// 4B. Fused Weightless QK-Norm + Pre-Scale + Optional NEOX RoPE + Paged KV Scatter!
+//     Eliminates 52 reshape_and_cache_flash launches (+ volta-forever emulation)
+//     and 52 K/V HBM round-trips per forward pass!
+// ===========================================================================
+template <bool kUseRope, typename RopeT, bool kIsFp8>
+__global__ void __launch_bounds__(128, 4)
+k_sm70_muse_qk_rope_cache_d128(
+    const __half* __restrict__ qkvg,         // [M, stride_row]
+    const int64_t* __restrict__ pos,         // [M]
+    const RopeT* __restrict__ cos_sin,       // [max_pos, 128]
+    __half* __restrict__ q_out,              // [M, num_q_heads * 128]
+    __half* __restrict__ k_out,              // [M, num_kv_heads * 128]
+    const int64_t* __restrict__ slots,       // [num_slots]
+    int64_t num_slots,
+    void* __restrict__ k_cache,              // [num_blocks, block_size, num_kv_heads, 128]
+    void* __restrict__ v_cache,              // [num_blocks, block_size, num_kv_heads, 128]
+    const float* __restrict__ k_scale_ptr,   // [1] device scalar (used when kIsFp8)
+    const float* __restrict__ v_scale_ptr,   // [1] device scalar (used when kIsFp8)
+    int block_size,
+    int64_t kb_s0,
+    int64_t kb_s1,
+    int64_t kb_s2,
+    int64_t stride_row,
+    int num_q_heads,
+    int num_kv_heads,
+    float eps,
+    float scale_query_by) {
+  __shared__ float s_x[128];
+  __shared__ float sm[4];
+
+  const int m = blockIdx.x;
+  const int h = blockIdx.y;  // 0 .. num_q_heads + 2*num_kv_heads - 1
+  const int d = threadIdx.x; // 0 .. 127
+
+  // Value-cache direct scatter (no norm/RoPE needed for V!)
+  if (h >= num_q_heads + num_kv_heads) {
+    if (m >= num_slots) return;
+    const int64_t slot = slots[m];
+    if (slot < 0) return;
+    const int vh = h - num_q_heads - num_kv_heads;
+    const int v_col = (num_q_heads + num_kv_heads + vh) * 128 + d;
+    const __half v_h = qkvg[static_cast<int64_t>(m) * stride_row + v_col];
+    const int64_t blk = slot / block_size;
+    const int64_t off = slot - blk * block_size;
+    const int64_t dst_idx = blk * kb_s0 + off * kb_s1 + static_cast<int64_t>(vh) * kb_s2 + d;
+    if constexpr (kIsFp8) {
+      const float vs = __ldg(v_scale_ptr);
+      const float inv_vs = (vs != 0.0f) ? (1.0f / vs) : 1.0f;
+      reinterpret_cast<uint8_t*>(v_cache)[dst_idx] = f32_to_e4m3fn(__half2float(v_h) * inv_vs);
+    } else {
+      reinterpret_cast<__half*>(v_cache)[dst_idx] = v_h;
+    }
+    return;
+  }
+
+  const bool is_q = (h < num_q_heads);
+  const int col = h * 128 + d;
+  const float x = __half2float(qkvg[static_cast<int64_t>(m) * stride_row + col]);
+  float ss = x * x;
+  const int lane = d & 31;
+  const int warp = d >> 5;
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  if (lane == 0) sm[warp] = ss;
+  __syncthreads();
+  const float tot = sm[0] + sm[1] + sm[2] + sm[3];
+  const float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+  float val = x * inv;
+  if (is_q) val *= scale_query_by;
+
+  if constexpr (kUseRope) {
+    const float val_h = __half2float(__float2half_rn(val));
+    s_x[d] = val_h;
+    __syncthreads();
+    const int64_t p = pos[m];
+    const int half_d = d & 63;
+    float c, s;
+    if constexpr (std::is_same_v<RopeT, float>) {
+      c = __ldg(cos_sin + p * 128 + half_d);
+      s = __ldg(cos_sin + p * 128 + 64 + half_d);
+    } else {
+      c = __half2float(__ldg(cos_sin + p * 128 + half_d));
+      s = __half2float(__ldg(cos_sin + p * 128 + 64 + half_d));
+    }
+    const float partner = s_x[d ^ 64];
+    val = (d < 64) ? (val_h * c - partner * s) : (val_h * c + partner * s);
+  }
+
+  const __half out_h = __float2half_rn(val);
+  if (is_q) {
+    q_out[static_cast<int64_t>(m) * (num_q_heads * 128) + h * 128 + d] = out_h;
+  } else {
+    const int kh = h - num_q_heads;
+    k_out[static_cast<int64_t>(m) * (num_kv_heads * 128) + kh * 128 + d] = out_h;
+    if (m < num_slots) {
+      const int64_t slot = slots[m];
+      if (slot >= 0) {
+        const int64_t blk = slot / block_size;
+        const int64_t off = slot - blk * block_size;
+        const int64_t dst_idx = blk * kb_s0 + off * kb_s1 + static_cast<int64_t>(kh) * kb_s2 + d;
+        if constexpr (kIsFp8) {
+          const float ks = __ldg(k_scale_ptr);
+          const float inv_ks = (ks != 0.0f) ? (1.0f / ks) : 1.0f;
+          reinterpret_cast<uint8_t*>(k_cache)[dst_idx] = f32_to_e4m3fn(__half2float(out_h) * inv_ks);
+        } else {
+          reinterpret_cast<__half*>(k_cache)[dst_idx] = out_h;
+        }
+      }
+    }
+  }
+}
+
+void sm70_muse_qk_rope_cache_op(
+    const torch::Tensor& qkvg,
+    const torch::Tensor& positions,
+    const c10::optional<torch::Tensor>& cos_sin_opt,
+    torch::Tensor& q_out,
+    torch::Tensor& k_out,
+    const torch::Tensor& slots,
+    torch::Tensor& k_cache,
+    torch::Tensor& v_cache,
+    const torch::Tensor& k_scale,
+    const torch::Tensor& v_scale,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    double eps,
+    double scale_query_by,
+    bool use_rope,
+    bool is_fp8) {
+  TORCH_CHECK(qkvg.is_cuda() && qkvg.dtype() == torch::kFloat16 && qkvg.dim() == 2);
+  const int64_t M = qkvg.size(0);
+  if (M == 0) return;
+
+  const at::cuda::OptionalCUDAGuard guard(qkvg.device());
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const __half* qkvg_p = reinterpret_cast<const __half*>(qkvg.data_ptr<at::Half>());
+  __half* qp = reinterpret_cast<__half*>(q_out.data_ptr<at::Half>());
+  __half* kp = reinterpret_cast<__half*>(k_out.data_ptr<at::Half>());
+  const torch::Tensor sm_i64 =
+      (slots.dtype() == torch::kInt64) ? slots.contiguous() : slots.to(torch::kInt64).contiguous();
+  const int block_size = static_cast<int>(k_cache.size(1));
+  const int64_t kb_s0 = k_cache.stride(0);
+  const int64_t kb_s1 = k_cache.stride(1);
+  const int64_t kb_s2 = k_cache.stride(2);
+  const float* ks_p = is_fp8 ? k_scale.data_ptr<float>() : nullptr;
+  const float* vs_p = is_fp8 ? v_scale.data_ptr<float>() : nullptr;
+  dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(num_q_heads + 2 * num_kv_heads));
+
+  auto launch = [&](auto fp8_tag) {
+    constexpr bool F = decltype(fp8_tag)::value;
+    if (!use_rope) {
+      k_sm70_muse_qk_rope_cache_d128<false, float, F><<<grid, 128, 0, st>>>(
+          qkvg_p, nullptr, nullptr, qp, kp, sm_i64.data_ptr<int64_t>(), sm_i64.numel(),
+          k_cache.data_ptr(), v_cache.data_ptr(), ks_p, vs_p,
+          block_size, kb_s0, kb_s1, kb_s2, qkvg.stride(0),
+          (int)num_q_heads, (int)num_kv_heads, (float)eps, (float)scale_query_by);
+      return;
+    }
+    TORCH_CHECK(cos_sin_opt.has_value() && cos_sin_opt->defined());
+    const torch::Tensor& cs = *cos_sin_opt;
+    const torch::Tensor pos_i64 =
+        (positions.dtype() == torch::kInt64) ? positions.contiguous() : positions.to(torch::kInt64).contiguous();
+    if (cs.dtype() == torch::kFloat32) {
+      k_sm70_muse_qk_rope_cache_d128<true, float, F><<<grid, 128, 0, st>>>(
+          qkvg_p, pos_i64.data_ptr<int64_t>(), cs.data_ptr<float>(), qp, kp,
+          sm_i64.data_ptr<int64_t>(), sm_i64.numel(),
+          k_cache.data_ptr(), v_cache.data_ptr(), ks_p, vs_p,
+          block_size, kb_s0, kb_s1, kb_s2, qkvg.stride(0),
+          (int)num_q_heads, (int)num_kv_heads, (float)eps, (float)scale_query_by);
+    } else {
+      TORCH_CHECK(cs.dtype() == torch::kFloat16);
+      k_sm70_muse_qk_rope_cache_d128<true, __half, F><<<grid, 128, 0, st>>>(
+          qkvg_p, pos_i64.data_ptr<int64_t>(),
+          reinterpret_cast<const __half*>(cs.data_ptr<at::Half>()), qp, kp,
+          sm_i64.data_ptr<int64_t>(), sm_i64.numel(),
+          k_cache.data_ptr(), v_cache.data_ptr(), ks_p, vs_p,
+          block_size, kb_s0, kb_s1, kb_s2, qkvg.stride(0),
+          (int)num_q_heads, (int)num_kv_heads, (float)eps, (float)scale_query_by);
+    }
+  };
+  if (is_fp8) launch(std::true_type{});
+  else launch(std::false_type{});
 }
 
 // ===========================================================================
@@ -1512,12 +1923,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Open peer IPC handles for H=6656 TP4 DirectPush Sandwich Norm");
   m.def("tp4_sandwich_is_ready", &tp4_sandwich_is_ready_op,
         "Return whether H=6656 TP4 DirectPush Sandwich Norm is ready");
+  m.def("tp4_dp_args", &tp4_dp_args_op,
+        "Return [p0, p1, p2, p3, state_ptr, rank] for H=6656 TP4 producer DirectPush");
+  m.def("sm70_tp4_dp_sandwich_h6656", &sm70_tp4_dp_sandwich_h6656_op,
+        "1-hop TP4 DirectPush consumer + Gemma2 Sandwich Norm (H=6656, M<=64)");
+  m.def("tp4_arn_alloc_handle", &tp4_arn_alloc_handle_op,
+        "Allocate 52 MiB IPC pool for 80-SM persistent H=6656 TP4 ARN Sandwich Norm");
+  m.def("tp4_arn_init", &tp4_arn_init_op,
+        "Open peer IPC handles for 80-SM persistent H=6656 TP4 ARN Sandwich Norm");
+  m.def("tp4_arn_is_ready", &tp4_arn_is_ready_op,
+        "Return whether 80-SM persistent H=6656 TP4 ARN is ready");
+  m.def("sm70_tp4_arn_sandwich_h6656", &sm70_tp4_arn_sandwich_h6656_op,
+        "80-SM persistent role-split TP4 ARN + Gemma2 Sandwich Norm (H=6656, M=4..inf)",
+        py::arg("partial"), py::arg("res_in"), py::arg("w_post"), py::arg("w_pre"),
+        py::arg("res_out"), py::arg("norm_out"), py::arg("eps_post"), py::arg("eps_pre"),
+        py::arg("pre_add_one"), py::arg("cfg") = -1);
   m.def("sm70_tp4_sandwich_h6656", &sm70_tp4_sandwich_h6656_op,
         "Fused TP4 NVLink P2P All-Reduce + post_norm(1+w) + res_add + pre_norm (H=6656, M<=64)");
   m.def("sm70_local_sandwich_h6656", &sm70_local_sandwich_h6656_op,
         "Fused local post_norm(1+w) + res_add + pre_norm (H=6656, any M)");
   m.def("sm70_muse_qk_rope", &sm70_muse_qk_rope_op,
         "Fused weightless FP32 QK-RMSNorm + scale_query_by + optional NEOX RoPE from qkvg");
+  m.def("sm70_muse_qk_rope_cache", &sm70_muse_qk_rope_cache_op,
+        "Fused QK-RMSNorm + scale_query_by + optional NEOX RoPE + FP8/FP16 paged KV scatter");
   m.def("sm70_sigmoid_mul_qkvg", &sm70_sigmoid_mul_qkvg_op,
         "Fused sigmoid(gate) * attn_output reading gate directly from qkvg");
   m.def("sm70_dflash_context_kv_insert", &sm70_dflash_context_kv_insert_op,

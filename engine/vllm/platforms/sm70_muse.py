@@ -24,9 +24,11 @@ _FAILED = False
 _SPLITK_MAX_RH_SPLITS = 32768
 _SPLITK_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-# Lazy TP4 IPC initialization guard.
+# Lazy TP4 IPC initialization guards (6.5 MiB DirectPush + 52 MiB 80-SM ARN).
 _TP4_INIT_ATTEMPTED = False
 _TP4_READY = False
+_TP4_DP_ARGS: tuple[int, int, int, int, int, int] | None = None
+_TP4_ARN_READY = False
 
 
 def is_sm70_muse_enabled() -> bool:
@@ -67,8 +69,13 @@ def ensure_sm70_muse_loaded(*, force_rebuild: bool = False, verbose: bool = Fals
                     "--use_fast_math",
                 ],
                 extra_cflags=["-O3"],
-                extra_include_paths=[csrc],
-                watch_headers=[csrc / "sm70_volta_check.h"],
+                extra_include_paths=[csrc, csrc / "sm70_muse", csrc / "sm70_vq"],
+                watch_headers=[
+                    csrc / "sm70_volta_check.h",
+                    csrc / "sm70_vq" / "sm70_tp4_dp_h6656.cuh",
+                    csrc / "sm70_muse" / "sm70_tp4_arn_h6656.cuh",
+                    csrc / "sm70_muse" / "sm70_attn_mq_d128.cuh",
+                ],
                 is_python_module=True,
                 force_rebuild=rebuild,
                 verbose=verbose,
@@ -111,14 +118,13 @@ def choose_splitk(
     if total_rh <= 0:
         return 1
     max_by_ws = max(1, _SPLITK_MAX_RH_SPLITS // total_rh)
-    # Target ~80-128 CTAs across (splits * q_tiles * num_reqs * num_kv_heads).
+    # Target ~160 CTAs for 64-thread HMMA FP8 attention (2 CTAs/SM on 80 V100 SMs).
     g = max(1, num_q_heads // max(1, num_kv_heads))
     q_tot = q_per_req * g
-    q_tiles = 1 if q_tot <= 32 else (q_tot + 63) // 64
+    q_tiles = 1 if q_tot <= 32 else (q_tot + 31) // 32
     base_ctas = max(1, num_reqs * num_kv_heads * q_tiles)
-    target_splits = (80 + base_ctas - 1) // base_ctas
-    # Cap splits for short sliding windows (W=2048 -> up to 32 splits of 64 tokens
-    # so B=1 SWA saturates 64/80 V100 SMs instead of 32/80).
+    target_splits = (160 + base_ctas - 1) // base_ctas
+    # Cap splits for short sliding windows (W=2048 -> up to 32 splits of 64 tokens).
     if 0 <= window_left <= 2048:
         eff_len = window_left + q_per_req
         if max_seq_len_hint is not None and max_seq_len_hint > 0:
@@ -126,7 +132,7 @@ def choose_splitk(
         max_useful = max(1, (eff_len + 63) // 64)
         target_splits = min(target_splits, max_useful, 32)
     elif max_seq_len_hint is not None and max_seq_len_hint > 0:
-        max_useful = max(1, (max_seq_len_hint + 255) // 256)
+        max_useful = max(1, (max_seq_len_hint + 127) // 128)
         target_splits = min(target_splits, max_useful)
     return max(1, min(target_splits, max_by_ws, 64))
 
@@ -197,8 +203,8 @@ def sm70_grouped_attn_d128(
 
 
 def init_tp4_sandwich_if_needed(device: torch.device) -> bool:
-    """Initialize 4-rank NVLink P2P IPC mailbox for H=6656 TP4 DirectPush Sandwich Norm."""
-    global _TP4_INIT_ATTEMPTED, _TP4_READY
+    """Initialize 4-rank NVLink P2P IPC pools for H=6656 TP4 DirectPush + 80-SM ARN."""
+    global _TP4_INIT_ATTEMPTED, _TP4_READY, _TP4_DP_ARGS, _TP4_ARN_READY
     if _TP4_READY:
         return True
     if _TP4_INIT_ATTEMPTED:
@@ -236,8 +242,33 @@ def init_tp4_sandwich_if_needed(device: torch.device) -> bool:
         _TP4_INIT_ATTEMPTED = True
         _TP4_READY = ok
         if ok:
+            args = ext.tp4_dp_args()
+            _TP4_DP_ARGS = (
+                int(args[0]),
+                int(args[1]),
+                int(args[2]),
+                int(args[3]),
+                int(args[4]),
+                int(args[5]),
+            )
+            # Also initialize 80-SM persistent ARN pool (52 MiB/rank) for M > 64 prefill!
+            if os.environ.get("NEUROMANCE_MUSE_TP4_ARN", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            ):
+                try:
+                    arn_h = ext.tp4_arn_alloc_handle(int(dev_idx))
+                    arn_hs: list[bytes] = [b""] * 4
+                    torch.distributed.all_gather_object(arn_hs, arn_h, group=tp_group.cpu_group)
+                    _TP4_ARN_READY = bool(ext.tp4_arn_init(int(tp_rank), arn_hs, int(dev_idx)))
+                except Exception as arn_exc:
+                    logger.warning_once("Failed to init SM70 TP4 ARN H=6656: %s", arn_exc)
+                    _TP4_ARN_READY = False
             logger.info_once(
-                "NEUROMANCE SM70 H=6656 TP4 DirectPush Sandwich Norm enabled (rank=%d, 6.5 MiB IPC).",
+                "NEUROMANCE SM70 H=6656 TP4 DirectPush (6.5 MiB) + 80-SM ARN (%s, 52 MiB) enabled (rank=%d).",
+                "ready" if _TP4_ARN_READY else "off",
                 tp_rank,
             )
         return ok
@@ -245,11 +276,21 @@ def init_tp4_sandwich_if_needed(device: torch.device) -> bool:
         logger.warning_once("Failed to init SM70 TP4 DirectPush Sandwich Norm: %s", exc)
         _TP4_INIT_ATTEMPTED = True
         _TP4_READY = False
+        _TP4_DP_ARGS = None
+        _TP4_ARN_READY = False
         return False
 
 
 def is_tp4_sandwich_ready() -> bool:
     return _TP4_READY
+
+
+def get_tp4_dp_args() -> tuple[int, int, int, int, int, int] | None:
+    return _TP4_DP_ARGS
+
+
+def is_tp4_arn_ready() -> bool:
+    return _TP4_ARN_READY
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +363,20 @@ def _sm70_tp4_sandwich_h6656_impl(
             float(eps_post),
             float(eps_pre),
             bool(pre_add_one),
+        )
+        return res_out, norm_out
+    if ext is not None and _TP4_ARN_READY and m >= 4:
+        ext.sm70_tp4_arn_sandwich_h6656(
+            pc,
+            rc,
+            w_post.contiguous(),
+            w_pre.contiguous(),
+            res_out,
+            norm_out,
+            float(eps_post),
+            float(eps_pre),
+            bool(pre_add_one),
+            -1,
         )
         return res_out, norm_out
     from vllm.distributed import tensor_model_parallel_all_reduce
@@ -451,4 +506,342 @@ direct_register_custom_op(
     op_name="sm70_sigmoid_mul_qkvg",
     op_func=_sm70_sigmoid_mul_qkvg_impl,
     fake_impl=_sm70_sigmoid_mul_qkvg_fake,
+)
+
+
+# ---------------------------------------------------------------------------
+# Phase A3: Fused QK-Norm + RoPE + FP8/FP16 Paged KV Cache Scatter
+# ---------------------------------------------------------------------------
+def _sm70_muse_qk_rope_cache_impl(
+    qkvg: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    scale_query_by: float,
+    use_rope: bool,
+    layer_name: str,
+) -> None:
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+    from vllm.utils.torch_utils import _resolve_layer_name
+    from vllm.v1.attention.backends.flash_v100.kv_layout import split_paged_kv_cache
+
+    ext = ensure_sm70_muse_loaded()
+    assert ext is not None
+    _, layer, kv_cache, slots = get_attention_context(_resolve_layer_name(layer_name))
+    did_cache = False
+    if slots is not None and kv_cache.numel() > 0:
+        key_cache, value_cache = split_paged_kv_cache(kv_cache)
+        common_ok = (
+            key_cache.ndim == value_cache.ndim == 4
+            and key_cache.shape == value_cache.shape
+            and key_cache.shape[2:] == (num_kv_heads, 128)
+            and key_cache.stride() == value_cache.stride()
+            and key_cache.stride(3) == 1
+            and slots.ndim == 1
+            and slots.numel() >= qkvg.shape[0]
+            and slots.dtype in (torch.int64, torch.int32)
+        )
+        if (
+            common_ok
+            and layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and key_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+            and value_cache.dtype == key_cache.dtype
+            and layer._k_scale.numel() == layer._v_scale.numel() == 1
+        ):
+            ext.sm70_muse_qk_rope_cache(
+                qkvg.contiguous(),
+                positions.contiguous(),
+                cos_sin,
+                q_out,
+                k_out,
+                slots.contiguous(),
+                key_cache.view(torch.uint8),
+                value_cache.view(torch.uint8),
+                layer._k_scale,
+                layer._v_scale,
+                int(num_q_heads),
+                int(num_kv_heads),
+                float(eps),
+                float(scale_query_by),
+                bool(use_rope),
+                True,
+            )
+            did_cache = True
+        elif (
+            common_ok
+            and layer.kv_cache_dtype == "auto"
+            and key_cache.dtype == value_cache.dtype == torch.float16
+        ):
+            dummy_s = qkvg.new_empty((1,), dtype=torch.float32)
+            ext.sm70_muse_qk_rope_cache(
+                qkvg.contiguous(),
+                positions.contiguous(),
+                cos_sin,
+                q_out,
+                k_out,
+                slots.contiguous(),
+                key_cache,
+                value_cache,
+                dummy_s,
+                dummy_s,
+                int(num_q_heads),
+                int(num_kv_heads),
+                float(eps),
+                float(scale_query_by),
+                bool(use_rope),
+                False,
+            )
+            did_cache = True
+    if not did_cache:
+        ext.sm70_muse_qk_rope(
+            qkvg,
+            positions,
+            cos_sin,
+            q_out,
+            k_out,
+            int(num_q_heads),
+            int(num_kv_heads),
+            float(eps),
+            float(scale_query_by),
+            bool(use_rope),
+        )
+        if slots is not None and kv_cache.numel() > 0:
+            q_sz = num_q_heads * 128
+            kv_sz = num_kv_heads * 128
+            v_slice = qkvg[:, q_sz + kv_sz : q_sz + 2 * kv_sz]
+            layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                layer,
+                k_out.view(-1, num_kv_heads, 128),
+                v_slice.view(-1, num_kv_heads, 128),
+                kv_cache,
+                slots,
+            )
+
+
+def _sm70_muse_qk_rope_cache_fake(
+    qkvg: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    scale_query_by: float,
+    use_rope: bool,
+    layer_name: str,
+) -> None:
+    pass
+
+
+direct_register_custom_op(
+    op_name="sm70_muse_qk_rope_cache",
+    op_func=_sm70_muse_qk_rope_cache_impl,
+    fake_impl=_sm70_muse_qk_rope_cache_fake,
+    mutates_args=["q_out", "k_out"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Phase A2+A3: Atomic Producer DirectPush + Consumer 1-Hop Sandwich Norm Ops
+#   - M <= 64: 1-hop DirectPush (0 HBM partial write/read, 1 NVLink RTT!)
+#   - M >  64: VQ GEMM + 80-SM persistent ARN Sandwich Norm (0 NCCL!)
+# ---------------------------------------------------------------------------
+def _sm70_muse_oproj_siggate_sandwich_impl(
+    attn_out: torch.Tensor,
+    qkvg: torch.Tensor,
+    gate_offset: int,
+    o_q8: torch.Tensor,
+    o_d: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.platforms.sm70_vq import ensure_sm70_vq_loaded, vq8_linear
+
+    ext = ensure_sm70_muse_loaded()
+    vq = ensure_sm70_vq_loaded()
+    ao = attn_out.contiguous()
+    rc = res_in.contiguous()
+    m = int(ao.shape[0])
+    res_out = torch.empty_like(rc)
+    norm_out = torch.empty_like(rc)
+
+    # Measured 4x V100 sweet spot for o_proj SIG_GATE + 1-hop DP: M in [3, 12]
+    # (beats 3-op path by +1.7..+2.5 us/layer; outside this range coalesced 2-hop / ARN wins).
+    if ext is not None and _TP4_READY and _TP4_DP_ARGS is not None and 3 <= m <= 12:
+        p0, p1, p2, p3, st_ptr, rank = _TP4_DP_ARGS
+        vq.vq8_linear_siggate_dp(
+            ao, qkvg.contiguous(), int(gate_offset), o_q8, o_d, int(group_size),
+            p0, p1, p2, p3, st_ptr, rank,
+        )
+        ext.sm70_tp4_dp_sandwich_h6656(
+            rc, w_post.contiguous(), w_pre.contiguous(), res_out, norm_out,
+            float(eps_post), float(eps_pre), True,
+        )
+        return res_out, norm_out
+
+    gated = torch.empty_like(ao)
+    assert ext is not None
+    ext.sm70_sigmoid_mul_qkvg(qkvg.contiguous(), ao, gated, int(gate_offset))
+    partial = vq8_linear(gated, o_q8, o_d, group_size=group_size)
+    return _sm70_tp4_sandwich_h6656_impl(
+        partial, rc, w_post, w_pre, eps_post, eps_pre, True
+    )
+
+
+def _sm70_muse_oproj_siggate_sandwich_fake(
+    attn_out: torch.Tensor,
+    qkvg: torch.Tensor,
+    gate_offset: int,
+    o_q8: torch.Tensor,
+    o_d: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(res_in), torch.empty_like(res_in)
+
+
+direct_register_custom_op(
+    op_name="sm70_muse_oproj_siggate_sandwich",
+    op_func=_sm70_muse_oproj_siggate_sandwich_impl,
+    fake_impl=_sm70_muse_oproj_siggate_sandwich_fake,
+)
+
+
+def _sm70_muse_down_vq6_sandwich_impl(
+    mid: torch.Tensor,
+    q4: torch.Tensor,
+    q2: torch.Tensor,
+    dm: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+    pre_add_one: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.platforms.sm70_vq import ensure_sm70_vq_loaded, vq6_linear
+
+    ext = ensure_sm70_muse_loaded()
+    vq = ensure_sm70_vq_loaded()
+    mc = mid.contiguous()
+    rc = res_in.contiguous()
+    m = int(mc.shape[0])
+    res_out = torch.empty_like(rc)
+    norm_out = torch.empty_like(rc)
+
+    # Measured 4x V100 sweet spots for down_proj VQ6 1-hop DP:
+    #   M in [10, 16] (+8.7 us) and M in [40, 64] (+2.0..+27.8 us).
+    if (
+        ext is not None
+        and _TP4_READY
+        and _TP4_DP_ARGS is not None
+        and ((10 <= m <= 16) or (40 <= m <= 64))
+    ):
+        p0, p1, p2, p3, st_ptr, rank = _TP4_DP_ARGS
+        vq.vq6_linear_dp(mc, q4, q2, dm, int(group_size), p0, p1, p2, p3, st_ptr, rank)
+        ext.sm70_tp4_dp_sandwich_h6656(
+            rc, w_post.contiguous(), w_pre.contiguous(), res_out, norm_out,
+            float(eps_post), float(eps_pre), bool(pre_add_one),
+        )
+        return res_out, norm_out
+
+    partial = vq6_linear(mc, q4, q2, dm, group_size=group_size)
+    return _sm70_tp4_sandwich_h6656_impl(
+        partial, rc, w_post, w_pre, eps_post, eps_pre, pre_add_one
+    )
+
+
+def _sm70_muse_down_vq6_sandwich_fake(
+    mid: torch.Tensor,
+    q4: torch.Tensor,
+    q2: torch.Tensor,
+    dm: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+    pre_add_one: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(res_in), torch.empty_like(res_in)
+
+
+direct_register_custom_op(
+    op_name="sm70_muse_down_vq6_sandwich",
+    op_func=_sm70_muse_down_vq6_sandwich_impl,
+    fake_impl=_sm70_muse_down_vq6_sandwich_fake,
+)
+
+
+def _sm70_muse_down_vq8_sandwich_impl(
+    mid: torch.Tensor,
+    q8: torch.Tensor,
+    d: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+    pre_add_one: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.platforms.sm70_vq import ensure_sm70_vq_loaded, vq8_linear
+
+    ext = ensure_sm70_muse_loaded()
+    vq = ensure_sm70_vq_loaded()
+    mc = mid.contiguous()
+    rc = res_in.contiguous()
+    m = int(mc.shape[0])
+    res_out = torch.empty_like(rc)
+    norm_out = torch.empty_like(rc)
+
+    if ext is not None and _TP4_READY and _TP4_DP_ARGS is not None and 4 <= m <= 8:
+        p0, p1, p2, p3, st_ptr, rank = _TP4_DP_ARGS
+        vq.vq8_linear_dp(mc, q8, d, int(group_size), p0, p1, p2, p3, st_ptr, rank)
+        ext.sm70_tp4_dp_sandwich_h6656(
+            rc, w_post.contiguous(), w_pre.contiguous(), res_out, norm_out,
+            float(eps_post), float(eps_pre), bool(pre_add_one),
+        )
+        return res_out, norm_out
+
+    partial = vq8_linear(mc, q8, d, group_size=group_size)
+    return _sm70_tp4_sandwich_h6656_impl(
+        partial, rc, w_post, w_pre, eps_post, eps_pre, pre_add_one
+    )
+
+
+def _sm70_muse_down_vq8_sandwich_fake(
+    mid: torch.Tensor,
+    q8: torch.Tensor,
+    d: torch.Tensor,
+    group_size: int,
+    res_in: torch.Tensor,
+    w_post: torch.Tensor,
+    w_pre: torch.Tensor,
+    eps_post: float,
+    eps_pre: float,
+    pre_add_one: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(res_in), torch.empty_like(res_in)
+
+
+direct_register_custom_op(
+    op_name="sm70_muse_down_vq8_sandwich",
+    op_func=_sm70_muse_down_vq8_sandwich_impl,
+    fake_impl=_sm70_muse_down_vq8_sandwich_fake,
 )

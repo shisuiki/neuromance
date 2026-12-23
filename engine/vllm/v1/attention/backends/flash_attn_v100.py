@@ -193,6 +193,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
         # 1. Pure decode (1 query token per sequence).
         if attn_metadata.max_query_len == 1 and num_actual_tokens == num_reqs:
+            if (
+                self.head_size == 128
+                and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                and num_reqs >= 1
+            ):
+                from vllm.platforms.sm70_muse import sm70_grouped_attn_d128
+
+                if sm70_grouped_attn_d128(
+                    q_act,
+                    k_u8,
+                    v_u8,
+                    bt,
+                    seq_lens,
+                    o_act,
+                    q_per_req=1,
+                    window_left=self.sliding_window[0],
+                    causal=True,
+                    softmax_scale=self.scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    max_seq_len_hint=None if capturing else attn_metadata.max_seq_len,
+                ):
+                    return output
             attnv = _get_q27_attnv()
             if (
                 attnv is not None
@@ -454,6 +477,28 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 )
                 continue
             if ql == 1:
+                if (
+                    self.head_size == 128
+                    and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                ):
+                    from vllm.platforms.sm70_muse import sm70_grouped_attn_d128
+
+                    if sm70_grouped_attn_d128(
+                        q_i,
+                        k_u8,
+                        v_u8,
+                        bt[i : i + 1],
+                        seq_lens[i : i + 1],
+                        o_i,
+                        q_per_req=1,
+                        window_left=self.sliding_window[0],
+                        causal=True,
+                        softmax_scale=self.scale,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                        max_seq_len_hint=sl,
+                    ):
+                        continue
                 fa.flash_attn_decode_paged(
                     q=q_i,
                     k_cache=k_u8,

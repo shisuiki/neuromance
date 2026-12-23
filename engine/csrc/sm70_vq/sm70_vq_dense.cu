@@ -2223,7 +2223,12 @@ k_vq6_hmma_2d_64x128_cb2(
 }
 
 // ===========================================================================
-// 5. Host Dispatch Helpers & PyTorch Wrappers
+// 5. Extended Coalesced BK=128 VQ6, Fused Gated SiLU*Up, WK=8 VQ8, DirectPush
+// ===========================================================================
+#include "sm70_vq_fused_ext.cuh"
+
+// ===========================================================================
+// 6. Host Dispatch Helpers & PyTorch Wrappers
 // ===========================================================================
 inline int auto_hmma_cfg_vq8(int M, int N, int K) {
   if (K < 512) {
@@ -2240,9 +2245,28 @@ inline int auto_hmma_cfg_vq8(int M, int N, int K) {
     return 2;
   }
   if (N >= 16384) {
-    // Wide-vocab VQ8 (e.g. lm_head N=50512): cfg 2 (BM=32, BN=32) dominates M=8..160
-    // (+18..40% over cfg 0/1/3/8); Regime C cuBLAS takes over at M>160.
+    if (M > 96 && M <= 128) return 5;
     return 2;
+  }
+  // Narrow-N wide-K (e.g. Muse-Glimmer qkvg N=2304, K=6656): WK=8 (cfg 9..11) doubles
+  // SM occupancy across the 72 N-tiles (+30..49% faster at M=5..32).
+  if (N <= 3072 && K >= 4096) {
+    if (M <= 8) return 9;
+    if (M <= 16) return 10;
+    if (M <= 32) return 11;
+    if (M <= 96) return 2;
+    if (M <= 192) return 3;
+    return 5;
+  }
+  // Wide-N short-K (e.g. Muse-Glimmer o_proj N=6656, K=1024).
+  if (N >= 4096 && K <= 2048) {
+    if (M <= 8) return 0;
+    if (M <= 16) return 1;
+    if (M <= 32) return 2;
+    if (M <= 48) return 6;
+    if (M <= 96) return 3;
+    if (M <= 128) return 4;
+    return 8;
   }
   if (M <= 8) return 0;
   if (M <= 16) return 1;
@@ -2256,7 +2280,6 @@ inline int auto_hmma_cfg_vq8(int M, int N, int K) {
     if (N >= 4096) return (K >= 3072) ? 5 : 8;
     return (N >= 2000) ? 3 : 2;
   }
-  // M > 192 fallback (when Regime C scratch unavailable or small-K/small-N stays in HMMA)
   if (N >= 4096) return (K >= 3072) ? 5 : 8;
   return (N >= 2000) ? 5 : 3;
 }
@@ -2277,8 +2300,26 @@ inline int auto_hmma_cfg_vq6(int M, int N, int K) {
     if (M <= 160) return 2;
     return 5;
   }
-  // VQ6 cfg 0 (BM=8) suffers severe warp-tile underutilization on wide K/N;
-  // cfg 1/6 (BM=16) eliminates the M=6..8 cliff (-24..29% latency).
+  // Coalesced BK=128 VQ6 HMMA (cfg 10..14) eliminates 2.4x HBM sector waste on wide shapes!
+  if ((K % 128) == 0 && N >= 8192) {
+    if (M <= 8) return 10;
+    if (M <= 16) return 11;
+    if (M <= 32) return 12;
+    if (M <= 48) return 13;
+    if (M <= 64) return 14;
+    if (M <= 128) return 5;
+    return 13;
+  }
+  if ((K % 128) == 0 && N >= 4096) {
+    if (M <= 8) return 10;
+    if (M <= 16) return 1;
+    if (M <= 32) return 2;
+    if (M <= 48) return 13;
+    if (M <= 64) return 4;
+    if (M <= 96) return 13;
+    if (M <= 128) return 14;
+    return 5;
+  }
   if (M <= 16) return (N >= 8192 && M > 8) ? 6 : 1;
   if (M <= 32) return (N >= 8192) ? 3 : 2;
   if (M <= 64) return (N >= 6144) ? 4 : 3;
@@ -2287,7 +2328,6 @@ inline int auto_hmma_cfg_vq6(int M, int N, int K) {
     if (N >= 6144) return 4;
     return (M <= 96) ? 3 : 4;
   }
-  // M > 128 fallback (Regime C cuBLAS handles N>=6144; smaller N stays on cfg 4/5)
   return (N >= 8192) ? 5 : 4;
 }
 
@@ -2488,6 +2528,11 @@ void launch_vq8_hmma(
       k_vq8_hmma_2d_64x128_cb2<G_SHIFT, 2><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
+    case 9:
+    case 10:
+    case 11:
+      launch_vq8_hmma_wk8<G_SHIFT>(Xp, Qp, Dp, Yp, M, N, K, cfg, st);
+      return;
     default:
       TORCH_CHECK(false, "vq8_hmma_gemm: invalid cfg ", cfg);
   }
@@ -2543,6 +2588,14 @@ void launch_vq6_hmma(
       k_vq6_hmma_2d_64x128_cb2<G_SHIFT, 2><<<grid, 128, 0, st>>>(Xp, Q4p, Q2p, DMp, Yp, M, N, K);
       return;
     }
+    case 10:
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+      TORCH_CHECK((K % 128) == 0, "vq6_hmma_gemm BK=128 cfg requires K % 128 == 0");
+      launch_vq6_hmma_bk128<G_SHIFT>(Xp, Q4p, Q2p, DMp, Yp, M, N, K, cfg, st);
+      return;
     default:
       TORCH_CHECK(false, "vq6_hmma_gemm: invalid cfg ", cfg);
   }
@@ -3039,4 +3092,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Regime C zero-copy chunked VQ6 dequant + cuBLAS GEMM (direct strided store ldc=N)",
         py::arg("x"), py::arg("q4"), py::arg("q2"), py::arg("dm_f16"), py::arg("scratch_fp16"), py::arg("out"),
         py::arg("group_size") = 64, py::arg("chunk_n") = 2048);
+  m.def("sm70_silu_and_mul", &sm70_silu_and_mul_out,
+        "Native sm_70 vectorized SiLU-and-Mul (zero volta-forever emulation)",
+        py::arg("gate_up"), py::arg("out"));
+  m.def("vq6_gated_linear", &vq6_gated_linear_out,
+        "Fused VQ6 gate_up + SiLU-and-Mul (cfg=-1 auto, -2 GEMV, 0..4 BK=128 HMMA)",
+        py::arg("x"), py::arg("q4"), py::arg("q2"), py::arg("dm_f16"), py::arg("out"),
+        py::arg("group_size") = 64, py::arg("cfg") = -1);
+  m.def("vq6_linear_dp", &vq6_linear_dp_op,
+        "VQ6 linear with 1-hop TP4 DirectPush epilogue (H=6656, M<=64)",
+        py::arg("x"), py::arg("q4"), py::arg("q2"), py::arg("dm_f16"), py::arg("group_size"),
+        py::arg("p0"), py::arg("p1"), py::arg("p2"), py::arg("p3"),
+        py::arg("state_ptr"), py::arg("rank"));
+  m.def("vq8_linear_dp", &vq8_linear_dp_op,
+        "VQ8 linear with 1-hop TP4 DirectPush epilogue (H=6656, M<=64)",
+        py::arg("x"), py::arg("q_i8"), py::arg("d_f16"), py::arg("group_size"),
+        py::arg("p0"), py::arg("p1"), py::arg("p2"), py::arg("p3"),
+        py::arg("state_ptr"), py::arg("rank"));
+  m.def("vq8_linear_siggate_dp", &vq8_linear_siggate_dp_op,
+        "VQ8 o_proj with fused sigmoid(gate)*attn_out prologue + 1-hop TP4 DirectPush epilogue (H=6656, M<=64)",
+        py::arg("attn_out"), py::arg("qkvg"), py::arg("gate_off"),
+        py::arg("q_i8"), py::arg("d_f16"), py::arg("group_size"),
+        py::arg("p0"), py::arg("p1"), py::arg("p2"), py::arg("p3"),
+        py::arg("state_ptr"), py::arg("rank"));
 }

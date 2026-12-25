@@ -648,7 +648,7 @@ def is_ep4_gguf_fused_eligible(
         and w2_type in _SUPPORTED_QTYPES
         and expert_lo >= 0
         and expert_hi <= _Q4S_E
-        and (expert_hi - expert_lo) == _Q4S_E_LOCAL
+        and 1 <= (expert_hi - expert_lo) <= _Q4S_E_LOCAL
     )
 
 

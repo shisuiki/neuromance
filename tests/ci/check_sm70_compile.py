@@ -44,6 +44,7 @@ STRICT_ZERO_SPILL_FILES = {
     "q4s_ep4_route.cu",
     "q4s_ep4_moe_fused.cu",
     "q4s_ep4_gguf_fused.cu",
+    "q4s_ep8_p2p.cu",
     "q4s_fp8_dense.cu",
     "q4s_q8_0_dense.cu",
 }

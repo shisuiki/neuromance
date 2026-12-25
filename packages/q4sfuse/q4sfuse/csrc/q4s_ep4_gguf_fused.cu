@@ -1767,57 +1767,63 @@ void ep4_gguf_moe_fused_sm70(
     pad_ptr = pad.data_ptr<bool>();
   }
 
+  const int64_t e_local = expert_hi - expert_lo;
+  TORCH_CHECK(
+      expert_lo >= 0 && expert_hi <= kE && e_local >= 1 && e_local <= kELocal,
+      "q4s_ep4_gguf_fused: expected 1 <= (expert_hi - expert_lo) <= 64 within [0, 256], got [",
+      expert_lo, ", ", expert_hi, ")");
+
   const uint8_t* w13_p0_ptr = nullptr;
   const uint8_t* w13_p1_ptr = nullptr;
   const int8_t* w13_p2_ptr = nullptr;
   if (w13_type == kQTypeQ8_0) {
     TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kInt8 &&
                 w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
-                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH);
+                w13_p0.size(0) == e_local && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH);
     TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
                 w13_d.is_contiguous() && w13_d.dim() == 3 &&
-                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 32);
+                w13_d.size(0) == e_local && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 32);
     w13_p0_ptr = reinterpret_cast<const uint8_t*>(w13_p0.data_ptr<int8_t>());
   } else if (w13_type == kQTypeQ6_K) {
     TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kUInt8 &&
                 w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
-                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH / 2);
+                w13_p0.size(0) == e_local && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH / 2);
     TORCH_CHECK(w13_p1.has_value() && w13_p1.value().defined() &&
                 w13_p2.has_value() && w13_p2.value().defined());
     const auto& qh = w13_p1.value();
     const auto& sc = w13_p2.value();
     TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
                 qh.is_contiguous() && qh.dim() == 3 &&
-                qh.size(0) == kELocal && qh.size(1) == kN13 && qh.size(2) == kH / 4);
+                qh.size(0) == e_local && qh.size(1) == kN13 && qh.size(2) == kH / 4);
     TORCH_CHECK(sc.is_cuda() && sc.device() == dev && sc.scalar_type() == torch::kInt8 &&
                 sc.is_contiguous() && sc.dim() == 3 &&
-                sc.size(0) == kELocal && sc.size(1) == kN13 && sc.size(2) == kH / 16);
+                sc.size(0) == e_local && sc.size(1) == kN13 && sc.size(2) == kH / 16);
     TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
                 w13_d.is_contiguous() && w13_d.dim() == 3 &&
-                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 256);
+                w13_d.size(0) == e_local && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 256);
     w13_p0_ptr = w13_p0.data_ptr<uint8_t>();
     w13_p1_ptr = qh.data_ptr<uint8_t>();
     w13_p2_ptr = sc.data_ptr<int8_t>();
   } else if (w13_type == kQTypeVQ8_G64) {
     TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kInt8 &&
                 w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
-                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH);
+                w13_p0.size(0) == e_local && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH);
     TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
                 w13_d.is_contiguous() && w13_d.dim() == 3 &&
-                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 64);
+                w13_d.size(0) == e_local && w13_d.size(1) == kN13 && w13_d.size(2) == kH / 64);
     w13_p0_ptr = reinterpret_cast<const uint8_t*>(w13_p0.data_ptr<int8_t>());
   } else if (w13_type == kQTypeVQ6_G64) {
     TORCH_CHECK(w13_p0.is_cuda() && w13_p0.device() == dev && w13_p0.scalar_type() == torch::kUInt8 &&
                 w13_p0.is_contiguous() && w13_p0.dim() == 3 &&
-                w13_p0.size(0) == kELocal && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH / 2);
+                w13_p0.size(0) == e_local && w13_p0.size(1) == kN13 && w13_p0.size(2) == kH / 2);
     TORCH_CHECK(w13_p1.has_value() && w13_p1.value().defined());
     const auto& qh = w13_p1.value();
     TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
                 qh.is_contiguous() && qh.dim() == 3 &&
-                qh.size(0) == kELocal && qh.size(1) == kN13 && qh.size(2) == kH / 4);
+                qh.size(0) == e_local && qh.size(1) == kN13 && qh.size(2) == kH / 4);
     TORCH_CHECK(w13_d.is_cuda() && w13_d.device() == dev && w13_d.scalar_type() == torch::kFloat16 &&
                 w13_d.is_contiguous() && w13_d.dim() == 3 &&
-                w13_d.size(0) == kELocal && w13_d.size(1) == kN13 && w13_d.size(2) == (kH / 64) * 2);
+                w13_d.size(0) == e_local && w13_d.size(1) == kN13 && w13_d.size(2) == (kH / 64) * 2);
     w13_p0_ptr = w13_p0.data_ptr<uint8_t>();
     w13_p1_ptr = qh.data_ptr<uint8_t>();
   } else {
@@ -1830,51 +1836,51 @@ void ep4_gguf_moe_fused_sm70(
   if (w2_type == kQTypeQ8_0) {
     TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kInt8 &&
                 w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
-                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI);
+                w2_p0.size(0) == e_local && w2_p0.size(1) == kH && w2_p0.size(2) == kI);
     TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
                 w2_d.is_contiguous() && w2_d.dim() == 3 &&
-                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == kI / 32);
+                w2_d.size(0) == e_local && w2_d.size(1) == kH && w2_d.size(2) == kI / 32);
     w2_p0_ptr = reinterpret_cast<const uint8_t*>(w2_p0.data_ptr<int8_t>());
   } else if (w2_type == kQTypeQ6_K) {
     TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kUInt8 &&
                 w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
-                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI / 2);
+                w2_p0.size(0) == e_local && w2_p0.size(1) == kH && w2_p0.size(2) == kI / 2);
     TORCH_CHECK(w2_p1.has_value() && w2_p1.value().defined() &&
                 w2_p2.has_value() && w2_p2.value().defined());
     const auto& qh = w2_p1.value();
     const auto& sc = w2_p2.value();
     TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
                 qh.is_contiguous() && qh.dim() == 3 &&
-                qh.size(0) == kELocal && qh.size(1) == kH && qh.size(2) == kI / 4);
+                qh.size(0) == e_local && qh.size(1) == kH && qh.size(2) == kI / 4);
     TORCH_CHECK(sc.is_cuda() && sc.device() == dev && sc.scalar_type() == torch::kInt8 &&
                 sc.is_contiguous() && sc.dim() == 3 &&
-                sc.size(0) == kELocal && sc.size(1) == kH && sc.size(2) == kI / 16);
+                sc.size(0) == e_local && sc.size(1) == kH && sc.size(2) == kI / 16);
     TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
                 w2_d.is_contiguous() && w2_d.dim() == 3 &&
-                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == kI / 256);
+                w2_d.size(0) == e_local && w2_d.size(1) == kH && w2_d.size(2) == kI / 256);
     w2_p0_ptr = w2_p0.data_ptr<uint8_t>();
     w2_p1_ptr = qh.data_ptr<uint8_t>();
     w2_p2_ptr = sc.data_ptr<int8_t>();
   } else if (w2_type == kQTypeVQ8_G64) {
     TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kInt8 &&
                 w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
-                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI);
+                w2_p0.size(0) == e_local && w2_p0.size(1) == kH && w2_p0.size(2) == kI);
     TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
                 w2_d.is_contiguous() && w2_d.dim() == 3 &&
-                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == kI / 64);
+                w2_d.size(0) == e_local && w2_d.size(1) == kH && w2_d.size(2) == kI / 64);
     w2_p0_ptr = reinterpret_cast<const uint8_t*>(w2_p0.data_ptr<int8_t>());
   } else if (w2_type == kQTypeVQ6_G64) {
     TORCH_CHECK(w2_p0.is_cuda() && w2_p0.device() == dev && w2_p0.scalar_type() == torch::kUInt8 &&
                 w2_p0.is_contiguous() && w2_p0.dim() == 3 &&
-                w2_p0.size(0) == kELocal && w2_p0.size(1) == kH && w2_p0.size(2) == kI / 2);
+                w2_p0.size(0) == e_local && w2_p0.size(1) == kH && w2_p0.size(2) == kI / 2);
     TORCH_CHECK(w2_p1.has_value() && w2_p1.value().defined());
     const auto& qh = w2_p1.value();
     TORCH_CHECK(qh.is_cuda() && qh.device() == dev && qh.scalar_type() == torch::kUInt8 &&
                 qh.is_contiguous() && qh.dim() == 3 &&
-                qh.size(0) == kELocal && qh.size(1) == kH && qh.size(2) == kI / 4);
+                qh.size(0) == e_local && qh.size(1) == kH && qh.size(2) == kI / 4);
     TORCH_CHECK(w2_d.is_cuda() && w2_d.device() == dev && w2_d.scalar_type() == torch::kFloat16 &&
                 w2_d.is_contiguous() && w2_d.dim() == 3 &&
-                w2_d.size(0) == kELocal && w2_d.size(1) == kH && w2_d.size(2) == (kI / 64) * 2);
+                w2_d.size(0) == e_local && w2_d.size(1) == kH && w2_d.size(2) == (kI / 64) * 2);
     w2_p0_ptr = w2_p0.data_ptr<uint8_t>();
     w2_p1_ptr = qh.data_ptr<uint8_t>();
   } else {
@@ -1938,7 +1944,6 @@ void ep4_gguf_moe_fused_sm70(
               counters.is_contiguous() && counters.numel() >= 2);
   TORCH_CHECK(out.is_cuda() && out.device() == dev && out.scalar_type() == torch::kFloat16 &&
               out.is_contiguous() && out.dim() == 2 && out.size(0) == M && out.size(1) == kH);
-  TORCH_CHECK(expert_lo >= 0 && expert_hi <= kE && (expert_hi - expert_lo) == kELocal);
 
   ensure_device_ready(dev.index());
 

@@ -1062,35 +1062,41 @@ void ep4_nvfp4_moe_fused_sm70(
     sh_gt_ptr = reinterpret_cast<const __half*>(gt.data_ptr<at::Half>());
   }
 
+  const int64_t e_local = expert_hi - expert_lo;
+  TORCH_CHECK(
+      expert_lo >= 0 && expert_hi <= kE && e_local >= 1 && e_local <= kELocal,
+      "q4s_ep4_moe_fused: expected 1 <= (expert_hi - expert_lo) <= 64 within [0, 256], got [",
+      expert_lo, ", ", expert_hi, ")");
+
   TORCH_CHECK(
       w13_qpn.is_cuda() && w13_qpn.device() == dev && w13_qpn.scalar_type() == torch::kUInt8 &&
           w13_qpn.is_contiguous() && w13_qpn.dim() == 3 &&
-          w13_qpn.size(0) == kELocal && w13_qpn.size(1) == kN13 && w13_qpn.size(2) == kH / 2,
-      "q4s_ep4_moe_fused: w13_qpn must be CUDA contiguous uint8 [64, 1024, 1024]");
+          w13_qpn.size(0) == e_local && w13_qpn.size(1) == kN13 && w13_qpn.size(2) == kH / 2,
+      "q4s_ep4_moe_fused: w13_qpn must be CUDA contiguous uint8 [e_local, 1024, 1024]");
   TORCH_CHECK(
       s13_qpn.is_cuda() && s13_qpn.device() == dev && s13_qpn.scalar_type() == torch::kUInt8 &&
           s13_qpn.is_contiguous() && s13_qpn.dim() == 3 &&
-          s13_qpn.size(0) == kELocal && s13_qpn.size(1) == kN13 && s13_qpn.size(2) == kCG13,
-      "q4s_ep4_moe_fused: s13_qpn must be CUDA contiguous uint8 [64, 1024, 128]");
+          s13_qpn.size(0) == e_local && s13_qpn.size(1) == kN13 && s13_qpn.size(2) == kCG13,
+      "q4s_ep4_moe_fused: s13_qpn must be CUDA contiguous uint8 [e_local, 1024, 128]");
   TORCH_CHECK(
       g13_t.is_cuda() && g13_t.device() == dev && g13_t.scalar_type() == torch::kFloat32 &&
-          g13_t.is_contiguous() && g13_t.numel() == kELocal * 2,
-      "q4s_ep4_moe_fused: g13_t must be CUDA contiguous FP32 [64, 2]");
+          g13_t.is_contiguous() && g13_t.numel() == e_local * 2,
+      "q4s_ep4_moe_fused: g13_t must be CUDA contiguous FP32 [e_local, 2]");
 
   TORCH_CHECK(
       w2_qpn.is_cuda() && w2_qpn.device() == dev && w2_qpn.scalar_type() == torch::kUInt8 &&
           w2_qpn.is_contiguous() && w2_qpn.dim() == 3 &&
-          w2_qpn.size(0) == kELocal && w2_qpn.size(1) == kH && w2_qpn.size(2) == kI / 2,
-      "q4s_ep4_moe_fused: w2_qpn must be CUDA contiguous uint8 [64, 2048, 256]");
+          w2_qpn.size(0) == e_local && w2_qpn.size(1) == kH && w2_qpn.size(2) == kI / 2,
+      "q4s_ep4_moe_fused: w2_qpn must be CUDA contiguous uint8 [e_local, 2048, 256]");
   TORCH_CHECK(
       s2_qpn.is_cuda() && s2_qpn.device() == dev && s2_qpn.scalar_type() == torch::kUInt8 &&
           s2_qpn.is_contiguous() && s2_qpn.dim() == 3 &&
-          s2_qpn.size(0) == kELocal && s2_qpn.size(1) == kH && s2_qpn.size(2) == kCG2,
-      "q4s_ep4_moe_fused: s2_qpn must be CUDA contiguous uint8 [64, 2048, 32]");
+          s2_qpn.size(0) == e_local && s2_qpn.size(1) == kH && s2_qpn.size(2) == kCG2,
+      "q4s_ep4_moe_fused: s2_qpn must be CUDA contiguous uint8 [e_local, 2048, 32]");
   TORCH_CHECK(
       g2_t.is_cuda() && g2_t.device() == dev && g2_t.scalar_type() == torch::kFloat32 &&
-          g2_t.is_contiguous() && g2_t.numel() == kELocal,
-      "q4s_ep4_moe_fused: g2_t must be CUDA contiguous FP32 [64]");
+          g2_t.is_contiguous() && g2_t.numel() == e_local,
+      "q4s_ep4_moe_fused: g2_t must be CUDA contiguous FP32 [e_local]");
 
   const int64_t need_logits = kMaxM * kE + (has_shared ? kMaxM : 0);
   const int64_t need_act = kMaxR * kI + (has_shared ? kMaxM * kShI : 0);
@@ -1110,10 +1116,6 @@ void ep4_nvfp4_moe_fused_sm70(
       out.is_cuda() && out.device() == dev && out.scalar_type() == torch::kFloat16 &&
           out.is_contiguous() && out.dim() == 2 && out.size(0) == M && out.size(1) == kH,
       "q4s_ep4_moe_fused: out must be CUDA contiguous FP16 [M, 2048]");
-  TORCH_CHECK(
-      expert_lo >= 0 && expert_hi <= kE && (expert_hi - expert_lo) == kELocal,
-      "q4s_ep4_moe_fused: expected expert_hi - expert_lo == 64 within [0, 256], got [",
-      expert_lo, ", ", expert_hi, ")");
 
   ensure_device_ready(dev.index());
 

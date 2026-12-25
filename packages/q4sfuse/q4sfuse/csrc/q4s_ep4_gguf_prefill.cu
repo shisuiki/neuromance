@@ -1584,6 +1584,7 @@ k_combine_from_sorted(
     const uint4* __restrict__ shared_u4,
     const void* __restrict__ shared_gate_logits,
     int gate_is_f32,
+    int T_shared,
     uint4* __restrict__ out_u4,
     int T,
     int padded_T,
@@ -1607,8 +1608,9 @@ k_combine_from_sorted(
   }
   __syncthreads();
 
+  const bool has_sh_tok = (shared_u4 != nullptr && tok < T_shared);
   float sh_gate = 1.0f;
-  if (shared_u4 != nullptr && shared_gate_logits != nullptr) {
+  if (has_sh_tok && shared_gate_logits != nullptr) {
     const float gl = gate_is_f32
                          ? __ldg(reinterpret_cast<const float*>(shared_gate_logits) + tok)
                          : __half2float(__ldg(reinterpret_cast<const __half*>(shared_gate_logits) + tok));
@@ -1632,7 +1634,7 @@ k_combine_from_sorted(
         a6 += f67.x; a7 += f67.y;
       }
     }
-    if (shared_u4 != nullptr) {
+    if (has_sh_tok) {
       const uint4 sv = __ldg(shared_u4 + static_cast<size_t>(tok) * static_cast<size_t>(H8) + c);
       const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
       const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
@@ -1818,6 +1820,7 @@ struct CombineEpilogue {
   const uint4* shared_u4;
   const void* shared_gate_logits;
   int gate_is_f32;
+  int T_shared;
   int padded_T;
   float out_scale;
 };
@@ -1839,6 +1842,7 @@ inline void launch_combine(
       epi.shared_u4,
       epi.shared_gate_logits,
       epi.gate_is_f32,
+      epi.T_shared,
       reinterpret_cast<uint4*>(out_ptr),
       T,
       epi.padded_T,
@@ -2333,18 +2337,20 @@ void q4s_ep4_gguf_prefill_moe_forward(
   const int padded_T = combine ? static_cast<int>(out.size(0)) : T;
   TORCH_CHECK(!combine || (padded_T >= T && out.size(1) == H), "out shape mismatch for combine");
 
-  CombineEpilogue epi{nullptr, nullptr, 0, padded_T, scale_0125 ? 0.125f : 1.0f};
+  CombineEpilogue epi{nullptr, nullptr, 0, 0, padded_T, scale_0125 ? 0.125f : 1.0f};
   if (shared_out.has_value() && shared_out.value().defined() && shared_out.value().numel() > 0) {
     const auto& sh = shared_out.value();
+    const int sh_rows = static_cast<int>(sh.size(0));
     TORCH_CHECK(sh.is_cuda() && sh.is_contiguous() && sh.scalar_type() == torch::kFloat16 &&
-                    sh.dim() == 2 && sh.size(0) == T && sh.size(1) == H,
-                "shared_out must be CUDA contiguous FP16 [T, H]");
+                    sh.dim() == 2 && sh_rows >= 1 && sh_rows <= T && sh.size(1) == H,
+                "shared_out must be CUDA contiguous FP16 [1..T, H]");
     epi.shared_u4 = reinterpret_cast<const uint4*>(sh.data_ptr<at::Half>());
+    epi.T_shared = sh_rows;
     if (shared_gate_logits.has_value() && shared_gate_logits.value().defined() &&
         shared_gate_logits.value().numel() > 0) {
       const auto& gl = shared_gate_logits.value();
-      TORCH_CHECK(gl.is_cuda() && gl.is_contiguous() && gl.numel() >= T,
-                  "shared_gate_logits must be CUDA contiguous [>=T]");
+      TORCH_CHECK(gl.is_cuda() && gl.is_contiguous() && gl.numel() >= sh_rows,
+                  "shared_gate_logits must be CUDA contiguous [>=T_shared]");
       if (gl.scalar_type() == torch::kFloat32) {
         epi.shared_gate_logits = gl.data_ptr<float>();
         epi.gate_is_f32 = 1;

@@ -497,14 +497,15 @@ def is_ep4_moe_fused_eligible(
         return False
     if not _is_fused_device_supported(x.device):
         return False
+    e_local = int(expert_hi - expert_lo)
     return (
         gate_weight.dtype == torch.float16
         and tuple(gate_weight.shape) == (_Q4S_E, _Q4S_H)
-        and tuple(w13_qpn.shape) == (_Q4S_E_LOCAL, _Q4S_N13, _Q4S_H // 2)
-        and tuple(w2_qpn.shape) == (_Q4S_E_LOCAL, _Q4S_H, _Q4S_I // 2)
+        and 1 <= e_local <= _Q4S_E_LOCAL
+        and tuple(w13_qpn.shape) == (e_local, _Q4S_N13, _Q4S_H // 2)
+        and tuple(w2_qpn.shape) == (e_local, _Q4S_H, _Q4S_I // 2)
         and expert_lo >= 0
         and expert_hi <= _Q4S_E
-        and (expert_hi - expert_lo) == _Q4S_E_LOCAL
     )
 
 

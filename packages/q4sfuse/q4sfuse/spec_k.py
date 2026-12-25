@@ -93,18 +93,59 @@ def apply() -> None:
 install = apply
 
 
+def _uniform_pp_ready_drafts(scheduler) -> None:
+    """Keep ready PP decode candidates at a common draft length so batches hit FULL graphs.
+
+    Under PP>1 microbatching, concurrent cohorts ramp up and drain across adaptive K(B)
+    buckets (e.g. a B=1 request carrying K=7 joining a B=8 cohort carrying K=3). Trimming
+    only *idle/ready* decoders (`num_output_placeholders == 0` and past `next_decode_eligible_step`)
+    preserves uniform query lengths without mutating any in-flight pipeline step.
+    """
+    if not getattr(scheduler, "use_pp", False):
+        return
+    running = getattr(scheduler, "running", ()) or ()
+    cur_step = int(getattr(scheduler, "current_step", 0) or 0)
+    ready = [
+        r
+        for r in running
+        if getattr(r, "spec_token_ids", None)
+        and not getattr(r, "is_prefill_chunk", False)
+        and int(getattr(r, "num_output_placeholders", 0) or 0) == 0
+        and cur_step >= int(getattr(r, "next_decode_eligible_step", 0) or 0)
+    ]
+    if len(ready) < 2:
+        return
+    lens = [len(r.spec_token_ids) for r in ready]
+    lo = min(lens)
+    if max(lens) > lo:
+        for r in ready:
+            if len(r.spec_token_ids) > lo:
+                r.spec_token_ids = r.spec_token_ids[:lo]
+
+
 def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
     if getattr(AsyncScheduler, "_q4s_spec_k", False):
         return
     orig = AsyncScheduler._update_after_schedule
+    orig_schedule = AsyncScheduler.schedule
+
+    def _schedule_with_pp_uniform(self):
+        if self.num_spec_tokens >= 1 and getattr(self, "use_pp", False):
+            _uniform_pp_ready_drafts(self)
+        return orig_schedule(self)
 
     def _update_after_schedule(self, scheduler_output):
         K = self.num_spec_tokens
         if K >= 1:
             n_sched = len(scheduler_output.num_scheduled_tokens)
-            if getattr(self, "_split_mtp_phase_pure", False):
+            if getattr(self, "use_pp", False):
+                # Under PP>1 (including VLLM_V41_PP_MICRO microbatching), each step
+                # drafts only for the `n_sched` requests in the current microbatch,
+                # matching `dfly2.propose(input_batch.num_reqs)` 1-to-1.
+                n_eff = n_sched
+            elif getattr(self, "_split_mtp_phase_pure", False):
                 # Under phase-pure scheduling, a 1-req Phase.PREFILL completion can
                 # run while a C=8/16 decode cohort waits in `self.running`. Compute
                 # `k` from the active decode-eligible running cohort so newly finished
@@ -140,6 +181,7 @@ def _patch_scheduler(cfg: list[tuple[int, int]]) -> None:
                     self._spec_token_placeholders = (-1,) * k
         orig(self, scheduler_output)
 
+    AsyncScheduler.schedule = _schedule_with_pp_uniform
     AsyncScheduler._update_after_schedule = _update_after_schedule
     AsyncScheduler._q4s_spec_k = True
 

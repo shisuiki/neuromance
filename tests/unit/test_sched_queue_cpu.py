@@ -303,3 +303,125 @@ def test_opt_out_env_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not sched_queue.enabled()
     monkeypatch.setenv("Q4S_SCHED_QUEUE", "1")
     assert sched_queue.enabled()
+
+
+def test_pp_phase_interleave_state_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under PP=2 + v41_decode_protect, alternate 2 bounded prefills with 2*rounds decode steps."""
+    import sys
+    import types
+
+    monkeypatch.setenv("Q4S_SCHED_QUEUE", "1")
+    monkeypatch.setenv("Q4S_PP_PHASE_INTERLEAVE", "1")
+    monkeypatch.setenv("Q4S_PP_PREFILL_CAP", "2048")
+    monkeypatch.setenv("Q4S_PP_DECODE_ROUNDS", "2")
+
+    # Install minimal stub vllm.v1.core.sched.{request_queue,scheduler} to exercise install().
+    class _Policy:
+        FCFS = "fcfs"
+
+    class _FakeOut:
+        def __init__(self, rids: dict[str, int]):
+            self.num_scheduled_tokens = rids
+            self.total_num_scheduled_tokens = sum(rids.values())
+
+    seen_steps: list[tuple[str, int]] = []
+
+    class _StubScheduler:
+        def schedule(self):
+            forced = bool(getattr(self, "_v41_force_decode_once", False))
+            self._v41_force_decode_once = False
+            if forced:
+                seen_steps.append(("decode", self.max_num_scheduled_tokens))
+                return _FakeOut({"d1": 4, "d2": 4})
+            seen_steps.append(("prefill", self.max_num_scheduled_tokens))
+            # Simulate KV-pressure recursion when self._trigger_kv_full is True.
+            if getattr(self, "_trigger_kv_full", False):
+                self._trigger_kv_full = False
+                self._v41_force_decode_once = True
+                return self.schedule()
+            # Simulate final chunk completing on step 1 (p1 finishes prefill during orig_schedule).
+            if getattr(self, "_finish_p1", False):
+                self._finish_p1 = False
+                for r in self.running:
+                    if r.request_id == "p1":
+                        r.num_computed_tokens = r.num_prompt_tokens
+                return _FakeOut({"p1": min(self.max_num_scheduled_tokens, 2048)})
+            pf_rid = next(
+                (r.request_id for r in self.running if sched_queue._prefill_remaining(r) > 0),
+                "w1",
+            )
+            return _FakeOut({pf_rid: min(self.max_num_scheduled_tokens, 2048)})
+
+    rq_mod = types.ModuleType("vllm.v1.core.sched.request_queue")
+    rq_mod.SchedulingPolicy = _Policy  # type: ignore[attr-defined]
+    sc_mod = types.ModuleType("vllm.v1.core.sched.scheduler")
+    sc_mod.Scheduler = _StubScheduler  # type: ignore[attr-defined]
+    for name in ("vllm", "vllm.v1", "vllm.v1.core", "vllm.v1.core.sched"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.sched.request_queue", rq_mod)
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.sched.scheduler", sc_mod)
+    monkeypatch.setattr(sched_queue, "_INSTALLED", False)
+
+    sched_queue.install()
+
+    kcm = _make_kcm(num_gpu_blocks=200, free_blocks=100)
+    s = _StubScheduler()
+    s.policy = _Policy.FCFS
+    s.kv_cache_manager = kcm
+    s.use_pp = True
+    s.v41_decode_protect = True
+    s.phase_separation = None
+    s._split_mtp_phase_pure = False
+    s.parallel_config = types.SimpleNamespace(pipeline_parallel_size=2)
+    s.cache_config = types.SimpleNamespace(block_size=2048)
+    s.mamba_state_block_size = 2048
+    s.max_num_running_reqs = 32
+    s.max_num_scheduled_tokens = 8192
+    s.current_step = 10
+    s._v41_force_decode_once = False
+    s.skipped_waiting = []
+
+    # 1. Pure prefill (no decoders): max_num_scheduled_tokens stays uncapped at 8192.
+    p1 = FakeReq("p1", 8192, num_computed_tokens=0)
+    s.running = [p1]
+    s.waiting = deque()
+    s.schedule()
+    assert seen_steps[-1] == ("prefill", 8192)
+    assert s.max_num_scheduled_tokens == 8192
+
+    # 2. Both decoders (4) + running prefill: 2 capped prefills (2048) -> 4 decode steps (2*2).
+    seen_steps.clear()
+    decs = [
+        FakeReq(f"d{i}", 2048, num_computed_tokens=2057, num_output_tokens=10)
+        for i in range(1, 5)
+    ]
+    for d in decs:
+        d.next_decode_eligible_step = 0
+        d.num_output_placeholders = 0
+    s.running = decs + [p1]
+    s.waiting = deque([FakeReq("w1", 8192)])
+
+    # First prefill step finishes p1 (still must count as prefill, not KV-full decode fallback!)
+    s._finish_p1 = True
+    s.schedule()
+    assert seen_steps[-1] == ("prefill", 2048)
+    assert s.max_num_scheduled_tokens == 8192
+    assert getattr(s, "_q4s_pp_pf_steps", 0) == 1
+    assert getattr(s, "_q4s_pp_dec_due", 0) == 0
+
+    # Second prefill step triggers 4 decode steps (pp_size=2 * pp_decode_rounds=2).
+    s.schedule()
+    assert seen_steps[-1] == ("prefill", 2048)
+    assert getattr(s, "_q4s_pp_dec_due", 0) == 4
+
+    for _ in range(4):
+        s.schedule()
+        assert seen_steps[-1] == ("decode", 8192)
+    assert getattr(s, "_q4s_pp_dec_due", 0) == 0
+
+    # Next step returns to bounded prefill, and KV-pressure recursion awards a decode burst.
+    s._trigger_kv_full = True
+    s.schedule()
+    assert seen_steps[-2:] == [("prefill", 2048), ("decode", 2048)]
+    assert s.max_num_scheduled_tokens == 8192
+    assert getattr(s, "_q4s_pp_dec_due", 0) == 3

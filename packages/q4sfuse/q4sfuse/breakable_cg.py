@@ -115,9 +115,15 @@ def _weak_ref_tensor(x: Any) -> Any:
         return x
 
 
+def _is_intermediate_tensors(x: Any) -> bool:
+    return hasattr(x, "tensors") and isinstance(getattr(x, "tensors", None), dict)
+
+
 def _weak_ref_tensors(x: Any) -> Any:
     if isinstance(x, torch.Tensor):
         return _weak_ref_tensor(x)
+    if _is_intermediate_tensors(x):
+        return type(x)({k: _weak_ref_tensor(v) for k, v in x.tensors.items()})
     if isinstance(x, tuple):
         return tuple(_weak_ref_tensors(v) for v in x)
     if isinstance(x, list):
@@ -128,6 +134,8 @@ def _weak_ref_tensors(x: Any) -> Any:
 def _slice_leading(x: Any, n: int) -> Any:
     if isinstance(x, torch.Tensor):
         return x[:n]
+    if _is_intermediate_tensors(x):
+        return type(x)({k: v[:n] for k, v in x.tensors.items()})
     if isinstance(x, tuple):
         return tuple(_slice_leading(v, n) for v in x)
     if isinstance(x, list):
@@ -700,6 +708,9 @@ class BreakablePrefillRunner:
         buckets: tuple[int, ...],
         capture_context: Any = None,
         uses_inputs_embeds: bool = False,
+        is_first_pp_rank: bool = True,
+        is_last_pp_rank: bool = True,
+        intermediate_tensors: Any = None,
     ) -> None:
         self.model = model
         self.eager_backbone = _resolve_eager_backbone(model)
@@ -707,7 +718,9 @@ class BreakablePrefillRunner:
         self.model_state = model_state
         self.pool = pool
         self.capture_context = capture_context
-        self.uses_inputs_embeds = bool(uses_inputs_embeds)
+        self.is_first_pp_rank = bool(is_first_pp_rank)
+        self.is_last_pp_rank = bool(is_last_pp_rank)
+        self.uses_inputs_embeds = bool(uses_inputs_embeds) and self.is_first_pp_rank
         max_model_batched = int(vllm_config.scheduler_config.max_num_batched_tokens)
         self.requested_buckets = tuple(b for b in buckets if b <= max_model_batched)
         self.entries: dict[int, _CapturedBucket] = {}
@@ -730,7 +743,7 @@ class BreakablePrefillRunner:
             if isinstance(probe.get("positions"), torch.Tensor):
                 pos_prefix = tuple(probe["positions"].shape[:-1])
                 pos_dtype = probe["positions"].dtype
-            if isinstance(probe.get("inputs_embeds"), torch.Tensor):
+            if self.is_first_pp_rank and isinstance(probe.get("inputs_embeds"), torch.Tensor):
                 self.uses_inputs_embeds = True
                 hidden_size = int(probe["inputs_embeds"].shape[-1])
                 emb_dtype = probe["inputs_embeds"].dtype
@@ -739,7 +752,9 @@ class BreakablePrefillRunner:
 
         max_b = max(self.requested_buckets) if self.requested_buckets else 0
         self.static_input_ids = (
-            torch.zeros((max_b,), dtype=id_dtype, device=dev) if max_b > 0 else None
+            torch.zeros((max_b,), dtype=id_dtype, device=dev)
+            if (self.is_first_pp_rank and max_b > 0)
+            else None
         )
         self.static_positions = (
             torch.zeros((*pos_prefix, max_b), dtype=pos_dtype, device=dev) if max_b > 0 else None
@@ -749,39 +764,64 @@ class BreakablePrefillRunner:
             if (self.uses_inputs_embeds and max_b > 0)
             else None
         )
+        self._inter_cls: Any = None
+        self.static_intermediate: dict[str, torch.Tensor] | None = None
+        if not self.is_first_pp_rank and _is_intermediate_tensors(intermediate_tensors) and max_b > 0:
+            self._inter_cls = type(intermediate_tensors)
+            self.static_intermediate = {
+                k: torch.zeros((max_b, *v.shape[1:]), dtype=v.dtype, device=v.device)
+                for k, v in intermediate_tensors.tensors.items()
+            }
         self.replay_count: int = 0
         self.eager_fallback_count: int = 0
         self._logged_fallback_reason: bool = False
 
     @torch.inference_mode()
     def capture_all(self) -> list[int]:
-        if not self.requested_buckets or self.static_input_ids is None or self.static_positions is None:
+        if not self.requested_buckets or self.static_positions is None:
+            return []
+        if self.is_first_pp_rank and self.static_input_ids is None:
+            return []
+        if not self.is_first_pp_rank and not self.static_intermediate:
             return []
         from vllm.config.compilation import CUDAGraphMode
-        from vllm.distributed.parallel_state import graph_capture
+        from vllm.distributed.parallel_state import GraphCaptureContext, get_tp_group
         from vllm.forward_context import BatchDescriptor, set_forward_context
 
         captured: list[int] = []
         t0 = time.perf_counter()
-        dev = self.static_input_ids.device
+        dev = self.static_positions.device
         ordered = list(reversed(self.requested_buckets))
 
         def _make_call(b: int) -> tuple[Callable[..., Any], dict[str, Any], Any]:
-            assert self.static_input_ids is not None and self.static_positions is not None
-            ids_b = self.static_input_ids[:b]
+            assert self.static_positions is not None
             pos_b = _slice_positions(self.static_positions, b)
-            ids_b.zero_()
             pos_b.zero_()
-            embeds_b = (
-                self.static_inputs_embeds[:b] if self.static_inputs_embeds is not None else None
-            )
-            if embeds_b is not None:
-                embeds_b.zero_()
+            if self.is_first_pp_rank:
+                assert self.static_input_ids is not None
+                ids_b: torch.Tensor | None = self.static_input_ids[:b]
+                ids_b.zero_()
+                embeds_b = (
+                    self.static_inputs_embeds[:b] if self.static_inputs_embeds is not None else None
+                )
+                if embeds_b is not None:
+                    embeds_b.zero_()
+                inter_b: Any = None
+            else:
+                assert self.static_intermediate is not None and self._inter_cls is not None
+                ids_b = None
+                embeds_b = None
+                inter_tensors = {}
+                for k, v in self.static_intermediate.items():
+                    sl = v[:b]
+                    sl.zero_()
+                    inter_tensors[k] = sl
+                inter_b = self._inter_cls(inter_tensors)
             dummy_extra = self.model_state.prepare_dummy_inputs(num_reqs=1, num_tokens=b)
             call_kwargs = {
                 "input_ids": ids_b,
                 "positions": pos_b,
-                "intermediate_tensors": None,
+                "intermediate_tensors": inter_b,
                 "inputs_embeds": embeds_b,
                 "query_start_loc": dummy_extra.get("query_start_loc"),
                 "ngram_context": dummy_extra.get("ngram_context"),
@@ -829,10 +869,15 @@ class BreakablePrefillRunner:
         if torch.cuda.is_available() and dev.type == "cuda":
             torch.cuda.synchronize(dev)
 
-        # 2. Capture all buckets inside vLLM's distributed `graph_capture` scope so
+        # 2. Capture all buckets inside TP-group `graph_capture` scope so
         #    `expandable_segments` is temporarily disabled and `custom_all_reduce`
-        #    registers every captured TP4 IPC graph buffer across all peer GPUs.
-        with graph_capture(device=dev, context=self.capture_context) as ctx:
+        #    registers every captured TP4 IPC graph buffer across peer GPUs on this PP stage.
+        cap_ctx = (
+            self.capture_context
+            if self.capture_context is not None
+            else GraphCaptureContext(torch.cuda.Stream(device=dev))
+        )
+        with get_tp_group().graph_capture(cap_ctx) as ctx:
             stream_ctx = (
                 torch.cuda.stream(ctx.stream)
                 if getattr(ctx, "stream", None) is not None
@@ -894,46 +939,66 @@ class BreakablePrefillRunner:
     def can_replay(self, kwargs: dict[str, Any]) -> int | None:
         if not self.captured_buckets:
             return None
-        if kwargs.get("intermediate_tensors") is not None:
-            return None
         if getattr(self.model, "use_deepstack", False):
             self._fallback("use_deepstack")
             return None
-        input_ids = kwargs.get("input_ids")
         positions = kwargs.get("positions")
-        if input_ids is None or positions is None or self.static_positions is None:
-            self._fallback(f"missing ids/pos (ids={input_ids is not None}, pos={positions is not None})")
-            return None
-        n = int(input_ids.shape[0])
-        bucket = select_bucket(n, self.captured_buckets)
-        if bucket is None:
-            return None
-        inputs_embeds = kwargs.get("inputs_embeds")
-        if self.uses_inputs_embeds:
-            if inputs_embeds is None or self.static_inputs_embeds is None:
-                self._fallback("expected inputs_embeds", n)
-                return None
-            if (
-                inputs_embeds.ndim != 2
-                or inputs_embeds.shape[1] != self.static_inputs_embeds.shape[1]
-            ):
-                self._fallback(f"embeds_shape={tuple(inputs_embeds.shape)}", n)
-                return None
-        elif inputs_embeds is not None:
-            self._fallback("unexpected inputs_embeds", n)
-            return None
-        if int(positions.shape[-1]) != n:
-            self._fallback(f"pos_len={positions.shape[-1]}!=n", n)
+        if positions is None or self.static_positions is None:
+            self._fallback("missing positions")
             return None
         if tuple(positions.shape[:-1]) != tuple(self.static_positions.shape[:-1]):
             self._fallback(
                 f"pos_prefix={tuple(positions.shape[:-1])}!=static={tuple(self.static_positions.shape[:-1])}",
-                n,
             )
             return None
-        if inputs_embeds is not None and int(inputs_embeds.shape[0]) != n:
-            self._fallback(f"embeds_len={inputs_embeds.shape[0]}!=n", n)
-            return None
+        inter = kwargs.get("intermediate_tensors")
+        if self.is_first_pp_rank:
+            if inter is not None:
+                return None
+            input_ids = kwargs.get("input_ids")
+            if input_ids is None:
+                self._fallback("missing input_ids")
+                return None
+            n = int(input_ids.shape[0])
+            bucket = select_bucket(n, self.captured_buckets)
+            if bucket is None:
+                return None
+            inputs_embeds = kwargs.get("inputs_embeds")
+            if self.uses_inputs_embeds:
+                if inputs_embeds is None or self.static_inputs_embeds is None:
+                    self._fallback("expected inputs_embeds", n)
+                    return None
+                if (
+                    inputs_embeds.ndim != 2
+                    or inputs_embeds.shape[1] != self.static_inputs_embeds.shape[1]
+                ):
+                    self._fallback(f"embeds_shape={tuple(inputs_embeds.shape)}", n)
+                    return None
+            elif inputs_embeds is not None:
+                self._fallback("unexpected inputs_embeds", n)
+                return None
+            if int(positions.shape[-1]) != n:
+                self._fallback(f"pos_len={positions.shape[-1]}!=n", n)
+                return None
+            if inputs_embeds is not None and int(inputs_embeds.shape[0]) != n:
+                self._fallback(f"embeds_len={inputs_embeds.shape[0]}!=n", n)
+                return None
+        else:
+            if not _is_intermediate_tensors(inter) or not self.static_intermediate:
+                self._fallback("missing intermediate_tensors")
+                return None
+            n = int(positions.shape[-1])
+            bucket = select_bucket(n, self.captured_buckets)
+            if bucket is None:
+                return None
+            if set(inter.tensors.keys()) != set(self.static_intermediate.keys()):
+                self._fallback("intermediate_keys_mismatch", n)
+                return None
+            for k, static_v in self.static_intermediate.items():
+                v = inter.tensors[k]
+                if int(v.shape[0]) != n or tuple(v.shape[1:]) != tuple(static_v.shape[1:]):
+                    self._fallback(f"intermediate_shape[{k}]={tuple(v.shape)}", n)
+                    return None
         # Only intercept when NOT already capturing a graph and NOT in FULL mode
         if BreakableCUDAGraphCapture.current() is not None:
             return None
@@ -943,22 +1008,31 @@ class BreakablePrefillRunner:
 
     @torch.inference_mode()
     def replay(self, bucket: int, kwargs: dict[str, Any]) -> Any:
-        assert self.static_input_ids is not None and self.static_positions is not None
-        input_ids: torch.Tensor = kwargs["input_ids"]
+        assert self.static_positions is not None
         positions: torch.Tensor = kwargs["positions"]
-        n = int(input_ids.shape[0])
-
-        self.static_input_ids[:n].copy_(input_ids)
-        if n < bucket:
-            self.static_input_ids[n:bucket].zero_()
+        if self.is_first_pp_rank:
+            assert self.static_input_ids is not None
+            input_ids: torch.Tensor = kwargs["input_ids"]
+            n = int(input_ids.shape[0])
+            self.static_input_ids[:n].copy_(input_ids)
+            if n < bucket:
+                self.static_input_ids[n:bucket].zero_()
+            if self.static_inputs_embeds is not None:
+                inputs_embeds: torch.Tensor = kwargs["inputs_embeds"]
+                self.static_inputs_embeds[:n].copy_(inputs_embeds)
+                if n < bucket:
+                    self.static_inputs_embeds[n:bucket].zero_()
+        else:
+            assert self.static_intermediate is not None
+            inter = kwargs["intermediate_tensors"]
+            n = int(positions.shape[-1])
+            for k, static_v in self.static_intermediate.items():
+                static_v[:n].copy_(inter.tensors[k])
+                if n < bucket:
+                    static_v[n:bucket].zero_()
         _slice_positions(self.static_positions, n).copy_(positions)
         if n < bucket:
             self.static_positions[..., n:bucket].zero_()
-        if self.static_inputs_embeds is not None:
-            inputs_embeds: torch.Tensor = kwargs["inputs_embeds"]
-            self.static_inputs_embeds[:n].copy_(inputs_embeds)
-            if n < bucket:
-                self.static_inputs_embeds[n:bucket].zero_()
 
         entry = self.entries[bucket]
         rt = BreakableRuntimeState(
@@ -972,10 +1046,12 @@ class BreakablePrefillRunner:
         self.replay_count += 1
         if self.replay_count == 1:
             log.info(
-                "q4sfuse.breakable_cg: first live prefill replay (n=%d -> bucket=%d, mm_embeds=%s)",
+                "q4sfuse.breakable_cg: first live prefill replay (n=%d -> bucket=%d, mm_embeds=%s, pp_first=%s, pp_last=%s)",
                 n,
                 bucket,
                 self.uses_inputs_embeds,
+                self.is_first_pp_rank,
+                self.is_last_pp_rank,
             )
         return _slice_leading(entry.output, n)
 
@@ -1038,7 +1114,8 @@ def _install_runner_hook() -> bool:
                 return res
             if self.lora_config is not None:
                 return res
-            if not (self.is_first_pp_rank and self.is_last_pp_rank):
+            inter_t = getattr(self, "intermediate_tensors", None)
+            if not self.is_first_pp_rank and not _is_intermediate_tensors(inter_t):
                 return res
             cg_mgr = getattr(self, "cudagraph_manager", None)
             if cg_mgr is None or not cg_mgr.needs_capture():
@@ -1069,6 +1146,9 @@ def _install_runner_hook() -> bool:
                 buckets=buckets,
                 capture_context=cap_ctx,
                 uses_inputs_embeds=uses_mm_embeds,
+                is_first_pp_rank=self.is_first_pp_rank,
+                is_last_pp_rank=self.is_last_pp_rank,
+                intermediate_tensors=inter_t,
             )
             gc.collect()
             torch.cuda.empty_cache()
@@ -1106,6 +1186,9 @@ def install() -> None:
         return
     _INSTALLED = True
     if breakable_cg_enabled():
-        os.environ.setdefault("Q4S_EP4_GGUF_PREALLOC_TOKENS", "512")
+        os.environ.setdefault(
+            "Q4S_EP4_GGUF_PREALLOC_TOKENS",
+            str(max(parse_bucket_sizes(), default=1024)),
+        )
     _install_blocking_copy_event()
     _install_runner_hook()

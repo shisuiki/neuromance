@@ -93,6 +93,10 @@ def load_config() -> dict[str, Any]:
         "short_coadmit": _env_bool("Q4S_SCHED_SHORT_COADMIT", True),
         "burst_ramp": _env_bool("Q4S_SCHED_BURST_RAMP", True),
         "ppc_pressure_pct": _env_int("Q4S_SCHED_PPC_PRESSURE_PCT", 20, min_val=0),
+        "pp_phase_interleave": _env_bool("Q4S_PP_PHASE_INTERLEAVE", True),
+        "pp_prefill_cap": _env_int("Q4S_PP_PREFILL_CAP", 4096, min_val=512),
+        "pp_long_prefill_cap": _env_int("Q4S_PP_LONG_PREFILL_CAP", 2048, min_val=512),
+        "pp_decode_rounds": _env_int("Q4S_PP_DECODE_ROUNDS", 4, min_val=1),
     }
 
 
@@ -631,7 +635,8 @@ def install() -> None:
         if evicted:
             stats["ppc_evicts"] += evicted
 
-        # Detect whether this step will skip the waiting loop (pure Phase.DECODE under split-MTP).
+        # Detect whether this step will skip the waiting loop (pure Phase.DECODE under split-MTP
+        # or PP decode-protect interleaving).
         split_active = bool(
             getattr(self, "_split_mtp_phase_pure", False)
             and getattr(self, "phase_separation", None) is None
@@ -640,7 +645,93 @@ def install() -> None:
         force_dec = bool(getattr(self, "_split_mtp_force_decode_once", False))
         running = getattr(self, "running", ()) or ()
         has_decode = any(_prefill_remaining(r) == 0 for r in running)
-        will_skip_waiting = split_active and has_decode and (force_dec or decode_due > 0)
+
+        # PP>1 phase interleaving (under VLLM_V41_DECODE_PROTECT=1):
+        # 1Cat's built-in v41_decode_protect is strict prefill-first (which stalls active decoders
+        # across long multi-request prefill bursts), while v41_decode_protect=0 mixes M=8192
+        # prefills with decoders (eager mode, 3-4s ITL stalls). Interleave `pp_size` pipelined
+        # bounded pure-PREFILL chunks (default 2048 tok, matching block_size) with
+        # `pp_size * pp_decode_rounds` pure FULL-graph DECODE micro-steps so both PP stages stay
+        # saturated while bounding decode ITL and freeing KV blocks continuously.
+        pp_interleave = bool(
+            cfg["pp_phase_interleave"]
+            and getattr(self, "use_pp", False)
+            and getattr(self, "v41_decode_protect", False)
+            and getattr(self, "phase_separation", None) is None
+            and not getattr(self, "_q4s_in_pp_recurse", False)
+        )
+        pp_saved_max_sched: int | None = None
+        pp_step_kind: str | None = None  # "decode" | "prefill" | None
+        pp_pre_decode_rids: set[str] = set()
+        pp_size = max(
+            1,
+            int(
+                getattr(
+                    getattr(self, "parallel_config", None),
+                    "pipeline_parallel_size",
+                    1,
+                )
+                or 1
+            ),
+        )
+        if pp_interleave:
+            pp_pre_decode_rids = {r.request_id for r in running if _prefill_remaining(r) == 0}
+            active_decoders = len(pp_pre_decode_rids)
+            has_pf_run = any(_prefill_remaining(r) > 0 for r in running)
+            has_pf_wait = bool(
+                self.waiting or getattr(self, "skipped_waiting", None)
+            ) and len(running) < self.max_num_running_reqs
+            has_pf = has_pf_run or has_pf_wait
+            if active_decoders > 0 and has_pf:
+                already_forced = bool(getattr(self, "_v41_force_decode_once", False))
+                pp_dec_due = int(getattr(self, "_q4s_pp_dec_due", 0) or 0)
+                cur_step = int(getattr(self, "current_step", 0) or 0)
+                has_elig_dec = any(
+                    _prefill_remaining(r) == 0
+                    and cur_step >= int(getattr(r, "next_decode_eligible_step", 0) or 0)
+                    and int(getattr(r, "num_output_placeholders", 0) or 0) == 0
+                    for r in running
+                )
+                if already_forced or (pp_dec_due > 0 and has_elig_dec):
+                    self._v41_force_decode_once = True
+                    pp_step_kind = "decode"
+                else:
+                    # Pure Phase.PREFILL turn: bound chunk size so PP stages pipeline cleanly
+                    # without multi-second stalls on resident decoders. Use `pp_prefill_cap`
+                    # (default 4096) at short/medium context for fast burst ramp-up, stepping down
+                    # to `pp_long_prefill_cap` (default 2048) once prefill context >= 32K.
+                    cache_cfg = getattr(self, "cache_config", None)
+                    blk_floor = max(
+                        int(getattr(cache_cfg, "block_size", 0) or 0),
+                        int(getattr(self, "mamba_state_block_size", 0) or 0),
+                    )
+                    max_pf_comp = max(
+                        (
+                            int(getattr(r, "num_computed_tokens", 0) or 0)
+                            for r in running
+                            if _prefill_remaining(r) > 0
+                        ),
+                        default=0,
+                    )
+                    base_pf_cap = (
+                        cfg["pp_long_prefill_cap"]
+                        if max_pf_comp >= 32768
+                        else cfg["pp_prefill_cap"]
+                    )
+                    pf_cap = max(base_pf_cap, blk_floor)
+                    cur_max = int(getattr(self, "max_num_scheduled_tokens", 8192) or 8192)
+                    if pf_cap < cur_max:
+                        pp_saved_max_sched = cur_max
+                        self.max_num_scheduled_tokens = pf_cap
+                    pp_step_kind = "prefill"
+            else:
+                self._q4s_pp_dec_due = 0
+                self._q4s_pp_pf_steps = 0
+
+        will_skip_waiting = (
+            (split_active and has_decode and (force_dec or decode_due > 0))
+            or pp_step_kind == "decode"
+        )
 
         meta: dict[str, dict[str, Any]] = {}
         ordered_waiting: list[Any] = []
@@ -728,9 +819,15 @@ def install() -> None:
                 if cd > 0:
                     self._q4s_yield_cooldown = cd - 1
 
+        if pp_interleave:
+            self._q4s_in_pp_recurse = True
         try:
             out = orig_schedule(self, *args, **kwargs)
         finally:
+            if pp_interleave:
+                self._q4s_in_pp_recurse = False
+            if pp_saved_max_sched is not None:
+                self.max_num_scheduled_tokens = pp_saved_max_sched
             if saved_cap is not None:
                 self._split_mtp_concurrent_prefill_cap = saved_cap
             for req, orig_rcap in saved_req_caps:
@@ -739,6 +836,53 @@ def install() -> None:
                 self._q4s_yield_req_ids = None
                 self._q4s_running_ids_snapshot = None
                 self._q4s_short_only_waiting_ids = None
+
+        # Advance PP phase-interleave state machine after step completes.
+        if pp_interleave and pp_step_kind is not None:
+            sched_toks = int(getattr(out, "total_num_scheduled_tokens", 0) or 0)
+            if pp_step_kind == "decode":
+                if sched_toks > 0:
+                    self._q4s_pp_dec_due = max(
+                        0, int(getattr(self, "_q4s_pp_dec_due", 0) or 0) - 1
+                    )
+            elif pp_step_kind == "prefill":
+                # Detect if scheduler.py:1922 recursed into Phase.DECODE due to full KV.
+                sched_rids = getattr(out, "num_scheduled_tokens", None) or {}
+                scheduled_was_decode = bool(sched_rids) and all(
+                    rid in pp_pre_decode_rids for rid in sched_rids
+                )
+                def _pp_dec_burst() -> int:
+                    dec_now = sum(1 for r in self.running if _prefill_remaining(r) == 0)
+                    pf_backlog = (
+                        sum(1 for r in self.running if _prefill_remaining(r) > 0)
+                        + len(self.waiting)
+                        + len(getattr(self, "skipped_waiting", ()) or ())
+                    )
+                    if dec_now <= 1:
+                        return 2 if pf_backlog <= 4 else 1
+                    if dec_now <= 2 and pf_backlog >= 2:
+                        return pp_size  # 1 round per microbatch during initial burst ramp-up
+                    # Under heavy prefill backlog (>4), run 2 full decode rounds (4 micro-steps)
+                    # to keep ITL p50 low (~20ms) while dedicating ~85% of wall time to draining
+                    # prefills; under light arrivals (<=4), give decoders full pp_decode_rounds.
+                    rounds = (
+                        min(cfg["pp_decode_rounds"], 2)
+                        if pf_backlog > 4
+                        else cfg["pp_decode_rounds"]
+                    )
+                    return pp_size * rounds
+
+                if scheduled_was_decode:
+                    # KV pressure forced decode; give decoders a full decode burst to free blocks.
+                    self._q4s_pp_pf_steps = 0
+                    self._q4s_pp_dec_due = max(0, _pp_dec_burst() - 1)
+                elif sched_toks > 0:
+                    pf_steps = int(getattr(self, "_q4s_pp_pf_steps", 0) or 0) + 1
+                    if pf_steps >= pp_size:
+                        self._q4s_pp_pf_steps = 0
+                        self._q4s_pp_dec_due = _pp_dec_burst()
+                    else:
+                        self._q4s_pp_pf_steps = pf_steps
 
         # Safety net: if a yield step unexpectedly scheduled 0 tokens (e.g. inflight snapshot hold),
         # reset decode_steps_due to 0 and extend cooldown so the next tick immediately runs R_long.

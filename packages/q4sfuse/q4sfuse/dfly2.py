@@ -1473,6 +1473,11 @@ class Q4SDFly2Speculator(_SpeculatorBase):
         self.supports_mm_inputs = False
         self.draft_step_listener = None
         self.query_cudagraph_manager = None
+        obs_cfg = getattr(vllm_config, "observability_config", None)
+        sd_trace = getattr(obs_cfg, "spec_decode_trace", None)
+        self._target_trace_policy = (
+            sd_trace.resolve() if (sd_trace is not None and hasattr(sd_trace, "resolve")) else None
+        )
         # vLLM 0.35.0 DraftModelSpeculator compatibility attributes (zero draft KV groups).
         self.draft_attn_layer_names: set[str] = set()
         self.dcp_size: int = 1
@@ -1678,6 +1683,20 @@ class Q4SDFly2Speculator(_SpeculatorBase):
                 inner._mtp_hidden_buffer = None
 
         decoder_layers = self.target_lm.model.layers
+        missing_taps = [
+            li
+            for li in self.model.all_tap_layers
+            if li >= len(decoder_layers) or not hasattr(decoder_layers[li], "self_attn")
+        ]
+        if missing_taps:
+            start_l = getattr(self.target_lm.model, "start_layer", "?")
+            end_l = getattr(self.target_lm.model, "end_layer", "?")
+            raise RuntimeError(
+                f"q4sfuse.dfly2: target QSA tap layers {missing_taps} are not present on the "
+                f"last PP rank (local layers [{start_l}, {end_l})). Under pipeline parallelism, "
+                f"set VLLM_PP_LAYER_PARTITION so the last PP stage starts at <= "
+                f"{min(self.model.all_tap_layers)} (e.g. '20,20' or '22,18' for PP=2)."
+            )
         self.target_attn_mods = [decoder_layers[li].self_attn for li in self.model.all_tap_layers]
         self._dev_topk_eager = [None] * len(self.model.all_tap_layers)
 
@@ -2934,7 +2953,7 @@ class Q4SDFly2Speculator(_SpeculatorBase):
         for name in ("anchor_tok", "ctx_len", "ctx_len_8", "anchor_pos", "prev_hidden", "req_slots", "last_tok_idx"):
             self._bufs[name].zero_()
 
-        from vllm.distributed.parallel_state import graph_capture
+        from vllm.distributed.parallel_state import GraphCaptureContext, get_tp_group
 
         ordered = sorted(pairs, key=lambda bk: (bk[0], bk[1]), reverse=True)
         for b, k_val in ordered:
@@ -2942,12 +2961,14 @@ class Q4SDFly2Speculator(_SpeculatorBase):
         torch.cuda.synchronize(self.device)
 
         self._graph_pool = torch.cuda.graph_pool_handle()
-        gc_cm = (
-            graph_capture(device=self.device, context=self._capture_context)
+        # DFly2 only runs on the last PP rank and uses TP-group collectives only (zero PP comms).
+        # Enter get_tp_group().graph_capture() directly so PP>1 never touches get_pp_group().
+        cap_ctx = (
+            self._capture_context
             if self._capture_context is not None
-            else graph_capture(device=self.device)
+            else GraphCaptureContext(torch.cuda.Stream(device=self.device))
         )
-        with gc_cm as ctx:
+        with get_tp_group().graph_capture(cap_ctx) as ctx:
             for b, k_val in ordered:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):

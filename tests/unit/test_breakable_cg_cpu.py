@@ -147,3 +147,116 @@ def test_resolve_eager_backbone_unwraps_multimodal_and_causal() -> None:
 
     causal = _Causal()
     assert bcg._resolve_eager_backbone(causal) is causal.model
+
+
+class _FakeIntermediateTensors:
+    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+        self.tensors = tensors
+
+
+def test_intermediate_tensors_slice_and_pp_runner_replay() -> None:
+    inter = _FakeIntermediateTensors({"hidden_states": torch.arange(32).view(8, 4).float()})
+    sliced = bcg._slice_leading(inter, 3)
+    assert isinstance(sliced, _FakeIntermediateTensors)
+    assert tuple(sliced.tensors["hidden_states"].shape) == (3, 4)
+    assert torch.equal(sliced.tensors["hidden_states"], inter.tensors["hidden_states"][:3])
+
+    class _DummyCfg:
+        class scheduler_config:
+            max_num_batched_tokens = 256
+
+        class model_config:
+            dtype = torch.float16
+
+            class hf_text_config:
+                hidden_size = 4
+
+    class _DummyBuffers:
+        input_ids = torch.zeros(16, dtype=torch.int32)
+        positions = torch.zeros(3, 16, dtype=torch.int64)
+
+    class _DummyModelState:
+        def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int):
+            return {"positions": torch.zeros(3, num_tokens, dtype=torch.int64)}
+
+    class _DummyModel:
+        use_deepstack = False
+
+    # PP1 (non-first, last) runner validates intermediate_tensors and slices Tensor output.
+    pp1_runner = bcg.BreakablePrefillRunner(
+        model=_DummyModel(),
+        vllm_config=_DummyCfg(),
+        model_state=_DummyModelState(),
+        input_buffers=_DummyBuffers(),
+        pool=None,
+        buckets=(64,),
+        is_first_pp_rank=False,
+        is_last_pp_rank=True,
+        intermediate_tensors=_FakeIntermediateTensors(
+            {"hidden_states": torch.zeros(16, 8, dtype=torch.float16)}
+        ),
+    )
+    assert pp1_runner.static_input_ids is None
+    assert pp1_runner.static_intermediate is not None
+    assert tuple(pp1_runner.static_intermediate["hidden_states"].shape) == (64, 8)
+
+    out_buf = torch.zeros(64, 4, dtype=torch.float16)
+
+    def _fake_replay() -> None:
+        assert pp1_runner.static_intermediate is not None
+        out_buf.copy_(pp1_runner.static_intermediate["hidden_states"][:, :4] * 2.0)
+
+    class _FakeCap:
+        def replay(self) -> None:
+            _fake_replay()
+
+    pp1_runner.captured_buckets = (64,)
+    pp1_runner.entries[64] = bcg._CapturedBucket(num_tokens=64, capture=_FakeCap(), output=out_buf)  # type: ignore[arg-type]
+
+    live_in = _FakeIntermediateTensors(
+        {"hidden_states": torch.arange(40, dtype=torch.float16).view(5, 8)}
+    )
+    kwargs = {
+        "input_ids": None,
+        "positions": torch.zeros(3, 5, dtype=torch.int64),
+        "intermediate_tensors": live_in,
+        "inputs_embeds": None,
+    }
+    assert pp1_runner.can_replay(kwargs) == 64
+    got = pp1_runner.replay(64, kwargs)
+    assert tuple(got.shape) == (5, 4)
+    assert torch.equal(got, live_in.tensors["hidden_states"][:, :4] * 2.0)
+
+
+def test_spec_k_uniform_pp_ready_drafts() -> None:
+    from types import SimpleNamespace
+    from q4sfuse import spec_k
+
+    r_ready_long = SimpleNamespace(
+        spec_token_ids=[-1] * 7,
+        is_prefill_chunk=False,
+        num_output_placeholders=0,
+        next_decode_eligible_step=4,
+    )
+    r_ready_short = SimpleNamespace(
+        spec_token_ids=[-1] * 3,
+        is_prefill_chunk=False,
+        num_output_placeholders=0,
+        next_decode_eligible_step=4,
+    )
+    r_inflight = SimpleNamespace(
+        spec_token_ids=[-1] * 7,
+        is_prefill_chunk=False,
+        num_output_placeholders=8,
+        next_decode_eligible_step=5,
+    )
+    sched = SimpleNamespace(
+        use_pp=True,
+        current_step=4,
+        running=[r_ready_long, r_ready_short, r_inflight],
+    )
+    spec_k._uniform_pp_ready_drafts(sched)
+    assert len(r_ready_long.spec_token_ids) == 3
+    assert len(r_ready_short.spec_token_ids) == 3
+    # In-flight request MUST remain untouched!
+    assert len(r_inflight.spec_token_ids) == 7

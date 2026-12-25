@@ -1941,16 +1941,20 @@ def install() -> None:
         if config.shared_expert_intermediate_size <= 0:
             self.shared_expert = None
         else:
-            self.shared_expert = Qwen3NextMLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.shared_expert_intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                reduce_results=False,
-                expert_gate=self.shared_expert_gate,
-                is_sequence_parallel=False,
-                prefix=f"{prefix}.shared_expert",
-            )
+            import inspect
+
+            sh_kwargs: dict[str, Any] = {
+                "hidden_size": config.hidden_size,
+                "intermediate_size": config.shared_expert_intermediate_size,
+                "hidden_act": config.hidden_act,
+                "quant_config": quant_config,
+                "reduce_results": False,
+                "expert_gate": self.shared_expert_gate,
+                "prefix": f"{prefix}.shared_expert",
+            }
+            if "is_sequence_parallel" in inspect.signature(Qwen3NextMLP.__init__).parameters:
+                sh_kwargs["is_sequence_parallel"] = False
+            self.shared_expert = Qwen3NextMLP(**sh_kwargs)
             if layer_policy is not None and (
                 layer_policy().value("disable_shared_moe_overlap")
                 or not layer_policy().shared_moe_overlap

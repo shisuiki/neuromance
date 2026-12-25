@@ -304,6 +304,40 @@ def install() -> None:
     except Exception:
         pass
 
+    # Under PP > 1 with multimodal_safetensors (e.g. GGUF + Qwen4 Vision), visual towers
+    # are only instantiated on the first PP stage (`is_first_rank`). Skip loading tower
+    # weights cleanly on non-first PP stages where `expected` tower parameters are empty.
+    try:
+        from vllm.model_executor.model_loader import gguf_multimodal as _gguf_mm
+
+        _MMCls = getattr(_gguf_mm, "GGUFMultiModalWeights", None)
+        if _MMCls is not None and not getattr(_MMCls, "_q4s_pp_guarded", False):
+            _orig_mm_load = _MMCls.load
+
+            def _pp_safe_mm_load(self: Any, model: torch.nn.Module) -> set[str]:
+                try:
+                    from vllm.distributed import get_pp_group
+
+                    pp = get_pp_group()
+                    if pp.world_size > 1 and not pp.is_first_rank:
+                        towers = tuple(
+                            name + "."
+                            for name in getattr(model, "_tower_model_names", ())
+                            if name
+                        )
+                        if towers and not any(
+                            name.startswith(towers) for name, _ in model.named_parameters()
+                        ):
+                            return set()
+                except Exception:
+                    pass
+                return _orig_mm_load(self, model)
+
+            _MMCls.load = _pp_safe_mm_load  # type: ignore[method-assign]
+            _MMCls._q4s_pp_guarded = True
+    except Exception:
+        pass
+
     log.info(
         "q4sfuse.gguf_adapter: enabled Unsloth Qwen4-35B-A3B-GGUF fused tensor adapter "
         "(hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha)"

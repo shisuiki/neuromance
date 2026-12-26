@@ -1,0 +1,322 @@
+"""q4sfuse.pp_fastpath - V2 runner PP fastpaths for Contiguous PP2 x TP4 & Disagg P + PP2-D.
+
+Zero edits to 1Cat-vLLM site-packages; opt out via `Q4S_PP_FASTPATH=0`.
+
+Transfers cleanly to both monolithic PP2 and Disaggregated Prefill + PP2-Decode (`P + PP2-D`):
+  1. **V2 CUDA-graph padded intermediate-tensor bridge**:
+     1Cat-vLLM's `VLLM_V41_PP_RANK0=1` (metadata-free TP0-only PCIe send/recv + NVLink
+     CustomAllreduce inside PP1) sends exact unpadded `[:num_scheduled_tokens]` slices, whereas
+     V2 `GPUModelRunner.execute_model` copies `[:num_tokens_after_padding]` (crashing whenever
+     `num_scheduled_tokens < num_tokens_after_padding`, e.g. 248 vs 256 during warmup or padded
+     decode/breakable-CG steps). Wrapping incoming `IntermediateTensors` in a lazy proxy
+     preserves `AsyncIntermediateTensors` comm/prep overlap, copies exact `[:m]` tokens directly
+     into `self.intermediate_tensors`, zero-pads the small bucket tail, and lets V2's
+     `v[:n].copy_(v[:n])` become a zero-copy self-copy no-op.
+     Note: On 1Cat-vLLM 1.6.1 V2, keep `VLLM_V41_PP_RECV_EARLY=0`, `VLLM_V41_PP_RECV_SIDE=0`,
+     and `VLLM_V41_PP_SEND_DEFER=0` (those V1/IB flags race under V2 async / high-KV pressure).
+  2. **Fused single-broadcast `PPHandler` (`PP1 -> PP0` reverse path)**:
+     Replaces `PPHandler`'s 2 per-step cross-PCIe `torch.distributed.broadcast` calls
+     (`token_packet` int64 + `combined` int32) and 2 per-step GPU tensor allocations with 1
+     fused `(num_reqs, packet_width + 2)` int64 broadcast backed by an 8-slot persistent GPU
+     ring buffer (~70 KB VRAM total), cutting reverse-path NCCL collectives in half.
+
+Verified on 8x V100-SXM2-16GB (`PP0` on PCIe Gen3 x16 GPUs 4..7, `PP1` on x8 GPUs 0..3,
+`VLLM_PP_LAYER_PARTITION=23,17`, `DECODE_ONLY_NO_VIT=1`, `GPU_UTIL=0.92`, `MAX_BATCHED=2048`):
+3.43M unified GPU KV tokens (20.95x 160K ctx), 2,312.7 tok/s zero-prefill decode at B=32.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+import numpy as np
+import torch
+
+try:
+    from vllm.logger import init_logger
+
+    log = init_logger("vllm.q4sfuse.pp_fastpath")
+except Exception:
+    log = logging.getLogger("q4sfuse.pp_fastpath")
+
+_INSTALLED = False
+_RING_SLOTS = 8
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def enabled() -> bool:
+    return _env_bool("Q4S_PP_FASTPATH", True)
+
+
+def fused_bcast_enabled() -> bool:
+    return enabled() and _env_bool("Q4S_PP_FUSE_BCAST", True)
+
+
+def _pad_tail_end(m: int, max_rows: int) -> int:
+    """Round `m` up to the next 256-row boundary (clamped to `max_rows`).
+
+    Covers every V2 decode CUDA-graph bucket (<= 256) and every Breakable Prefill CG
+    bucket ([64, 128, 256, 384, 512, 768, 1024]) with at most 255 rows zeroed (< 3 us).
+    """
+    if m <= 0:
+        return 0
+    return min(max_rows, ((m + 255) // 256) * 256)
+
+
+def _make_padded_proxy_class():
+    from vllm.sequence import IntermediateTensors
+
+    class _V2PaddedIntermediateTensors(IntermediateTensors):
+        """Lazy proxy bridging unpadded PP_RANK0 receives to V2 padded graph buffers."""
+
+        def __init__(
+            self,
+            inner: IntermediateTensors,
+            target_buffers: IntermediateTensors,
+            runner: Any,
+        ) -> None:
+            # Avoid triggering inner.tensors (which awaits async comm) during __init__.
+            object.__setattr__(self, "_q4s_inner", inner)
+            object.__setattr__(self, "_q4s_target", target_buffers)
+            object.__setattr__(self, "_q4s_runner", runner)
+            object.__setattr__(self, "_q4s_materialized", None)
+
+        def wait_for_comm(self) -> None:
+            inner = object.__getattribute__(self, "_q4s_inner")
+            wait_fn = getattr(inner, "wait_for_comm", None)
+            if callable(wait_fn):
+                wait_fn()
+
+        def __getattribute__(self, name: str):
+            if name == "tensors":
+                mat = object.__getattribute__(self, "_q4s_materialized")
+                if mat is not None:
+                    return mat
+                inner = object.__getattribute__(self, "_q4s_inner")
+                target = object.__getattribute__(self, "_q4s_target")
+                runner = object.__getattribute__(self, "_q4s_runner")
+
+                # Materialize async PP comm + NVLink broadcast lazily right before forward.
+                src_tensors: dict[str, torch.Tensor] = inner.tensors
+                dst_tensors: dict[str, torch.Tensor] = target.tensors
+
+                if not getattr(runner, "_q4s_pp_buf_zeroed", False):
+                    for dst in dst_tensors.values():
+                        dst.zero_()
+                    runner._q4s_pp_buf_zeroed = True
+
+                for k, dst in dst_tensors.items():
+                    t = src_tensors.get(k)
+                    if t is None:
+                        continue
+                    m = int(t.shape[0])
+                    if m > dst.shape[0]:
+                        raise RuntimeError(
+                            f"q4sfuse.pp_fastpath: received {m} rows for {k!r} "
+                            f"exceeding persistent buffer capacity {dst.shape[0]}"
+                        )
+                    if m > 0 and t.data_ptr() != dst.data_ptr():
+                        dst[:m].copy_(t)
+                    tail_end = _pad_tail_end(m, int(dst.shape[0]))
+                    if tail_end > m:
+                        dst[m:tail_end].zero_()
+
+                object.__setattr__(self, "_q4s_materialized", dst_tensors)
+                return dst_tensors
+            return object.__getattribute__(self, name)
+
+    return _V2PaddedIntermediateTensors
+
+
+def _patch_v2_runner_pp_pad() -> bool:
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    except Exception as exc:
+        log.debug("q4sfuse.pp_fastpath: V2 GPUModelRunner unavailable (%s)", exc)
+        return False
+
+    if getattr(GPUModelRunner, "_q4s_pp_pad_patched", False):
+        return True
+
+    proxy_cls = _make_padded_proxy_class()
+    orig_execute = GPUModelRunner.execute_model
+
+    def _wrapped_execute_model(
+        self,
+        scheduler_output,
+        intermediate_tensors=None,
+        *args,
+        **kwargs,
+    ):
+        if (
+            enabled()
+            and not getattr(self, "is_first_pp_rank", True)
+            and intermediate_tensors is not None
+            and getattr(self, "intermediate_tensors", None) is not None
+            and not isinstance(intermediate_tensors, proxy_cls)
+        ):
+            intermediate_tensors = proxy_cls(
+                intermediate_tensors, self.intermediate_tensors, self
+            )
+        return orig_execute(self, scheduler_output, intermediate_tensors, *args, **kwargs)
+
+    GPUModelRunner.execute_model = _wrapped_execute_model  # type: ignore[method-assign]
+    GPUModelRunner._q4s_pp_pad_patched = True  # type: ignore[attr-defined]
+    return True
+
+
+def _get_fused_ring(handler: Any, min_rows: int) -> torch.Tensor:
+    width = int(handler.packet_width) + 2
+    ring = getattr(handler, "_q4s_fused_ring", None)
+    if ring is None or ring.shape[1] < min_rows or ring.shape[2] != width:
+        cap = max(int(handler.req_idx_gen_np.shape[0]), min_rows)
+        ring = torch.empty(
+            (_RING_SLOTS, cap, width),
+            dtype=torch.int64,
+            device=handler.device,
+        )
+        handler._q4s_fused_ring = ring
+        handler._q4s_fused_step = 0
+    step = int(getattr(handler, "_q4s_fused_step", 0))
+    handler._q4s_fused_step = step + 1
+    return ring[step % _RING_SLOTS, :min_rows]
+
+
+def _patch_pp_handler_fused_bcast() -> bool:
+    if not fused_bcast_enabled():
+        return False
+    try:
+        from vllm.v1.worker.gpu import pp_utils
+    except Exception as exc:
+        log.debug("q4sfuse.pp_fastpath: V2 pp_utils unavailable (%s)", exc)
+        return False
+
+    handler_cls = getattr(pp_utils, "PPHandler", None)
+    if handler_cls is None or getattr(handler_cls, "_q4s_fused_bcast_patched", False):
+        return handler_cls is not None
+
+    compute_mask = pp_utils.compute_need_sampled_mask
+    pending_cls = pp_utils.PendingRecv
+
+    def _fused_receive(self, input_batch) -> bool:
+        assert not self.is_last_rank
+        need_sampled_mask = compute_mask(input_batch)
+        if need_sampled_mask is None:
+            return False
+
+        gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
+        num_reqs = int(input_batch.num_reqs)
+        with torch.cuda.stream(self.broadcast_stream):
+            self.broadcast_stream.wait_stream(self.main_stream)
+            pkt = _get_fused_ring(self, num_reqs)
+            torch.distributed.broadcast(
+                pkt, src=self.last_rank, group=self.broadcast_group
+            )
+            sampled_tokens = pkt[:, : self.max_sample_len]
+            draft_tokens = (
+                pkt[:, self.max_sample_len : self.packet_width]
+                if self.max_draft_len
+                else None
+            )
+            num_sampled = pkt[:, self.packet_width].to(torch.int32)
+            num_rejected = pkt[:, self.packet_width + 1].to(torch.int32)
+            event = self.broadcast_stream.record_event()
+            if pkt.is_cuda:
+                pkt.record_stream(self.main_stream)
+                num_sampled.record_stream(self.main_stream)
+                num_rejected.record_stream(self.main_stream)
+
+        self.queue.append(
+            pending_cls(
+                event=event,
+                sampled_tokens=sampled_tokens,
+                draft_tokens=draft_tokens,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                idx_mapping=input_batch.idx_mapping,
+                idx_mapping_np=input_batch.idx_mapping_np,
+                need_sampled_mask=need_sampled_mask,
+                gen_at_receive_np=gen_at_receive_np,
+            )
+        )
+        return bool(need_sampled_mask.all())
+
+    def _fused_broadcast(
+        self,
+        sampled_token_ids: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        input_batch,
+        draft_token_ids: torch.Tensor | None = None,
+    ) -> None:
+        assert self.is_last_rank
+        if compute_mask(input_batch) is None:
+            return
+
+        if sampled_token_ids.dtype != torch.int64 or sampled_token_ids.ndim != 2:
+            raise ValueError("sampled_token_ids must be a 2D int64 tensor")
+        if sampled_token_ids.shape[1] > self.max_sample_len:
+            raise ValueError("sampled token width exceeds the PP receive contract")
+        if self.max_draft_len:
+            if draft_token_ids is None:
+                raise ValueError("DFlash PP broadcast requires next-step draft tokens")
+            if draft_token_ids.dtype != torch.int64 or draft_token_ids.ndim != 2:
+                raise ValueError("draft_token_ids must be a 2D int64 tensor")
+            if draft_token_ids.shape != (sampled_token_ids.shape[0], self.max_draft_len):
+                raise ValueError("draft token shape does not match the PP contract")
+
+        num_reqs = int(sampled_token_ids.shape[0])
+        samp_w = int(sampled_token_ids.shape[1])
+        with torch.cuda.stream(self.broadcast_stream):
+            self.broadcast_stream.wait_stream(self.main_stream)
+            pkt = _get_fused_ring(self, num_reqs)
+            if samp_w < self.max_sample_len:
+                pkt[:, samp_w : self.max_sample_len].fill_(-1)
+            pkt[:, :samp_w].copy_(sampled_token_ids)
+            if draft_token_ids is not None:
+                pkt[:, self.max_sample_len : self.packet_width].copy_(draft_token_ids)
+            pkt[:, self.packet_width].copy_(num_sampled)
+            pkt[:, self.packet_width + 1].copy_(num_rejected)
+            torch.distributed.broadcast(
+                pkt, src=self.last_rank, group=self.broadcast_group
+            )
+            if pkt.is_cuda:
+                for tensor in (
+                    pkt,
+                    sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
+                ):
+                    tensor.record_stream(self.broadcast_stream)
+                if draft_token_ids is not None:
+                    draft_token_ids.record_stream(self.broadcast_stream)
+
+    handler_cls.receive = _fused_receive  # type: ignore[method-assign]
+    handler_cls.broadcast = _fused_broadcast  # type: ignore[method-assign]
+    handler_cls._q4s_fused_bcast_patched = True  # type: ignore[attr-defined]
+    return True
+
+
+def install() -> None:
+    global _INSTALLED
+    if _INSTALLED or not enabled():
+        return
+    _INSTALLED = True
+
+    pad_ok = _patch_v2_runner_pp_pad()
+    bcast_ok = _patch_pp_handler_fused_bcast()
+    if pad_ok or bcast_ok:
+        log.info(
+            "q4sfuse.pp_fastpath: installed V2 PP fastpaths "
+            "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s)",
+            pad_ok,
+            bcast_ok,
+        )

@@ -35,7 +35,7 @@ def _stub_pkg(name: str, attrs: dict | None = None):
     sys.modules[name] = m
     return m
 
-for _pkg in ("psutil", "cloudpickle", "msgspec", "zmq", "zmq.asyncio", "ray", "cbor2", "pybase64", "blake3", "prometheus_client", "torch._opaque_base", "cachetools", "einops", "PIL", "PIL.Image", "PIL.ImageOps", "cpuinfo", "pynvml", "gguf", "gguf.constants", "gguf.quants", "llguidance", "xgrammar", "outlines", "compressed_tensors", "compressed_tensors.quantization", "compressed_tensors.config", "openai_harmony", "mistral_common", "opentelemetry", "opentelemetry.trace", "opentelemetry.context", "opentelemetry.baggage", "opentelemetry.propagate", "opentelemetry.semconv", "opentelemetry.semconv.trace", "setproctitle", "ninja", "scipy", "scipy.spatial"):
+for _pkg in ("psutil", "cloudpickle", "msgspec", "zmq", "zmq.asyncio", "ray", "cbor2", "pybase64", "blake3", "prometheus_client", "torch._opaque_base", "cachetools", "einops", "PIL", "PIL.Image", "PIL.ImageOps", "cpuinfo", "pynvml", "gguf", "gguf.constants", "gguf.quants", "llguidance", "xgrammar", "outlines", "compressed_tensors", "compressed_tensors.quantization", "compressed_tensors.config", "openai_harmony", "mistral_common", "opentelemetry", "opentelemetry.trace", "opentelemetry.context", "opentelemetry.baggage", "opentelemetry.propagate", "opentelemetry.semconv", "opentelemetry.semconv.trace", "setproctitle", "ninja", "scipy", "scipy.spatial", "scipy.optimize"):
     try:
         __import__(_pkg)
     except ImportError:

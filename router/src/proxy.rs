@@ -11,12 +11,30 @@ use axum::Json;
 use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+static PD_REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_pd_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = PD_REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("pd_{:016x}_{:08x}", nanos, seq)
+}
+
+fn cleanup_pd_slot(shm_dir: &str, pd_id: &str) {
+    let mut p = PathBuf::from(shm_dir);
+    p.push(pd_id);
+    let _ = std::fs::remove_dir_all(p);
+}
 
 pub struct AppState {
     pub sched: Arc<Mutex<ElasticScheduler>>,
@@ -120,6 +138,9 @@ pub async fn handle_dp_status(State(state): State<Arc<AppState>>) -> Response {
         .collect();
     let payload = json!({
         "router": "neuromance-router-rs",
+        "pd_disagg_configured": sched.config.pd_disagg,
+        "pd_disagg_active": sched.is_pd_active(),
+        "pd_shm_dir": sched.config.pd_shm_dir,
         "backends": backends,
         "prefix_affinity_hits": sched.stats.prefix_hits,
         "prefix_affinity_misses": sched.stats.prefix_misses,
@@ -128,6 +149,9 @@ pub async fn handle_dp_status(State(state): State<Arc<AppState>>) -> Response {
         "prefix_entries": sched.prefix_entries(),
         "tokenize_fastpath_bypasses": sched.stats.tokenize_bypasses,
         "tokenize_calls": sched.stats.tokenize_calls,
+        "pd_requests_total": sched.stats.pd_requests_total,
+        "pd_stage1_only_total": sched.stats.pd_stage1_only_total,
+        "pd_prefill_ms_sum": sched.stats.pd_prefill_ms_sum,
         "shm_ring": sched.shm_snap,
     });
     Json(payload).into_response()
@@ -433,10 +457,43 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
 
     let is_infer = is_infer_path(&method, &path);
     let mut parsed_json: Option<Value> = None;
-    let (backend_id, backend_url, prefix_hit, est_prefill_tokens, text_bytes, img_count) = if is_infer {
-        if !body.is_empty() {
-            parsed_json = serde_json::from_slice::<Value>(&body).ok();
+    if is_infer && !body.is_empty() {
+        parsed_json = serde_json::from_slice::<Value>(&body).ok();
+    }
+
+    // --- 2-Stage Disaggregated Prefill (P) -> Decode (D) Orchestration ---
+    if is_infer && matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions") {
+        if parsed_json.as_ref().and_then(|v| v.as_object()).is_some() {
+            let probe = extract_prefix_probe(parsed_json.as_ref());
+            let needs_vision = probe.img_count > 0 || has_multimodal_bytes(&body);
+            let tb = probe.text_bytes;
+            let ic = probe.img_count;
+            let pd_pair = {
+                let mut s = state.sched.lock().unwrap();
+                s.choose_pd_pair(&probe, needs_vision, Instant::now())
+            };
+            if let Some((p_dec, d_dec)) = pd_pair {
+                return handle_pd_disagg(
+                    state,
+                    &method,
+                    &path,
+                    &qs,
+                    req_headers,
+                    body,
+                    parsed_json.unwrap(),
+                    is_extended,
+                    needs_vision,
+                    tb,
+                    ic,
+                    p_dec,
+                    d_dec,
+                )
+                .await;
+            }
         }
+    }
+
+    let (backend_id, backend_url, prefix_hit, est_prefill_tokens, text_bytes, img_count) = if is_infer {
         let probe = extract_prefix_probe(parsed_json.as_ref());
         let needs_vision = probe.img_count > 0 || has_multimodal_bytes(&body);
         let tb = probe.text_bytes;
@@ -621,6 +678,301 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": format!("Upstream backend {} error: {}", backend_id, e)})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_pd_disagg(
+    state: Arc<AppState>,
+    method: &Method,
+    path: &str,
+    qs: &str,
+    req_headers: HeaderMap,
+    raw_body: Bytes,
+    mut orig_json: Value,
+    is_extended: bool,
+    needs_vision: bool,
+    text_bytes: usize,
+    img_count: usize,
+    p_dec: crate::scheduler::RouteDecision,
+    d_dec: crate::scheduler::RouteDecision,
+) -> Response {
+    let pd_shm_dir = state.sched.lock().unwrap().config.pd_shm_dir.clone();
+
+    if !is_extended {
+        match enforce_lan_context_cap(
+            &state,
+            &p_dec.backend_url,
+            path,
+            raw_body,
+            Some(&mut orig_json),
+            text_bytes,
+            img_count,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(err_resp) => return err_resp,
+        }
+    }
+
+    let pd_id = next_pd_id();
+    let orig_obj = orig_json.as_object().cloned().unwrap_or_default();
+    let orig_stream = orig_obj
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (max_field, orig_max) = if let Some(v) = orig_obj.get("max_completion_tokens") {
+        ("max_completion_tokens", v.as_i64())
+    } else if let Some(v) = orig_obj.get("max_tokens") {
+        ("max_tokens", v.as_i64())
+    } else {
+        ("max_tokens", None)
+    };
+
+    // --- Stage 1: Prefill on P (max_tokens=1, non-streaming, export KV+GDN to /dev/shm) ---
+    let mut p_obj = orig_obj.clone();
+    p_obj.insert("stream".into(), Value::Bool(false));
+    p_obj.remove("stream_options");
+    p_obj.remove("max_completion_tokens");
+    p_obj.insert("max_tokens".into(), Value::from(1));
+    p_obj.insert(
+        "kv_transfer_params".into(),
+        json!({"do_remote_decode": true, "pd_id": pd_id}),
+    );
+    let p_bytes = match serde_json::to_vec(&Value::Object(p_obj)) {
+        Ok(b) => Bytes::from(b),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("PD Stage 1 serialize error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let t_p0 = Instant::now();
+    let p_guard = InFlightGuard::acquire(
+        Arc::clone(&state.sched),
+        p_dec.backend_id,
+        p_dec.est_prefill_tokens,
+    );
+    let p_url = format!("{}{}{}", p_dec.backend_url, path, qs);
+    let mut p_rb = state.client.request(method.clone(), &p_url);
+    for (k, v) in &req_headers {
+        if !is_hop_by_hop(k.as_str()) {
+            p_rb = p_rb.header(k.as_str(), v.as_bytes());
+        }
+    }
+    p_rb = p_rb.header(http::header::CONTENT_TYPE, "application/json");
+    p_rb = p_rb.body(p_bytes);
+
+    let p_resp = match p_rb.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            drop(p_guard);
+            cleanup_pd_slot(&pd_shm_dir, &pd_id);
+            eprintln!(
+                "[neuromance-router] PD Stage 1 error to P {} ({}): {}",
+                p_dec.backend_id, p_url, e
+            );
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("PD Stage 1 error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let p_status = StatusCode::from_u16(p_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let p_raw = p_resp.bytes().await.unwrap_or_default();
+    drop(p_guard);
+    let p_ms = t_p0.elapsed().as_secs_f64() * 1000.0;
+
+    if !p_status.is_success() {
+        cleanup_pd_slot(&pd_shm_dir, &pd_id);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        return (p_status, hdrs, p_raw).into_response();
+    }
+
+    let mut p_json: Value = match serde_json::from_slice(&p_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_pd_slot(&pd_shm_dir, &pd_id);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("PD Stage 1 invalid JSON: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let finish_reason = p_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c0| c0.get("finish_reason"))
+        .and_then(|f| f.as_str())
+        .map(|s| s.to_string());
+
+    let single_tok_done = orig_max == Some(1) || finish_reason.as_deref() == Some("stop");
+    if single_tok_done {
+        cleanup_pd_slot(&pd_shm_dir, &pd_id);
+        {
+            let mut s = state.sched.lock().unwrap();
+            s.stats.pd_requests_total += 1;
+            s.stats.pd_stage1_only_total += 1;
+            s.stats.pd_prefill_ms_sum += p_ms;
+        }
+        if let Some(obj) = p_json.as_object_mut() {
+            obj.remove("kv_transfer_params");
+        }
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(HeaderName::from_static("x-pd-mode"), HeaderValue::from_static("stage1-only"));
+        if let Ok(hv) = HeaderValue::from_str(&format!("{:.1}", p_ms)) {
+            hdrs.insert(HeaderName::from_static("x-pd-prefill-ms"), hv);
+        }
+        if !orig_stream {
+            return (StatusCode::OK, hdrs, Json(p_json)).into_response();
+        }
+        // Synthesize single SSE chunk + [DONE] for stream=true with 1-token completion.
+        let sse_chunk = if path == "/v1/chat/completions" {
+            let c0 = p_json
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let msg = c0.get("message").cloned().unwrap_or_else(|| json!({}));
+            json!({
+                "id": p_json.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-pd")),
+                "object": "chat.completion.chunk",
+                "created": p_json.get("created").cloned().unwrap_or_else(|| json!(0)),
+                "model": p_json.get("model").cloned().unwrap_or_else(|| json!("")),
+                "choices": [{
+                    "index": 0,
+                    "delta": msg,
+                    "finish_reason": finish_reason,
+                }],
+                "usage": p_json.get("usage").cloned(),
+            })
+        } else {
+            p_json.clone()
+        };
+        let sse_body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(&sse_chunk).unwrap_or_default()
+        );
+        hdrs.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        return (StatusCode::OK, hdrs, sse_body).into_response();
+    }
+
+    // --- Stage 2: Decode on D (PP2-D loads KV+GDN from /dev/shm & decodes from token 1) ---
+    {
+        let mut s = state.sched.lock().unwrap();
+        s.stats.pd_requests_total += 1;
+        s.stats.pd_prefill_ms_sum += p_ms;
+    }
+
+    let mut d_obj = orig_obj;
+    d_obj.insert(
+        "kv_transfer_params".into(),
+        json!({"do_remote_prefill": true, "pd_id": pd_id}),
+    );
+    if let Some(m) = orig_max {
+        if m > 1 {
+            d_obj.insert(max_field.into(), Value::from(m - 1));
+        }
+    }
+    if needs_vision && path == "/v1/chat/completions" {
+        // Vision was encoded on P; pd_api_hook on D loads exact prompt_token_ids from /dev/shm.
+        d_obj.insert(
+            "messages".into(),
+            json!([{"role": "user", "content": "pd"}]),
+        );
+    }
+    let d_bytes = match serde_json::to_vec(&Value::Object(d_obj)) {
+        Ok(b) => Bytes::from(b),
+        Err(e) => {
+            cleanup_pd_slot(&pd_shm_dir, &pd_id);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("PD Stage 2 serialize error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let d_guard = InFlightGuard::acquire(Arc::clone(&state.sched), d_dec.backend_id, 1);
+    let d_url = format!("{}{}{}", d_dec.backend_url, path, qs);
+    let mut d_rb = state.client.request(method.clone(), &d_url);
+    for (k, v) in &req_headers {
+        if !is_hop_by_hop(k.as_str()) {
+            d_rb = d_rb.header(k.as_str(), v.as_bytes());
+        }
+    }
+    d_rb = d_rb.header(http::header::CONTENT_TYPE, "application/json");
+    d_rb = d_rb.body(d_bytes);
+
+    match d_rb.send().await {
+        Ok(up) => {
+            let status =
+                StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            if !status.is_success() {
+                cleanup_pd_slot(&pd_shm_dir, &pd_id);
+            }
+            let mut resp_headers = HeaderMap::new();
+            for (k, v) in up.headers() {
+                if !is_hop_by_hop(k.as_str()) {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(k.as_str().as_bytes()),
+                        HeaderValue::from_bytes(v.as_bytes()),
+                    ) {
+                        resp_headers.append(hn, hv);
+                    }
+                }
+            }
+            resp_headers.insert(HeaderName::from_static("x-pd-mode"), HeaderValue::from_static("disagg"));
+            if let Ok(hv) = HeaderValue::from_str(&p_dec.backend_id.to_string()) {
+                resp_headers.insert(HeaderName::from_static("x-pd-prefill-replica"), hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&d_dec.backend_id.to_string()) {
+                resp_headers.insert(HeaderName::from_static("x-pd-decode-replica"), hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&format!("{:.1}", p_ms)) {
+                resp_headers.insert(HeaderName::from_static("x-pd-prefill-ms"), hv);
+            }
+            resp_headers.insert(
+                HeaderName::from_static("x-dp-prefix-hit"),
+                HeaderValue::from_static(if d_dec.prefix_hit { "1" } else { "0" }),
+            );
+
+            let stream = PrefillTrackingStream {
+                inner: Box::pin(up.bytes_stream()),
+                guard: Some(d_guard),
+            };
+            (status, resp_headers, Body::from_stream(stream)).into_response()
+        }
+        Err(e) => {
+            drop(d_guard);
+            cleanup_pd_slot(&pd_shm_dir, &pd_id);
+            eprintln!(
+                "[neuromance-router] PD Stage 2 error to D {} ({}): {}",
+                d_dec.backend_id, d_url, e
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("PD Stage 2 error: {}", e)})),
             )
                 .into_response()
         }

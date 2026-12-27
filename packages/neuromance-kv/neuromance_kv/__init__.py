@@ -57,8 +57,15 @@ def register() -> None:
                 cls_name,
             )
 
+    try:
+        from .pd_api_hook import install_pd_decode_api_hook
+
+        install_pd_decode_api_hook()
+    except Exception as exc:
+        logger.debug("neuromance_kv: pd_api_hook skipped: %s", exc)
+
     _REGISTERED = True
     logger.info(
         "neuromance_kv: registered NeuromanceTieredOffloadingSpec, "
-        "neuromance_flash_ring, and neuromance_shm_ring (with honeycomb_* aliases)"
+        "neuromance_flash_ring, neuromance_shm_ring, and PD API hook (with honeycomb_* aliases)"
     )

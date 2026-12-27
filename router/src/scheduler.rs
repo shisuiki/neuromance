@@ -31,6 +31,9 @@ pub struct RouterStats {
     pub shm_assisted_spills: u64,
     pub tokenize_bypasses: u64,
     pub tokenize_calls: u64,
+    pub pd_requests_total: u64,
+    pub pd_stage1_only_total: u64,
+    pub pd_prefill_ms_sum: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +125,120 @@ impl ElasticScheduler {
 
     pub fn any_healthy(&self) -> bool {
         self.backends.iter().any(|b| b.healthy)
+    }
+
+    /// True when 2-stage disaggregated Prefill (`P`) -> Decode (`D`) orchestration is enabled
+    /// and at least one healthy `PrefillPreferred` and one healthy `DecodePreferred` exist.
+    pub fn is_pd_active(&self) -> bool {
+        if !self.config.pd_disagg {
+            return false;
+        }
+        let has_p = self
+            .backends
+            .iter()
+            .any(|b| b.healthy && b.spec.role == BackendRole::PrefillPreferred);
+        let has_d = self
+            .backends
+            .iter()
+            .any(|b| b.healthy && b.spec.role == BackendRole::DecodePreferred);
+        has_p && has_d
+    }
+
+    /// Choose a `(Prefill, Decode)` backend pair for 2-stage disaggregated serving.
+    /// Vision is routed exclusively to `P`; `D` is chosen purely by decode load & prefix affinity.
+    pub fn choose_pd_pair(
+        &mut self,
+        probe: &PrefixProbe,
+        needs_vision: bool,
+        now: Instant,
+    ) -> Option<(RouteDecision, RouteDecision)> {
+        if !self.is_pd_active() {
+            return None;
+        }
+
+        let mut p_cands: Vec<usize> = self
+            .backends
+            .iter()
+            .filter(|b| b.healthy && b.spec.role == BackendRole::PrefillPreferred)
+            .map(|b| b.spec.id)
+            .collect();
+        if needs_vision {
+            let vis: Vec<usize> = p_cands
+                .iter()
+                .copied()
+                .filter(|&i| self.backends[i].spec.supports_vision)
+                .collect();
+            if !vis.is_empty() {
+                p_cands = vis;
+            }
+        }
+        let d_cands: Vec<usize> = self
+            .backends
+            .iter()
+            .filter(|b| b.healthy && b.spec.role == BackendRole::DecodePreferred)
+            .map(|b| b.spec.id)
+            .collect();
+        if p_cands.is_empty() || d_cands.is_empty() {
+            return None;
+        }
+
+        let est_tokens = Self::estimate_prefill_tokens(probe);
+
+        // Pick P node with smallest queued prefill time.
+        let p_id = *p_cands
+            .iter()
+            .min_by(|&&a, &&b| {
+                let ca = (self.backends[a].in_flight_prefill_tokens as f64)
+                    / self.backends[a].spec.prefill_tps.max(1.0);
+                let cb = (self.backends[b].in_flight_prefill_tokens as f64)
+                    / self.backends[b].spec.prefill_tps.max(1.0);
+                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+
+        // Pick D pool replica using prefix affinity (for local V100 KV hits) + decode load.
+        let d_set: HashSet<usize> = d_cands.iter().copied().collect();
+        let pref_d = self.prefix_table.lookup(&probe.lookup_keys, &d_set, now);
+        let best_d = *d_cands
+            .iter()
+            .min_by(|&&a, &&b| {
+                let ca = self.backend_cost(a, 1);
+                let cb = self.backend_cost(b, 1);
+                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+
+        let (d_id, d_hit) = if let Some((pref_idx, _)) = pref_d {
+            if pref_idx == best_d
+                || self.backend_cost(pref_idx, 1)
+                    < self.backend_cost(best_d, 1) + (self.config.spill_delta as f64)
+            {
+                self.stats.prefix_hits += 1;
+                (pref_idx, true)
+            } else {
+                self.stats.prefix_misses += 1;
+                (best_d, false)
+            }
+        } else {
+            self.stats.prefix_misses += 1;
+            (best_d, false)
+        };
+        self.prefix_table.record(&probe.record_keys, d_id, now);
+
+        Some((
+            RouteDecision {
+                backend_id: p_id,
+                backend_url: self.backends[p_id].spec.url.clone(),
+                prefix_hit: false,
+                est_prefill_tokens: est_tokens,
+            },
+            RouteDecision {
+                backend_id: d_id,
+                backend_url: self.backends[d_id].spec.url.clone(),
+                prefix_hit: d_hit,
+                est_prefill_tokens: 1,
+            },
+        ))
     }
 
     pub fn first_healthy(&self) -> Option<(usize, String)> {
@@ -417,8 +534,32 @@ mod tests {
                 None
             },
             poll_ms: 500,
+            pd_disagg: false,
+            pd_shm_dir: None,
         };
         RouterConfig::from_cli_and_env(args)
+    }
+
+    #[test]
+    fn choose_pd_pair_routes_vision_to_p_and_decode_to_d() {
+        let mut cfg = test_config(false);
+        cfg.pd_disagg = true;
+        cfg.backends[0].role = BackendRole::PrefillPreferred;
+        cfg.backends[0].supports_vision = true;
+        cfg.backends[1].role = BackendRole::DecodePreferred;
+        cfg.backends[1].supports_vision = false;
+
+        let mut sched = ElasticScheduler::new(cfg);
+        assert!(sched.is_pd_active());
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "describe"}
+        ]}]});
+        let probe = extract_prefix_probe(Some(&body));
+        let (p_dec, d_dec) = sched.choose_pd_pair(&probe, true, Instant::now()).unwrap();
+        assert_eq!(p_dec.backend_id, 0);
+        assert_eq!(d_dec.backend_id, 1);
+        assert_eq!(d_dec.est_prefill_tokens, 1);
     }
 
     #[test]

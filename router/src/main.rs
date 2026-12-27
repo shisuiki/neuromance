@@ -101,6 +101,8 @@ async fn main() {
     let poll_ms = cfg.poll_ms;
     let shm_watcher = cfg.shm_ring_dir.as_deref().map(ShmRingWatcher::new);
 
+    let pd_disagg = cfg.pd_disagg;
+    let pd_shm_dir = cfg.pd_shm_dir.clone();
     let backend_urls: Vec<String> = cfg.backends.iter().map(|b| b.url.clone()).collect();
     let shm_desc = cfg
         .shm_ring_dir
@@ -155,8 +157,8 @@ async fn main() {
         .with_state(state);
 
     eprintln!(
-        "[neuromance-router] Listening on {} -> {:?} (shm_ring={}, poll_ms={})",
-        bind_addr, backend_urls, shm_desc, poll_ms
+        "[neuromance-router] Listening on {} -> {:?} (pd_disagg={}, pd_shm={}, shm_ring={}, poll_ms={})",
+        bind_addr, backend_urls, pd_disagg, pd_shm_dir, shm_desc, poll_ms
     );
 
     let listener = TcpListener::bind(&bind_addr)

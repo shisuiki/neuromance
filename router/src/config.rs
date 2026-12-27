@@ -43,6 +43,15 @@ pub struct CliArgs {
     /// Background health + /metrics scrape interval in milliseconds.
     #[arg(long, default_value_t = 500)]
     pub poll_ms: u64,
+
+    /// Enable 2-stage disaggregated Prefill (P) -> Decode (D) orchestration via /dev/shm.
+    /// Also auto-enabled whenever both DP_PREFILL_BACKENDS and DP_DECODE_BACKENDS are set.
+    #[arg(long, default_value_t = false)]
+    pub pd_disagg: bool,
+
+    /// Shared /dev/shm directory used by HoneycombPDConnector (default /dev/shm/honeycomb_pd).
+    #[arg(long)]
+    pub pd_shm_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +60,8 @@ pub struct RouterConfig {
     pub port: u16,
     pub backends: Vec<BackendSpec>,
     pub shm_ring_dir: Option<String>,
+    pub pd_disagg: bool,
+    pub pd_shm_dir: String,
     pub poll_ms: u64,
     pub lan_max_model_len: usize,
     pub max_visual_tokens_per_img: usize,
@@ -101,7 +112,7 @@ impl RouterConfig {
         let default_prefill_tps = env_f64("DP_BACKEND_PREFILL_TPS", 13500.0);
         let default_decode_tps = env_f64("DP_BACKEND_DECODE_TPS", 420.0);
 
-        let backends = args
+        let backends: Vec<BackendSpec> = args
             .backends
             .iter()
             .enumerate()
@@ -130,11 +141,32 @@ impl RouterConfig {
             })
             .collect();
 
+        let has_p = backends.iter().any(|b| b.role == BackendRole::PrefillPreferred);
+        let has_d = backends.iter().any(|b| b.role == BackendRole::DecodePreferred);
+        let env_pd = env::var("DP_PD_DISAGG")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !s.is_empty() && !matches!(s.as_str(), "0" | "false" | "no" | "off")
+            });
+        let pd_disagg = env_pd.unwrap_or(args.pd_disagg || (has_p && has_d));
+        let pd_shm_dir = args
+            .pd_shm_dir
+            .or_else(|| {
+                env::var("HONEYCOMB_PD_SHM_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "/dev/shm/honeycomb_pd".to_string());
+
         Self {
             host: args.host,
             port: args.port,
             backends,
             shm_ring_dir,
+            pd_disagg,
+            pd_shm_dir,
             poll_ms: args.poll_ms.max(100),
             lan_max_model_len: env_usize("DP_LAN_MAX_MODEL_LEN", 98304),
             max_visual_tokens_per_img: env_usize("DP_MAX_VISUAL_TOKENS_PER_IMG", 2048),

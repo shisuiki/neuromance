@@ -216,6 +216,26 @@ pub fn aggregate_metrics(valid_texts: &[String], sched: &ElasticScheduler) -> St
         "vllm_dp_router_shm_ring_fill_ratio {}",
         fmt_prom_float(sched.shm_snap.fill_ratio)
     );
+    let _ = writeln!(
+        out,
+        "vllm_dp_router_pd_active {}",
+        if sched.is_pd_active() { 1 } else { 0 }
+    );
+    let _ = writeln!(
+        out,
+        "vllm_dp_router_pd_requests_total {}",
+        sched.stats.pd_requests_total
+    );
+    let _ = writeln!(
+        out,
+        "vllm_dp_router_pd_stage1_only_total {}",
+        sched.stats.pd_stage1_only_total
+    );
+    let _ = writeln!(
+        out,
+        "vllm_dp_router_pd_prefill_ms_sum {}",
+        fmt_prom_float(sched.stats.pd_prefill_ms_sum)
+    );
     out
 }
 
@@ -251,6 +271,8 @@ vllm:generation_tokens_total{engine="1",model_name="q4"} 250
             ],
             shm_ring_dir: None,
             poll_ms: 500,
+            pd_disagg: false,
+            pd_shm_dir: None,
         });
         let sched = ElasticScheduler::new(cfg);
         let out = aggregate_metrics(&[m0.to_string(), m1.to_string()], &sched);

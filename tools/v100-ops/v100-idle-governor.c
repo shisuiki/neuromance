@@ -39,6 +39,7 @@ typedef nvmlReturn_t (*fn_init_t)(void);
 typedef nvmlReturn_t (*fn_shutdown_t)(void);
 typedef nvmlReturn_t (*fn_get_count_t)(unsigned int *);
 typedef nvmlReturn_t (*fn_get_handle_t)(unsigned int, nvmlDevice_t *);
+typedef nvmlReturn_t (*fn_get_name_t)(nvmlDevice_t, char *, unsigned int);
 typedef nvmlReturn_t (*fn_get_util_t)(nvmlDevice_t, nvmlUtilization_t *);
 typedef nvmlReturn_t (*fn_get_power_t)(nvmlDevice_t, unsigned int *);
 typedef nvmlReturn_t (*fn_set_lgc_t)(nvmlDevice_t, unsigned int, unsigned int);
@@ -49,6 +50,7 @@ static fn_init_t nvml_init;
 static fn_shutdown_t nvml_shutdown;
 static fn_get_count_t nvml_get_count;
 static fn_get_handle_t nvml_get_handle;
+static fn_get_name_t nvml_get_name;
 static fn_get_util_t nvml_get_util;
 static fn_get_power_t nvml_get_power;
 static fn_set_lgc_t nvml_set_lgc;
@@ -196,6 +198,7 @@ int main(void) {
     nvml_shutdown = (fn_shutdown_t)must_sym(lib, "nvmlShutdown");
     nvml_get_count = (fn_get_count_t)must_sym(lib, "nvmlDeviceGetCount_v2");
     nvml_get_handle = (fn_get_handle_t)must_sym(lib, "nvmlDeviceGetHandleByIndex_v2");
+    nvml_get_name = (fn_get_name_t)must_sym(lib, "nvmlDeviceGetName");
     nvml_get_util = (fn_get_util_t)must_sym(lib, "nvmlDeviceGetUtilizationRates");
     nvml_get_power = (fn_get_power_t)must_sym(lib, "nvmlDeviceGetPowerUsage");
     nvml_set_lgc = (fn_set_lgc_t)must_sym(lib, "nvmlDeviceSetGpuLockedClocks");
@@ -208,36 +211,55 @@ int main(void) {
         return 1;
     }
 
-    unsigned int n_gpus = 0;
-    if ((rc = nvml_get_count(&n_gpus)) != 0 || n_gpus == 0 || n_gpus > MAX_GPUS) {
-        fprintf(stderr, "v100-idle-governor: unexpected GPU count=%u rc=%d\n", n_gpus, rc);
+    unsigned int total_gpus = 0;
+    if ((rc = nvml_get_count(&total_gpus)) != 0 || total_gpus == 0 || total_gpus > MAX_GPUS) {
+        fprintf(stderr, "v100-idle-governor: unexpected GPU count=%u rc=%d\n", total_gpus, rc);
         nvml_shutdown();
         return 1;
     }
 
     pool_t pool;
     memset(&pool, 0, sizeof(pool));
-    pool.n_gpus = n_gpus;
     pool.idle_mhz = idle_mhz;
     pthread_mutex_init(&pool.mu, NULL);
     pthread_cond_init(&pool.cv_go, NULL);
     pthread_cond_init(&pool.cv_done, NULL);
 
-    worker_arg_t wargs[MAX_GPUS];
-    for (unsigned int i = 0; i < n_gpus; i++) {
-        if ((rc = nvml_get_handle(i, &pool.handles[i])) != 0) {
+    unsigned int n_gpus = 0;
+    unsigned int gpu_ids[MAX_GPUS] = {0};
+    for (unsigned int i = 0; i < total_gpus; i++) {
+        nvmlDevice_t h = NULL;
+        if ((rc = nvml_get_handle(i, &h)) != 0) {
             fprintf(stderr, "v100-idle-governor: get_handle(%u) failed: %s\n", i, nvml_err_str(rc));
             nvml_shutdown();
             return 1;
         }
+        char name[96] = {0};
+        if (nvml_get_name(h, name, sizeof(name)) == 0 && strstr(name, "V100") == NULL) {
+            printf("v100-idle-governor: skipping non-V100 GPU %u (%s)\n", i, name);
+            continue;
+        }
+        pool.handles[n_gpus] = h;
+        gpu_ids[n_gpus] = i;
+        n_gpus++;
+    }
+    if (n_gpus == 0) {
+        fprintf(stderr, "v100-idle-governor: no V100 GPUs found\n");
+        nvml_shutdown();
+        return 0;
+    }
+    pool.n_gpus = n_gpus;
+
+    worker_arg_t wargs[MAX_GPUS];
+    for (unsigned int i = 0; i < n_gpus; i++) {
         wargs[i].pool = &pool;
         wargs[i].idx = i;
         pthread_create(&pool.threads[i], NULL, worker_fn, &wargs[i]);
     }
 
     pool_exec(&pool, OP_UNLOCK);
-    printf("v100-idle-governor: started for %u GPUs (idle_sec=%.1f, idle_mhz=%u, wake_delta=%.1fW, sleep_poll=%ums, active_poll=%ums)\n",
-           n_gpus, idle_sec, idle_mhz, wake_delta_mw / 1000.0, sleep_poll_ms, active_poll_ms);
+    printf("v100-idle-governor: started for %u V100 GPUs of %u total (idle_sec=%.1f, idle_mhz=%u, wake_delta=%.1fW, sleep_poll=%ums, active_poll=%ums)\n",
+           n_gpus, total_gpus, idle_sec, idle_mhz, wake_delta_mw / 1000.0, sleep_poll_ms, active_poll_ms);
 
     bool locked = false;
     double last_active_t = now_monotonic_s();
@@ -308,7 +330,7 @@ int main(void) {
                     if ((double)pwr_mw[i] > base_mw[i] + (double)wake_delta_mw) {
                         should_wake = true;
                         snprintf(reason, sizeof(reason), "gpu%u pwr=%.1fW (+%.1fW over %.1fW base)",
-                                 i, pwr_mw[i] / 1000.0, (pwr_mw[i] - base_mw[i]) / 1000.0,
+                                 gpu_ids[i], pwr_mw[i] / 1000.0, (pwr_mw[i] - base_mw[i]) / 1000.0,
                                  base_mw[i] / 1000.0);
                         break;
                     }

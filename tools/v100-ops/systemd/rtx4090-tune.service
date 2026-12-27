@@ -1,0 +1,19 @@
+[Unit]
+Description=RTX 4090-48G Compute Max-Q underclock/undervolt (2370 MHz cap, +100 MHz VF, 10001 MHz mem)
+After=nvidia-persistenced.service local-fs.target
+Wants=nvidia-persistenced.service
+Before=systemd-user-sessions.service user@1000.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Measured Max-Q knee on endmin RTX 4090-48G (GPU-3d34edbe-b973-8925-2dac-7b4f72899c75):
+#   - 2370 MHz cap + 100 MHz GPC VF offset: 95.6% mixed SM89 compute (100.7% INT8 TOPS = 532.6 TOPS)
+#     at 383.5 W vs 448.3 W stock (-65 W / -14.5%, +11.6% TF/W: 0.873 vs 0.782 TF/W).
+#   - mem -500: holds clamshell 48G GDDR6X at 10001 MHz under CUDA load (vBIOS already drops -250 MHz to 10251).
+#   - Scoped strictly to "RTX 4090" so 8x V100s remain completely untouched.
+ExecStart=/usr/bin/python3 /usr/local/sbin/gpu-tune-4090.py --match "RTX 4090" --lgc 210,2370 --gpc-offset 100 --mem-offset -500
+ExecStop=/usr/bin/python3 /usr/local/sbin/gpu-tune-4090.py --match "RTX 4090" --reset
+
+[Install]
+WantedBy=multi-user.target

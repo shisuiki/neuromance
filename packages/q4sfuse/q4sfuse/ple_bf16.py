@@ -272,6 +272,8 @@ def _ensure_cuda_in_path() -> None:
 
 def load_ple_uva_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
     global _EXT_MOD
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] != 7:
+        raise RuntimeError("q4sfuse.ple_bf16: q4s_ple_uva.cu is Volta (sm_70) only")
     if _EXT_MOD is not None and not force_rebuild:
         return _EXT_MOD
 

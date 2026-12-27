@@ -1,6 +1,6 @@
 # NEUROMANCE
 
-*(Formerly **Honeycomb** — named in tribute to William Gibson and RIM / Rimu of Kamitsubaki Studio.)*
+*(Formerly **Honeycomb** — named in tribute to William Gibson and RIM / 理芽 of Kamitsubaki Studio.)*
 
 [![CI](https://github.com/shisuiki/neuromance/actions/workflows/ci.yml/badge.svg)](https://github.com/shisuiki/neuromance/actions/workflows/ci.yml)
 [![Volta sm_70 CUDA Compile](https://github.com/shisuiki/neuromance/actions/workflows/sm70-cuda-build.yml/badge.svg)](https://github.com/shisuiki/neuromance/actions/workflows/sm70-cuda-build.yml)

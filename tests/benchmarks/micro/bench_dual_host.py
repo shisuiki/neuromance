@@ -228,9 +228,9 @@ uva_ext = load_inline(
 )
 
 # 256 MiB mapped pinned slab per GPU = 16384 pages of 16 KiB (1024 float4 per page)
-def bench_uva_group(gpus, slab_mb=256, n_pages=4096, iters=30):
-    vecs_per_page = 1024  # 16 KiB
-    total_pages = (slab_mb * 1024 * 1024) // (vecs_per_page * 16)
+def bench_uva_group(gpus, slab_mb=256, n_pages=4096, page_kb=16, iters=30):
+    vecs_per_page = (page_kb * 1024) // 16
+    total_pages = (slab_mb * 1024 * 1024) // (page_kb * 1024)
     slabs = [uva_ext.alloc_mapped_pinned_f32(slab_mb * 1024 * 1024 // 4) for _ in gpus]
     pids = [torch.randint(0, total_pages, (n_pages,), dtype=torch.int32, device=f"cuda:{g}") for g in gpus]
     outs = [torch.empty((n_pages,), dtype=torch.float32, device=f"cuda:{g}") for g in gpus]
@@ -248,7 +248,7 @@ def bench_uva_group(gpus, slab_mb=256, n_pages=4096, iters=30):
     for g in gpus:
         torch.cuda.synchronize(g)
     dt = time.perf_counter() - t0
-    gb_total = len(gpus) * n_pages * 16384 * iters / (1024**3)
+    gb_total = len(gpus) * n_pages * (page_kb * 1024) * iters / (1024**3)
     agg = gb_total / dt
     del slabs, pids, outs
     for g in gpus:
@@ -256,9 +256,10 @@ def bench_uva_group(gpus, slab_mb=256, n_pages=4096, iters=30):
             torch.cuda.empty_cache()
     return agg, agg / len(gpus)
 
-u0, _ = bench_uva_group([0])
-u4, _ = bench_uva_group([4])
-ua, ua_pg = bench_uva_group([0,1,2,3])
-ub, ub_pg = bench_uva_group([4,5,6,7])
-uab, uab_pg = bench_uva_group([0,1,2,3,4,5,6,7])
-print(f"  UVA 16KB gather | GPU0={u0:5.1f} GPU4={u4:5.1f} | GrpA(0-3)={ua:5.1f} ({ua_pg:4.1f}/gpu) | GrpB(4-7)={ub:5.1f} ({ub_pg:4.1f}/gpu) | DUAL(0-7)={uab:5.1f} GB/s ({uab/(ua+ub)*100:5.1f}% of A+B)")
+for pkb, npg in ((1, 16384), (4, 8192), (16, 4096)):
+    u0, _ = bench_uva_group([0], page_kb=pkb, n_pages=npg)
+    u4, _ = bench_uva_group([4], page_kb=pkb, n_pages=npg)
+    ua, ua_pg = bench_uva_group([0,1,2,3], page_kb=pkb, n_pages=npg)
+    ub, ub_pg = bench_uva_group([4,5,6,7], page_kb=pkb, n_pages=npg)
+    uab, uab_pg = bench_uva_group([0,1,2,3,4,5,6,7], page_kb=pkb, n_pages=npg)
+    print(f"  UVA {pkb:2d}KB gather | GPU0={u0:5.1f} GPU4={u4:5.1f} | GrpA(0-3)={ua:5.1f} ({ua_pg:4.1f}/gpu) | GrpB(4-7)={ub:5.1f} ({ub_pg:4.1f}/gpu) | DUAL(0-7)={uab:5.1f} GB/s ({uab/(ua+ub)*100:5.1f}% of A+B)")

@@ -4,7 +4,7 @@
 //! - Prefill-load-aware routing (tracks in-flight prefill tokens released at TTFT)
 //! - Multi-turn + chunked prompt prefix affinity (zero GIL, sub-millisecond overhead)
 //! - Read-only `neuromance_shm_ring` / `honeycomb_shm_ring` (`ring_g0.idx`) awareness for low-penalty cross-DP spill
-//! - Live `/metrics` KV-cache pressure scraping and future elastic PD `BackendRole` support
+//! - Live `/metrics` KV-cache pressure scraping and 2-stage disaggregated PD orchestration
 
 mod config;
 mod metrics;
@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 
 async fn probe_all(state: &Arc<AppState>, shm_watcher: Option<&ShmRingWatcher>) {
     let targets: Vec<(usize, String)> = {
-        let s = state.sched.lock().unwrap();
+        let s = state.sched.lock().unwrap_or_else(|e| e.into_inner());
         s.backends
             .iter()
             .map(|b| (b.spec.id, b.spec.url.clone()))
@@ -74,7 +74,7 @@ async fn probe_all(state: &Arc<AppState>, shm_watcher: Option<&ShmRingWatcher>) 
     let results = futures_util::future::join_all(futs).await;
     let shm_snap = shm_watcher.map(|w| w.probe());
 
-    let mut s = state.sched.lock().unwrap();
+    let mut s = state.sched.lock().unwrap_or_else(|e| e.into_inner());
     for (id, url, ok, tel) in results {
         if s.set_backend_health(id, ok) {
             eprintln!(

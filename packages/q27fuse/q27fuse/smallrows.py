@@ -103,7 +103,7 @@ def gdn_in_ext():
 
 
 def gdn_in_cfg(m: int) -> int:
-    ext = gdn_in_ext()
+    gdn_in_ext()
     return _GI_IDX[next(n for r, n in GDNIN_CFG if m <= r)]
 
 

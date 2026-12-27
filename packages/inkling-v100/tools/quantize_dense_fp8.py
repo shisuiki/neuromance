@@ -4,7 +4,7 @@
 Reads the Inkling-2-Mini checkpoint read-only and writes quantized per-channel FP8
 E4M3FN weights, FP32 scales, and a manifest JSON for `INKLING_FP8_DENSE_PATH`.
 
-Included tiers (selectable at serve time via `INKLING_FP8_TIERS`, default `attn,lm_head`):
+Included tiers (selectable at serve time via `INKLING_FP8_TIERS`; default `attn` for `INKLING_FP8_DENSE_PATH=auto`, `attn,lm_head` for offline `.safetensors` artifacts):
   - `attn`:        layers.{0..23}.attn.{wq_du,wr_du,gate_attn,attn_sink_proj,wk_dv,wv_dv,wo_ud}.weight
   - `lm_head`:     model.llm.unembed.weight
   - `controllers`: layers.{6..17}.controllers.{attn,k,v,mlp}.{down_weight,gain_weight,forget_weight}

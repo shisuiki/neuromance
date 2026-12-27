@@ -13,8 +13,9 @@ Supports BOTH pilot architectures via official `transformers` decoder layers:
 Subcommands:
   1. `collect-bf16-eval`:
      Runs exact streaming BF16 (FP32 compute) forward over a fixed sealed eval prompts JSON
-     (created by `eval_quant_quality.py build-prompts`) and emits exact top-20 logprobs keyed
-     by `"token_id:<id>"` — 100% aligned Gold BF16 reference for `eval_quant_quality.py compare`.
+     (created by `tests/benchmarks/suites/eval_quant_quality.py build-prompts`) and emits exact
+     top-20 logprobs keyed by `"token_id:<id>"` — 100% aligned Gold BF16 reference for
+     `tests/benchmarks/suites/eval_quant_quality.py compare`.
 
   2. `quantize`:
      Calibrates exact per-layer input Hessians H = X^T X over diverse multi-domain prompts,
@@ -34,6 +35,7 @@ import shutil
 import sys
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -337,6 +339,165 @@ def _compute_cholesky_hinv(H: torch.Tensor, damp_pct: float = 0.01) -> torch.Ten
 
 
 @torch.no_grad()
+def _expand_h_diag(
+    h_diag: torch.Tensor | None, bsz: int, n: int, c0: int, c1: int
+) -> torch.Tensor | None:
+    if h_diag is None:
+        return None
+    sub = h_diag[:, c0:c1]
+    if bsz == 1:
+        return sub
+    return sub.unsqueeze(1).expand(bsz, n, c1 - c0).reshape(bsz * n, c1 - c0)
+
+
+def _fit_group_scales_3d(
+    w_grp: torch.Tensor,
+    hd: torch.Tensor | None,
+    *,
+    is_vq8: bool,
+    use_clip_search: bool,
+    bsz: int,
+    n: int,
+    g_idx: int,
+    d_f16: torch.Tensor | None,
+    dm_f16: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fit VQ8 or VQ6 group scale/min parameters and store them into output buffers."""
+    if is_vq8:
+        qg, dg, wh = fit_vq8_group_params(w_grp, hd, use_clip_search=use_clip_search)
+        dg_bn = dg.view(bsz, n)
+        assert d_f16 is not None
+        d_f16[:, :, g_idx] = dg_bn
+        return qg, wh, dg_bn.float().clamp_min(1e-7), None
+    ug, dg, mg, wh = fit_vq6_group_params(w_grp, hd, use_clip_search=use_clip_search)
+    dg_bn, mg_bn = dg.view(bsz, n), mg.view(bsz, n)
+    assert dm_f16 is not None
+    dm_f16[:, :, g_idx, 0] = dg_bn
+    dm_f16[:, :, g_idx, 1] = mg_bn
+    return ug, wh, dg_bn.float().clamp_min(1e-7), mg_bn.float()
+
+
+def _quantize_gptq_block_3d(
+    W: torch.Tensor,
+    W_hat: torch.Tensor,
+    q_buf: torch.Tensor,
+    L_inv: torch.Tensor,
+    h_diag: torch.Tensor | None,
+    *,
+    b0: int,
+    b1: int,
+    is_vq8: bool,
+    group_size: int,
+    use_clip_search: bool,
+    d_f16: torch.Tensor | None,
+    dm_f16: torch.Tensor | None,
+) -> None:
+    """Run Cholesky-based GPTQ error propagation for columns `[b0, b1)` across `[B, N, K]`."""
+    bsz, n, k = W.shape
+    blk = b1 - b0
+    W_blk = W[:, :, b0:b1].clone()
+    Err = torch.zeros_like(W_blk)
+    L_blk = L_inv[:, b0:b1, b0:b1]
+    cur_d_f: torch.Tensor | None = None
+    cur_m_f: torch.Tensor | None = None
+    for j in range(blk):
+        col = b0 + j
+        if col % group_size == 0:
+            glen = min(group_size, blk - j)
+            w_grp = W_blk[:, :, j : j + glen].reshape(bsz * n, glen)
+            hd = _expand_h_diag(h_diag, bsz, n, col, col + glen)
+            _, _, cur_d_f, cur_m_f = _fit_group_scales_3d(
+                w_grp, hd, is_vq8=is_vq8, use_clip_search=use_clip_search,
+                bsz=bsz, n=n, g_idx=col // group_size, d_f16=d_f16, dm_f16=dm_f16,
+            )
+
+        w_col = W_blk[:, :, j]
+        assert cur_d_f is not None
+        if is_vq8:
+            q_col = torch.round(w_col / cur_d_f).clamp(-127, 127)
+            q_buf[:, :, col] = q_col.to(torch.int8)
+            wh_col = q_col * cur_d_f
+        else:
+            assert cur_m_f is not None
+            u_col = torch.round((w_col - cur_m_f) / cur_d_f + 32.0).clamp(0, 63)
+            q_buf[:, :, col] = u_col.to(torch.uint8)
+            wh_col = (u_col - 32.0) * cur_d_f + cur_m_f
+        W_hat[:, :, col] = wh_col
+        e_col = (w_col - wh_col) / L_blk[:, j, j][:, None]
+        Err[:, :, j] = e_col
+        if j + 1 < blk:
+            W_blk[:, :, j + 1 :] -= e_col[:, :, None] * L_blk[:, j, j + 1 :][:, None, :]
+    if b1 < k:
+        W[:, :, b1:] -= torch.bmm(Err, L_inv[:, b0:b1, b1:])
+
+
+@torch.no_grad()
+def _quantize_batched_core(
+    W_orig: torch.Tensor,
+    *,
+    scheme: str,
+    group_size: int,
+    h_diag: torch.Tensor | None,
+    dead: torch.Tensor | None,
+    L_inv: torch.Tensor | None,
+    use_clip_search: bool,
+    block_size: int,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    """Unified batched `[B, N, K]` VQ8/VQ6 quantizer (RTN/imatrix and block-Cholesky GPTQ).
+
+    Handles both 2D dense layers (`B=1`) and 3D MoE expert banks (`B=batch_size`) with
+    bit-identical GPTQ error-propagation and group-wise clip/WLS math.
+    """
+    bsz, n, k = int(W_orig.shape[0]), int(W_orig.shape[1]), int(W_orig.shape[2])
+    ng = k // group_size
+    dev = W_orig.device
+    is_vq8 = scheme == "vq8"
+
+    W = W_orig.clone()
+    if dead is not None and dead.any():
+        W.masked_fill_(dead[:, None, :], 0.0)
+    W_hat = torch.empty_like(W)
+
+    q_buf = torch.empty((bsz, n, k), dtype=torch.int8 if is_vq8 else torch.uint8, device=dev)
+    d_f16 = torch.empty((bsz, n, ng), dtype=torch.float16, device=dev) if is_vq8 else None
+    dm_f16 = torch.empty((bsz, n, ng, 2), dtype=torch.float16, device=dev) if not is_vq8 else None
+
+    if L_inv is None:
+        for g_idx in range(ng):
+            c0 = g_idx * group_size
+            c1 = c0 + group_size
+            w_grp = W[:, :, c0:c1].reshape(bsz * n, group_size)
+            hd = _expand_h_diag(h_diag, bsz, n, c0, c1)
+            qg, wh, _, _ = _fit_group_scales_3d(
+                w_grp, hd, is_vq8=is_vq8, use_clip_search=use_clip_search,
+                bsz=bsz, n=n, g_idx=g_idx, d_f16=d_f16, dm_f16=dm_f16,
+            )
+            q_buf[:, :, c0:c1] = qg.view(bsz, n, group_size)
+            W_hat[:, :, c0:c1] = wh.view(bsz, n, group_size)
+    else:
+        for b0 in range(0, k, block_size):
+            _quantize_gptq_block_3d(
+                W, W_hat, q_buf, L_inv, h_diag,
+                b0=b0, b1=min(b0 + block_size, k), is_vq8=is_vq8,
+                group_size=group_size, use_clip_search=use_clip_search,
+                d_f16=d_f16, dm_f16=dm_f16,
+            )
+
+    if is_vq8:
+        assert d_f16 is not None
+        out_tensors = {"vq_q8": q_buf.cpu().contiguous(), "vq_d": d_f16.cpu().contiguous()}
+    else:
+        assert dm_f16 is not None
+        q4, q2 = pack_u6_to_vq6_torch(q_buf.reshape(bsz * n, k))
+        out_tensors = {
+            "vq_q4": q4.view(bsz, n, k // 2).cpu().contiguous(),
+            "vq_q2": q2.view(bsz, n, k // 4).cpu().contiguous(),
+            "vq_dm": dm_f16.reshape(bsz, n, ng * 2).cpu().contiguous(),
+        }
+    return out_tensors, W_hat
+
+
+@torch.no_grad()
 def quantize_matrix_volta(
     W_in: torch.Tensor,
     scheme: str,
@@ -357,203 +518,112 @@ def quantize_matrix_volta(
     """
     assert scheme in ("vq8", "vq6")
     n, k = int(W_in.shape[0]), int(W_in.shape[1])
-    ng = k // group_size
     assert k % group_size == 0
     if scheme == "vq6":
         assert k % 64 == 0
 
-    dev = work_device if work_device is not None else (
-        H.device if H is not None else W_in.device
+    dev = work_device if work_device is not None else (H.device if H is not None else W_in.device)
+    Hf = H.float() if H is not None else None
+    h_diag = torch.diag(Hf).clamp_min(1e-12).unsqueeze(0) if Hf is not None else None
+    dead = (torch.diag(Hf) <= 0).unsqueeze(0) if (use_gptq and Hf is not None) else None
+    L_inv = (
+        _compute_cholesky_hinv(H, damp_pct=damp_pct).unsqueeze(0)
+        if (use_gptq and H is not None)
+        else None
     )
 
-    if n > 32768 and not return_w_hat:
-        # Compute shared H^-1 Cholesky factor ONCE on GPU, then stream row chunks!
-        h_diag = torch.diag(H).float().clamp_min(1e-12) if H is not None else None
-        dead = (torch.diag(H) <= 0) if (use_gptq and H is not None) else None
-        L_inv = _compute_cholesky_hinv(H, damp_pct=damp_pct) if (use_gptq and H is not None) else None
-        Hf = H.float() if H is not None else None
-        chunk_rows = 16384
-        parts: dict[str, list[torch.Tensor]] = {}
-        num_tot = 0.0
-        den_tot = 0.0
-        for r0 in range(0, n, chunk_rows):
-            r1 = min(r0 + chunk_rows, n)
-            Wc = W_in[r0:r1].to(device=dev, dtype=torch.float32)
-            t_c, wh_c, _ = _quantize_matrix_core(
-                Wc,
-                scheme=scheme,
-                group_size=group_size,
-                h_diag=h_diag,
-                dead=dead,
-                L_inv=L_inv,
-                use_clip_search=use_clip_search,
-                block_size=block_size,
-            )
-            for key, val in t_c.items():
-                parts.setdefault(key, []).append(val)
-            diff = Wc - wh_c
-            if Hf is not None:
-                num_tot += ((diff @ Hf) * diff).sum().item()
-                den_tot += ((Wc @ Hf) * Wc).sum().item()
-            else:
-                num_tot += (diff * diff).sum().item()
-                den_tot += (Wc * Wc).sum().item()
-            del Wc, wh_c, diff
-        out_tensors = {key: torch.cat(vs, dim=0).contiguous() for key, vs in parts.items()}
-        return out_tensors, None, float(num_tot / max(den_tot, 1e-12))
+    chunk_rows = 16384 if (n > 32768 and not return_w_hat) else n
+    parts: dict[str, list[torch.Tensor]] = {}
+    w_hat_out: torch.Tensor | None = None
+    num_tot = 0.0
+    den_tot = 0.0
 
-    W_orig = W_in.to(device=dev, dtype=torch.float32)
-    h_diag = torch.diag(H).float().clamp_min(1e-12) if H is not None else None
-    dead = (torch.diag(H) <= 0) if (use_gptq and H is not None) else None
-    L_inv = _compute_cholesky_hinv(H, damp_pct=damp_pct) if (use_gptq and H is not None) else None
-    out_tensors, W_hat, _ = _quantize_matrix_core(
-        W_orig,
-        scheme=scheme,
-        group_size=group_size,
-        h_diag=h_diag,
-        dead=dead,
-        L_inv=L_inv,
-        use_clip_search=use_clip_search,
-        block_size=block_size,
-    )
-    diff = W_orig - W_hat
-    if H is not None:
-        Hf = H.float()
-        num = ((diff @ Hf) * diff).sum().item()
-        den = ((W_orig @ Hf) * W_orig).sum().item()
-    else:
-        num = (diff * diff).sum().item()
-        den = (W_orig * W_orig).sum().item()
-    rel_err = float(num / max(den, 1e-12))
-    return out_tensors, (W_hat if return_w_hat else None), rel_err
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(r0 + chunk_rows, n)
+        Wc = W_in[r0:r1].to(device=dev, dtype=torch.float32)
+        t_c, wh_c = _quantize_batched_core(
+            Wc.unsqueeze(0),
+            scheme=scheme,
+            group_size=group_size,
+            h_diag=h_diag,
+            dead=dead,
+            L_inv=L_inv,
+            use_clip_search=use_clip_search,
+            block_size=block_size,
+        )
+        wh_2d = wh_c.squeeze(0)
+        for key, val in t_c.items():
+            parts.setdefault(key, []).append(val.squeeze(0))
+        diff = Wc - wh_2d
+        if Hf is not None:
+            num_tot += ((diff @ Hf) * diff).sum().item()
+            den_tot += ((Wc @ Hf) * Wc).sum().item()
+        else:
+            num_tot += (diff * diff).sum().item()
+            den_tot += (Wc * Wc).sum().item()
+        if return_w_hat:
+            w_hat_out = wh_2d
+        del Wc, wh_c, wh_2d, diff
+
+    out_tensors = {
+        key: (vs[0].contiguous() if len(vs) == 1 else torch.cat(vs, dim=0).contiguous())
+        for key, vs in parts.items()
+    }
+    return out_tensors, w_hat_out, float(num_tot / max(den_tot, 1e-12))
 
 
 @torch.no_grad()
-def _quantize_matrix_core(
-    W_orig: torch.Tensor,
-    *,
-    scheme: str,
-    group_size: int,
-    h_diag: torch.Tensor | None,
-    dead: torch.Tensor | None,
-    L_inv: torch.Tensor | None,
-    use_clip_search: bool,
-    block_size: int,
-) -> tuple[dict[str, torch.Tensor], torch.Tensor, float]:
-    n, k = W_orig.shape
-    ng = k // group_size
-    W = W_orig.clone()
-    if dead is not None and dead.any():
-        W[:, dead] = 0.0
-
-    W_hat = torch.empty_like(W)
-
-    if scheme == "vq8":
-        q_i8 = torch.empty((n, k), dtype=torch.int8, device=W.device)
-        d_f16 = torch.empty((n, ng), dtype=torch.float16, device=W.device)
-        if L_inv is None:
-            for g_idx in range(ng):
-                c0 = g_idx * group_size
-                c1 = c0 + group_size
-                hd = h_diag[c0:c1] if h_diag is not None else None
-                qg, dg, wh = fit_vq8_group_params(
-                    W[:, c0:c1], hd, use_clip_search=use_clip_search
-                )
-                q_i8[:, c0:c1] = qg
-                d_f16[:, g_idx] = dg
-                W_hat[:, c0:c1] = wh
+def _build_expert_batch_hessians(
+    e0: int,
+    bsz: int,
+    k: int,
+    dev: torch.device,
+    H_cpu: torch.Tensor,
+    counts: torch.Tensor,
+    H_shared: torch.Tensor | None,
+    alpha_shrink: float,
+    min_cnt: int,
+    use_gptq: bool,
+    eye_k: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    Hb = torch.empty((bsz, k, k), dtype=torch.float32, device=dev)
+    has_real_h = [False] * bsz
+    damps = [0.01] * bsz
+    for i in range(bsz):
+        cnt_e = int(counts[e0 + i].item())
+        if H_shared is not None:
+            if cnt_e > 0:
+                He = H_cpu[e0 + i].to(dev, dtype=torch.float32) / cnt_e
+                lam_e = cnt_e / (cnt_e + alpha_shrink)
+                Hb[i].copy_(lam_e * He + (1.0 - lam_e) * H_shared)
+            else:
+                Hb[i].copy_(H_shared)
+            has_real_h[i] = True
+            damps[i] = 0.01
+        elif cnt_e >= min_cnt:
+            Hb[i].copy_(H_cpu[e0 + i].to(dev, dtype=torch.float32) / cnt_e)
+            has_real_h[i] = True
+            damps[i] = 0.01 if cnt_e >= 256 else 0.05
         else:
-            for b0 in range(0, k, block_size):
-                b1 = min(b0 + block_size, k)
-                W_blk = W[:, b0:b1].clone()
-                Err = torch.zeros_like(W_blk)
-                L_blk = L_inv[b0:b1, b0:b1]
-                cur_d_f = None
-                for j in range(b1 - b0):
-                    col = b0 + j
-                    if col % group_size == 0:
-                        g_idx = col // group_size
-                        g_end_in_blk = min(j + group_size, b1 - b0)
-                        w_grp = W_blk[:, j:g_end_in_blk]
-                        hd = h_diag[col : col + (g_end_in_blk - j)] if h_diag is not None else None
-                        _, dg, _ = fit_vq8_group_params(
-                            w_grp, hd, use_clip_search=use_clip_search
-                        )
-                        d_f16[:, g_idx] = dg
-                        cur_d_f = dg.float().clamp_min(1e-7)
-                    w_col = W_blk[:, j]
-                    q_col = torch.round(w_col / cur_d_f).clamp(-127, 127)
-                    q_i8[:, col] = q_col.to(torch.int8)
-                    wh_col = q_col * cur_d_f
-                    W_hat[:, col] = wh_col
-                    e_col = (w_col - wh_col) / L_blk[j, j]
-                    Err[:, j] = e_col
-                    if j + 1 < b1 - b0:
-                        W_blk[:, j + 1 :] -= e_col[:, None] * L_blk[j, j + 1 :][None, :]
-                if b1 < k:
-                    W[:, b1:] -= Err @ L_inv[b0:b1, b1:]
+            assert eye_k is not None
+            Hb[i].copy_(eye_k)
+            has_real_h[i] = False
+            damps[i] = 0.05
 
-        out_tensors = {
-            "vq_q8": q_i8.cpu().contiguous(),
-            "vq_d": d_f16.cpu().contiguous(),
-        }
-    else:
-        u6_all = torch.empty((n, k), dtype=torch.uint8, device=W.device)
-        dm_f16 = torch.empty((n, ng, 2), dtype=torch.float16, device=W.device)
-        if L_inv is None:
-            for g_idx in range(ng):
-                c0 = g_idx * group_size
-                c1 = c0 + group_size
-                hd = h_diag[c0:c1] if h_diag is not None else None
-                ug, dg, mg, wh = fit_vq6_group_params(
-                    W[:, c0:c1], hd, use_clip_search=use_clip_search
-                )
-                u6_all[:, c0:c1] = ug
-                dm_f16[:, g_idx, 0] = dg
-                dm_f16[:, g_idx, 1] = mg
-                W_hat[:, c0:c1] = wh
-        else:
-            for b0 in range(0, k, block_size):
-                b1 = min(b0 + block_size, k)
-                W_blk = W[:, b0:b1].clone()
-                Err = torch.zeros_like(W_blk)
-                L_blk = L_inv[b0:b1, b0:b1]
-                cur_d_f = None
-                cur_m_f = None
-                for j in range(b1 - b0):
-                    col = b0 + j
-                    if col % group_size == 0:
-                        g_idx = col // group_size
-                        g_end_in_blk = min(j + group_size, b1 - b0)
-                        w_grp = W_blk[:, j:g_end_in_blk]
-                        hd = h_diag[col : col + (g_end_in_blk - j)] if h_diag is not None else None
-                        _, dg, mg, _ = fit_vq6_group_params(
-                            w_grp, hd, use_clip_search=use_clip_search
-                        )
-                        dm_f16[:, g_idx, 0] = dg
-                        dm_f16[:, g_idx, 1] = mg
-                        cur_d_f = dg.float().clamp_min(1e-7)
-                        cur_m_f = mg.float()
-                    w_col = W_blk[:, j]
-                    u_col = torch.round((w_col - cur_m_f) / cur_d_f + 32.0).clamp(0, 63)
-                    u6_all[:, col] = u_col.to(torch.uint8)
-                    wh_col = (u_col - 32.0) * cur_d_f + cur_m_f
-                    W_hat[:, col] = wh_col
-                    e_col = (w_col - wh_col) / L_blk[j, j]
-                    Err[:, j] = e_col
-                    if j + 1 < b1 - b0:
-                        W_blk[:, j + 1 :] -= e_col[:, None] * L_blk[j, j + 1 :][None, :]
-                if b1 < k:
-                    W[:, b1:] -= Err @ L_inv[b0:b1, b1:]
-
-        q4, q2 = pack_u6_to_vq6_torch(u6_all)
-        out_tensors = {
-            "vq_q4": q4.cpu().contiguous(),
-            "vq_q2": q2.cpu().contiguous(),
-            "vq_dm": dm_f16.reshape(n, ng * 2).cpu().contiguous(),
-        }
-
-    return out_tensors, W_hat, 0.0
+    diag_b = torch.diagonal(Hb, dim1=1, dim2=2).contiguous()
+    h_diag = diag_b.clamp_min(1e-12)
+    dead: torch.Tensor | None = None
+    L_inv: torch.Tensor | None = None
+    if use_gptq:
+        dead = diag_b <= 0
+        L_inv = torch.empty((bsz, k, k), dtype=torch.float32, device=dev)
+        for i in range(bsz):
+            if has_real_h[i]:
+                L_inv[i].copy_(_compute_cholesky_hinv(Hb[i], damp_pct=damps[i]))
+            else:
+                assert eye_k is not None
+                L_inv[i].copy_(eye_k)
+    return Hb, h_diag, dead, L_inv
 
 
 @torch.no_grad()
@@ -596,179 +666,38 @@ def quantize_experts_batched_volta(
         }
 
     err_sum = 0.0
-    eye_k = torch.eye(k, dtype=torch.float32, device=dev) if (use_gptq and H_cpu is not None and H_shared is None) else None
+    eye_k = (
+        torch.eye(k, dtype=torch.float32, device=dev)
+        if (H_cpu is not None and H_shared is None)
+        else None
+    )
 
     for e0 in range(0, n_exp, batch_size):
         e1 = min(e0 + batch_size, n_exp)
         bsz = e1 - e0
         W_orig = W_all[e0:e1].float()
-        W = W_orig.clone()
 
         Hb: torch.Tensor | None = None
         h_diag: torch.Tensor | None = None
+        dead: torch.Tensor | None = None
         L_inv: torch.Tensor | None = None
-
         if H_cpu is not None and counts is not None:
-            Hb = torch.empty((bsz, k, k), dtype=torch.float32, device=dev)
-            has_real_h = [False] * bsz
-            damps = [0.01] * bsz
-            for i in range(bsz):
-                e = e0 + i
-                cnt_e = int(counts[e].item())
-                if H_shared is not None:
-                    if cnt_e > 0:
-                        He = H_cpu[e].to(dev, dtype=torch.float32) / cnt_e
-                        lam_e = cnt_e / (cnt_e + alpha_shrink)
-                        Hb[i].copy_(lam_e * He + (1.0 - lam_e) * H_shared)
-                    else:
-                        Hb[i].copy_(H_shared)
-                    has_real_h[i] = True
-                    damps[i] = 0.01
-                else:
-                    if cnt_e >= min_cnt:
-                        Hb[i].copy_(H_cpu[e].to(dev, dtype=torch.float32) / cnt_e)
-                        has_real_h[i] = True
-                        damps[i] = 0.01 if cnt_e >= 256 else 0.05
-                    else:
-                        assert eye_k is not None
-                        Hb[i].copy_(eye_k)
-                        has_real_h[i] = False
-                        damps[i] = 0.05
+            Hb, h_diag, dead, L_inv = _build_expert_batch_hessians(
+                e0, bsz, k, dev, H_cpu, counts, H_shared, alpha_shrink, min_cnt, use_gptq, eye_k
+            )
 
-            diag_b = torch.diagonal(Hb, dim1=1, dim2=2).contiguous()  # [B, K]
-            h_diag = torch.maximum(diag_b, torch.tensor(1e-12, device=dev, dtype=torch.float32))
-            if use_gptq:
-                dead = diag_b <= 0
-                if dead.any():
-                    W.masked_fill_(dead[:, None, :], 0.0)
-                L_inv = torch.empty((bsz, k, k), dtype=torch.float32, device=dev)
-                for i in range(bsz):
-                    if has_real_h[i]:
-                        L_inv[i].copy_(_compute_cholesky_hinv(Hb[i], damp_pct=damps[i]))
-                    else:
-                        assert eye_k is not None
-                        L_inv[i].copy_(eye_k)
-
-        W_hat = torch.empty_like(W)
-        if scheme == "vq8":
-            q_i8 = torch.empty((bsz, n, k), dtype=torch.int8, device=dev)
-            d_f16 = torch.empty((bsz, n, ng), dtype=torch.float16, device=dev)
-            if L_inv is None:
-                for g_idx in range(ng):
-                    c0 = g_idx * group_size
-                    c1 = c0 + group_size
-                    w_grp = W[:, :, c0:c1].reshape(bsz * n, group_size)
-                    hd = (
-                        h_diag[:, c0:c1].unsqueeze(1).expand(bsz, n, group_size).reshape(bsz * n, group_size)
-                        if h_diag is not None
-                        else None
-                    )
-                    qg, dg, wh = fit_vq8_group_params(w_grp, hd, use_clip_search=use_clip_search)
-                    q_i8[:, :, c0:c1] = qg.view(bsz, n, group_size)
-                    d_f16[:, :, g_idx] = dg.view(bsz, n)
-                    W_hat[:, :, c0:c1] = wh.view(bsz, n, group_size)
-            else:
-                for b0 in range(0, k, block_size):
-                    b1 = min(b0 + block_size, k)
-                    blk = b1 - b0
-                    W_blk = W[:, :, b0:b1].clone()
-                    Err = torch.zeros_like(W_blk)
-                    L_blk = L_inv[:, b0:b1, b0:b1]
-                    cur_d_f = None
-                    for j in range(blk):
-                        col = b0 + j
-                        if col % group_size == 0:
-                            g_idx = col // group_size
-                            glen = min(group_size, blk - j)
-                            w_grp = W_blk[:, :, j : j + glen].reshape(bsz * n, glen)
-                            hd = (
-                                h_diag[:, col : col + glen]
-                                .unsqueeze(1)
-                                .expand(bsz, n, glen)
-                                .reshape(bsz * n, glen)
-                                if h_diag is not None
-                                else None
-                            )
-                            _, dg, _ = fit_vq8_group_params(w_grp, hd, use_clip_search=use_clip_search)
-                            dg_bn = dg.view(bsz, n)
-                            d_f16[:, :, g_idx] = dg_bn
-                            cur_d_f = dg_bn.float().clamp_min(1e-7)
-                        w_col = W_blk[:, :, j]
-                        q_col = torch.round(w_col / cur_d_f).clamp(-127, 127)
-                        q_i8[:, :, col] = q_col.to(torch.int8)
-                        wh_col = q_col * cur_d_f
-                        W_hat[:, :, col] = wh_col
-                        e_col = (w_col - wh_col) / L_blk[:, j, j][:, None]
-                        Err[:, :, j] = e_col
-                        if j + 1 < blk:
-                            W_blk[:, :, j + 1 :] -= e_col[:, :, None] * L_blk[:, j, j + 1 :][:, None, :]
-                    if b1 < k:
-                        W[:, :, b1:] -= torch.bmm(Err, L_inv[:, b0:b1, b1:])
-            pack["vq_q8"][e0:e1].copy_(q_i8.cpu())
-            pack["vq_d"][e0:e1].copy_(d_f16.cpu())
-        else:
-            u6_all = torch.empty((bsz, n, k), dtype=torch.uint8, device=dev)
-            dm_f16 = torch.empty((bsz, n, ng, 2), dtype=torch.float16, device=dev)
-            if L_inv is None:
-                for g_idx in range(ng):
-                    c0 = g_idx * group_size
-                    c1 = c0 + group_size
-                    w_grp = W[:, :, c0:c1].reshape(bsz * n, group_size)
-                    hd = (
-                        h_diag[:, c0:c1].unsqueeze(1).expand(bsz, n, group_size).reshape(bsz * n, group_size)
-                        if h_diag is not None
-                        else None
-                    )
-                    ug, dg, mg, wh = fit_vq6_group_params(w_grp, hd, use_clip_search=use_clip_search)
-                    u6_all[:, :, c0:c1] = ug.view(bsz, n, group_size)
-                    dm_f16[:, :, g_idx, 0] = dg.view(bsz, n)
-                    dm_f16[:, :, g_idx, 1] = mg.view(bsz, n)
-                    W_hat[:, :, c0:c1] = wh.view(bsz, n, group_size)
-            else:
-                for b0 in range(0, k, block_size):
-                    b1 = min(b0 + block_size, k)
-                    blk = b1 - b0
-                    W_blk = W[:, :, b0:b1].clone()
-                    Err = torch.zeros_like(W_blk)
-                    L_blk = L_inv[:, b0:b1, b0:b1]
-                    cur_d_f = None
-                    cur_m_f = None
-                    for j in range(blk):
-                        col = b0 + j
-                        if col % group_size == 0:
-                            g_idx = col // group_size
-                            glen = min(group_size, blk - j)
-                            w_grp = W_blk[:, :, j : j + glen].reshape(bsz * n, glen)
-                            hd = (
-                                h_diag[:, col : col + glen]
-                                .unsqueeze(1)
-                                .expand(bsz, n, glen)
-                                .reshape(bsz * n, glen)
-                                if h_diag is not None
-                                else None
-                            )
-                            _, dg, mg, _ = fit_vq6_group_params(w_grp, hd, use_clip_search=use_clip_search)
-                            dg_bn = dg.view(bsz, n)
-                            mg_bn = mg.view(bsz, n)
-                            dm_f16[:, :, g_idx, 0] = dg_bn
-                            dm_f16[:, :, g_idx, 1] = mg_bn
-                            cur_d_f = dg_bn.float().clamp_min(1e-7)
-                            cur_m_f = mg_bn.float()
-                        w_col = W_blk[:, :, j]
-                        u_col = torch.round((w_col - cur_m_f) / cur_d_f + 32.0).clamp(0, 63)
-                        u6_all[:, :, col] = u_col.to(torch.uint8)
-                        wh_col = (u_col - 32.0) * cur_d_f + cur_m_f
-                        W_hat[:, :, col] = wh_col
-                        e_col = (w_col - wh_col) / L_blk[:, j, j][:, None]
-                        Err[:, :, j] = e_col
-                        if j + 1 < blk:
-                            W_blk[:, :, j + 1 :] -= e_col[:, :, None] * L_blk[:, j, j + 1 :][:, None, :]
-                    if b1 < k:
-                        W[:, :, b1:] -= torch.bmm(Err, L_inv[:, b0:b1, b1:])
-            q4, q2 = pack_u6_to_vq6_torch(u6_all.reshape(bsz * n, k))
-            pack["vq_q4"][e0:e1].copy_(q4.view(bsz, n, k // 2).cpu())
-            pack["vq_q2"][e0:e1].copy_(q2.view(bsz, n, k // 4).cpu())
-            pack["vq_dm"][e0:e1].copy_(dm_f16.reshape(bsz, n, ng * 2).cpu())
+        batch_tensors, W_hat = _quantize_batched_core(
+            W_orig,
+            scheme=scheme,
+            group_size=group_size,
+            h_diag=h_diag,
+            dead=dead,
+            L_inv=L_inv,
+            use_clip_search=use_clip_search,
+            block_size=block_size,
+        )
+        for key, val in batch_tensors.items():
+            pack[key][e0:e1].copy_(val)
 
         diff = W_orig - W_hat
         if Hb is not None:
@@ -779,7 +708,7 @@ def quantize_experts_batched_volta(
             den = (W_orig * W_orig).sum(dim=(1, 2)).clamp_min(1e-12)
         err_sum += float((num / den).sum().item())
         W_all[e0:e1].copy_(W_hat.to(W_all.dtype))
-        del W_orig, W, W_hat, diff, Hb, L_inv
+        del W_orig, W_hat, diff, Hb, L_inv, batch_tensors
 
     return pack, float(err_sum / max(n_exp, 1))
 
@@ -787,6 +716,64 @@ def quantize_experts_batched_volta(
 # ---------------------------------------------------------------------------
 # Calibration Dataset Builder (stratified across diverse domains)
 # ---------------------------------------------------------------------------
+
+
+def _extract_calib_item(
+    r: dict[str, Any],
+    seq_len: int,
+    same_tok: bool,
+    get_src_tok: Any,
+) -> str | list[int] | None:
+    txt = r.get("prompt") or r.get("text") or ""
+    if not txt and isinstance(r.get("messages"), list):
+        txt = "\n".join(str(m.get("content", "")) for m in r["messages"])
+    if txt:
+        return txt if len(txt) >= 120 else None
+    pids = r.get("prompt_ids")
+    if not (isinstance(pids, list) and len(pids) >= 64):
+        return None
+    if same_tok:
+        return pids[:seq_len]
+    dec = get_src_tok().decode(pids[: seq_len * 2], skip_special_tokens=True).strip()
+    return dec if len(dec) >= 120 else None
+
+
+def _load_calib_domain_buckets(
+    calib_jsonl: str,
+    tokenizer_dir: str,
+    src_tokenizer_dir: str,
+    seq_len: int,
+    max_per_domain: int,
+) -> dict[str, list[str | list[int]]]:
+    from transformers import AutoTokenizer
+
+    src_tok: list[Any] = [None]
+    same_tok = (
+        Path(tokenizer_dir).resolve() == Path(src_tokenizer_dir).resolve()
+        or ("qwen4" in str(tokenizer_dir).lower() and "qwen4" in str(src_tokenizer_dir).lower())
+    )
+
+    def _get_src_tok():
+        if src_tok[0] is None:
+            src_tok[0] = AutoTokenizer.from_pretrained(src_tokenizer_dir, trust_remote_code=True)
+        return src_tok[0]
+
+    by_dom: dict[str, list[str | list[int]]] = {}
+    for path_str in [p.strip() for p in str(calib_jsonl).split(",") if p.strip()]:
+        with open(path_str, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                r = json.loads(line)
+                dom = str(r.get("domain") or r.get("category") or "general")
+                bucket = by_dom.setdefault(dom, [])
+                if len(bucket) >= max_per_domain:
+                    continue
+                item = _extract_calib_item(r, seq_len, same_tok, _get_src_tok)
+                if item is not None:
+                    bucket.append(item)
+    return by_dom
 
 
 def build_calibration_seqs(
@@ -803,43 +790,9 @@ def build_calibration_seqs(
 
     rng = random.Random(seed)
     tok = AutoTokenizer.from_pretrained(tokenizer_dir, trust_remote_code=True)
-    src_tok: Any = None
-    same_tok = (
-        Path(tokenizer_dir).resolve() == Path(src_tokenizer_dir).resolve()
-        or ("qwen4" in str(tokenizer_dir).lower() and "qwen4" in str(src_tokenizer_dir).lower())
+    by_dom = _load_calib_domain_buckets(
+        calib_jsonl, tokenizer_dir, src_tokenizer_dir, seq_len, max_per_domain
     )
-    by_dom: dict[str, list[str | list[int]]] = {}
-    for path_str in [p.strip() for p in str(calib_jsonl).split(",") if p.strip()]:
-        with open(path_str, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                r = json.loads(line)
-                dom = str(r.get("domain") or r.get("category") or "general")
-                bucket = by_dom.setdefault(dom, [])
-                if len(bucket) >= max_per_domain:
-                    continue
-                txt = r.get("prompt") or r.get("text") or ""
-                if not txt and isinstance(r.get("messages"), list):
-                    txt = "\n".join(str(m.get("content", "")) for m in r["messages"])
-                if txt:
-                    if len(txt) >= 120:
-                        bucket.append(txt)
-                    continue
-                pids = r.get("prompt_ids")
-                if isinstance(pids, list) and len(pids) >= 64:
-                    if same_tok:
-                        bucket.append(pids[:seq_len])
-                    else:
-                        if src_tok is None:
-                            src_tok = AutoTokenizer.from_pretrained(
-                                src_tokenizer_dir, trust_remote_code=True
-                            )
-                        dec = src_tok.decode(pids[: seq_len * 2], skip_special_tokens=True).strip()
-                        if len(dec) >= 120:
-                            bucket.append(dec)
-
     domains = sorted(d for d, v in by_dom.items() if v)
     if not domains:
         raise RuntimeError(f"No usable calibration prompts found in {calib_jsonl}")
@@ -852,8 +805,7 @@ def build_calibration_seqs(
     buf: list[int] = []
     eos_raw = tok.eos_token_id
     eos = int(eos_raw[0]) if isinstance(eos_raw, list) else (int(eos_raw) if eos_raw is not None else 0)
-    dom_i = 0
-    stalls = 0
+    dom_i = stalls = 0
     while len(seqs) < num_samples and stalls < len(domains) * 2:
         d = domains[dom_i % len(domains)]
         dom_i += 1
@@ -1442,525 +1394,400 @@ def _decide_linear_scheme(
     return "vq6"
 
 
+_DEFAULT_UNQUANT_MODULES = (
+    "vision_encoder", "vision_adapter", "vision_projection", "vision_tower", "visual",
+    "mtp", "ple", "hyper_connection", "indexer",
+    "in_proj_ba", "in_proj_a", "in_proj_b", "mlp.gate", "shared_expert_gate",
+)
+
+_VISION_PREFIXES = (
+    "vision_tower.", "vision_adapter.", "vision_projection.",
+    "model.vision_tower.", "model.vision_adapter.", "model.vision_projection.",
+    "model.vision_encoder.", "vision_encoder.",
+    "model.perception_emb_norm.", "perception_emb_norm.",
+    "model.visual.", "visual.",
+)
+
+_TOKENIZER_META_FILES = (
+    "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+    "chat_template.jinja", "processor_config.json", "preprocessor_config.json",
+    "video_preprocessor_config.json", "image_processor_config.json",
+    "special_tokens_map.json", "vocab.json", "merges.txt",
+)
+
+
+@dataclass
+class _QuantizeCtx:
+    model_dir: Path
+    out_dir: Path
+    family: str
+    preset: str
+    text_cfg: Any
+    lang_prefix: str
+    group_size: int
+    policy: dict[str, Any]
+    device: torch.device
+    reader: ShardedSafetensorsReader
+    writer: ShardedSafetensorsWriter
+    shard_keys_by_file: dict[str, list[str]]
+    use_calib: bool
+    vq8_modules: list[str] = field(default_factory=list)
+    vq6_modules: list[str] = field(default_factory=list)
+    unquant_modules: list[str] = field(default_factory=lambda: list(_DEFAULT_UNQUANT_MODULES))
+    expert_schemes: dict[str, str] = field(default_factory=dict)
+    extra_weight_map: dict[str, str] = field(default_factory=dict)
+
+
 @torch.no_grad()
-def cmd_quantize(args: argparse.Namespace) -> None:
-    t0 = time.time()
-    model_dir = Path(args.model)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    family, _hf_cfg, text_cfg, lang_prefix = _detect_model_family(model_dir)
-    text_cfg._attn_implementation = "sdpa"
-    device = torch.device(args.device)
-    group_size = int(args.group_size)
-    preset = str(args.preset)
-    n_layers = int(text_cfg.num_hidden_layers)
-    policy = _preset_config(family, preset, n_layers)
-
-    print(
-        f"[quantize] family={family} preset={preset} G={group_size} "
-        f"gptq={policy['use_gptq']} clip={policy['use_clip_search']} "
-        f"layers={n_layers} device={device}",
-        flush=True,
-    )
-
-    reader = ShardedSafetensorsReader(model_dir)
-    writer = ShardedSafetensorsWriter(out_dir)
-
-    use_calib = policy["use_gptq"] or policy["use_clip_search"]
-    calib_seqs: list[torch.Tensor] = []
-    if use_calib:
-        calib_seqs = build_calibration_seqs(
-            args.calib_jsonl,
-            str(model_dir),
-            num_samples=int(args.calib_samples),
-            seq_len=int(args.calib_seq_len),
-        )
-
-    vq8_modules: list[str] = []
-    vq6_modules: list[str] = []
-    unquant_modules: list[str] = [
-        "vision_encoder",
-        "vision_adapter",
-        "vision_projection",
-        "vision_tower",
-        "visual",
-        "mtp",
-        "ple",
-        "hyper_connection",
-        "indexer",
-        "in_proj_ba",
-        "in_proj_a",
-        "in_proj_b",
-        "mlp.gate",
-        "shared_expert_gate",
-    ]
-    report_layers: list[dict[str, Any]] = []
-    expert_schemes_record: dict[str, str] = {}
-
-    # 1. Embeddings (Muse-Glimmer: VQ8 on embed_tokens to save 1.3 GiB VRAM;
-    #    Qwen4Exp: keep embed_tokens FP16 so SM70 UVA pinned-host offload saves 100% VRAM!)
-    embed, rotary, final_norm = _build_embed_and_final(family, text_cfg)
-    _load_submodule_weights(embed, reader, f"{lang_prefix}embed_tokens.", device, torch.float32)
-    rotary = rotary.to(device=device, dtype=torch.float32)
-
+def _prepare_and_write_embeddings(
+    ctx: _QuantizeCtx,
+    embed: nn.Module,
+    calib_seqs: list[torch.Tensor],
+    calib_bsz: int,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     states_cpu: list[torch.Tensor] = []
     ids_cpu: list[torch.Tensor] = []
-    calib_bsz = max(1, int(getattr(args, "calib_batch_size", 1)))
-    if use_calib:
-        for b0 in range(0, len(calib_seqs), calib_bsz):
-            batch_seqs = calib_seqs[b0 : b0 + calib_bsz]
-            min_len = min(int(s.numel()) for s in batch_seqs)
-            tids = torch.stack([s[:min_len] for s in batch_seqs], dim=0)
-            ids_cpu.append(tids)
-            h = embed(tids.to(device)).float()
-            if family == "qwen4_exp":
-                h = h.repeat(1, 1, text_cfg.hc_count)
-            states_cpu.append(h.to(torch.float16).cpu())
+    for b0 in range(0, len(calib_seqs), calib_bsz):
+        batch_seqs = calib_seqs[b0 : b0 + calib_bsz]
+        min_len = min(int(s.numel()) for s in batch_seqs)
+        tids = torch.stack([s[:min_len] for s in batch_seqs], dim=0)
+        ids_cpu.append(tids)
+        h = embed(tids.to(ctx.device)).float()
+        if ctx.family == "qwen4_exp":
+            h = h.repeat(1, 1, ctx.text_cfg.hc_count)
+        states_cpu.append(h.to(torch.float16).cpu())
 
-    embed_key_base = f"{lang_prefix}embed_tokens"
+    embed_key_base = f"{ctx.lang_prefix}embed_tokens"
     emb_w_cpu = embed.weight.data.cpu()
-    del embed
-    torch.cuda.empty_cache()
-
-    if family == "muse_glimmer" and preset != "volta_q6_rtn":
+    if ctx.family == "muse_glimmer" and ctx.preset != "volta_q6_rtn":
         # Quantize embed_tokens as VQ8 (row-chunked on GPU -> <1.5 GiB peak VRAM!)
         emb_tensors, _, emb_err = quantize_matrix_volta(
-            emb_w_cpu,
-            "vq8",
-            group_size=group_size,
-            H=None,
-            use_gptq=False,
-            use_clip_search=True,
-            work_device=device,
-            return_w_hat=False,
+            emb_w_cpu, "vq8", group_size=ctx.group_size, H=None,
+            use_gptq=False, use_clip_search=True, work_device=ctx.device, return_w_hat=False,
         )
         for suf, t in emb_tensors.items():
-            writer.add(f"{embed_key_base}.{suf}", t)
-        vq8_modules.append(embed_key_base)
-        print(f"  [embed_tokens] VQ8 G={group_size} rel_err={emb_err:.3e}", flush=True)
+            ctx.writer.add(f"{embed_key_base}.{suf}", t)
+        ctx.vq8_modules.append(embed_key_base)
+        print(f"  [embed_tokens] VQ8 G={ctx.group_size} rel_err={emb_err:.3e}", flush=True)
     else:
-        writer.add(f"{embed_key_base}.weight", emb_w_cpu.to(torch.float16))
-        unquant_modules.append(embed_key_base)
-        unquant_modules.append("embed_tokens")
-        print(f"  [embed_tokens] kept FP16 (UVA offload / RTN control)", flush=True)
+        ctx.writer.add(f"{embed_key_base}.weight", emb_w_cpu.to(torch.float16))
+        ctx.unquant_modules.extend([embed_key_base, "embed_tokens"])
+        print("  [embed_tokens] kept FP16 (UVA offload / RTN control)", flush=True)
+    return states_cpu, ids_cpu
 
-    del emb_w_cpu
-    torch.cuda.empty_cache()
 
-    # 2. Stream all transformer layers 0 .. n_layers-1
-    extra_ple_weight_map: dict[str, str] = {}
-    for li in range(n_layers):
-        t_l = time.time()
-        layer = _build_layer_module(family, text_cfg, li)
-        layer_prefix = f"{lang_prefix}layers.{li}."
-        _load_submodule_weights(
-            layer,
-            reader,
-            layer_prefix,
-            device,
-            torch.float32,
-            cpu_substrings=("ple_embedding.ngram_embedding",),
-        )
-        if family == "qwen4_exp":
-            _wrap_q4s_cpu_ple_embedding(layer, device, reader=reader, layer_prefix=layer_prefix)
-        layer.eval()
+def _install_expert_calib_hook(
+    experts_mod: nn.Module, device: torch.device
+) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    n_exp = int(experts_mod.num_experts)
+    h_dim = int(experts_mod.hidden_dim)
+    i_dim = int(experts_mod.intermediate_dim)
+    # Keep per-expert Hessians in CPU FP32 (256 * 16MB = 4GB for gu, 256MB for dn)
+    exp_h_gu = torch.zeros((n_exp, h_dim, h_dim), dtype=torch.float32, device="cpu")
+    exp_h_dn = torch.zeros((n_exp, i_dim, i_dim), dtype=torch.float32, device="cpu")
+    exp_counts = torch.zeros((n_exp,), dtype=torch.long, device="cpu")
+    exp_h_shared = torch.zeros((h_dim, h_dim), dtype=torch.float32, device=device)
+    shared_cnt = [0]
+    orig_fwd = experts_mod.forward
 
-        # Identify quantizable nn.Linear modules in this layer
-        lin_mods: dict[str, nn.Linear] = {}
-        for sub_name, mod in layer.named_modules():
-            if isinstance(mod, nn.Linear):
-                lin_mods[sub_name] = mod
-
-        # Accumulate exact input Hessians H = (1/N) X^T X on GPU if calibrating
-        hessians: dict[str, torch.Tensor] = {}
-        h_counts: dict[str, int] = {}
-        hooks = []
-
-        # Q4S MoE expert Hessian accumulators (per-expert gu [2048,2048] + dn [512,512])
-        experts_mod = getattr(getattr(layer, "mlp", None), "experts", None)
-        exp_h_gu: torch.Tensor | None = None
-        exp_h_dn: torch.Tensor | None = None
-        exp_counts: torch.Tensor | None = None
-        exp_h_shared: torch.Tensor | None = None
-        exp_shared_cnt = 0
-
-        if use_calib:
-            for sub_name, mod in lin_mods.items():
-                if _decide_linear_scheme(
-                    family, preset, li, sub_name, mod.in_features, group_size, policy
-                ) is None:
-                    continue
-                k = mod.in_features
-                hessians[sub_name] = torch.zeros((k, k), dtype=torch.float32, device=device)
-                h_counts[sub_name] = 0
-
-                def _make_hook(nm: str):
-                    def _hook(_m, inp, _out):
-                        x = inp[0].detach().reshape(-1, inp[0].shape[-1]).float()
-                        nt = x.shape[0]
-                        if nt == 0:
-                            return
-                        hessians[nm].addmm_(x.T, x)
-                        h_counts[nm] += nt
-
-                    return _hook
-
-                hooks.append(mod.register_forward_hook(_make_hook(sub_name)))
-
-            if experts_mod is not None and hasattr(experts_mod, "gate_up_proj"):
-                n_exp = int(experts_mod.num_experts)
-                h_dim = int(experts_mod.hidden_dim)
-                i_dim = int(experts_mod.intermediate_dim)
-                # Keep per-expert Hessians in CPU FP32 (256 * 16MB = 4GB for gu, 256MB for dn)
-                exp_h_gu = torch.zeros((n_exp, h_dim, h_dim), dtype=torch.float32, device="cpu")
-                exp_h_dn = torch.zeros((n_exp, i_dim, i_dim), dtype=torch.float32, device="cpu")
-                exp_counts = torch.zeros((n_exp,), dtype=torch.long, device="cpu")
-                exp_h_shared = torch.zeros((h_dim, h_dim), dtype=torch.float32, device=device)
-
-                orig_exp_fwd = experts_mod.forward
-
-                def _calib_exp_fwd(hidden_states, top_k_index, top_k_weights):
-                    nonlocal exp_shared_cnt
-                    hs = hidden_states.detach().float()
-                    exp_h_shared.addmm_(hs.T, hs)
-                    exp_shared_cnt += hs.shape[0]
-                    # Run exact expert forward while capturing per-expert Hessians
-                    final_hs = torch.zeros_like(hidden_states)
-                    expert_mask = F.one_hot(top_k_index, num_classes=n_exp + 1).permute(2, 1, 0)
-                    expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-                    for e_t in expert_hit:
-                        e_idx = int(e_t[0].item())
-                        if e_idx >= n_exp:
-                            continue
-                        top_k_pos, token_idx = torch.where(expert_mask[e_idx])
-                        cur = hidden_states[token_idx]
-                        cur_f = cur.float()
-                        exp_h_gu[e_idx] += (cur_f.T @ cur_f).cpu()
-                        exp_counts[e_idx] += cur_f.shape[0]
-                        gate, up = F.linear(cur, experts_mod.gate_up_proj[e_idx]).chunk(2, dim=-1)
-                        inter = experts_mod.act_fn(gate) * up
-                        inter_f = inter.float()
-                        exp_h_dn[e_idx] += (inter_f.T @ inter_f).cpu()
-                        out_e = F.linear(inter, experts_mod.down_proj[e_idx])
-                        out_e = out_e * top_k_weights[token_idx, top_k_pos, None]
-                        final_hs.index_add_(0, token_idx, out_e.to(final_hs.dtype))
-                    return final_hs
-
-                experts_mod.forward = _calib_exp_fwd  # type: ignore[method-assign]
-
-            # Calibration pass through unmodified BF16 (FP32) layer
-            for i in range(len(states_cpu)):
-                h_in = states_cpu[i].to(device, dtype=torch.float32)
-                _ = _run_layer_forward(
-                    family,
-                    text_cfg,
-                    layer,
-                    li,
-                    h_in,
-                    rotary,
-                    input_ids_cpu=ids_cpu[i] if family == "qwen4_exp" else None,
-                )
-
-            for hk in hooks:
-                hk.remove()
-            if experts_mod is not None and hasattr(experts_mod, "gate_up_proj"):
-                experts_mod.forward = orig_exp_fwd  # type: ignore[method-assign]
-
-            for nm in list(hessians.keys()):
-                if h_counts[nm] > 0:
-                    hessians[nm].mul_(1.0 / h_counts[nm])
-
-        # Quantize every linear module in this layer
-        layer_metrics: dict[str, Any] = {"layer": li, "linears": {}}
-        quantized_param_names: set[str] = set()
-
-        for sub_name, mod in lin_mods.items():
-            full_base = f"{layer_prefix}{sub_name}"
-            scheme = _decide_linear_scheme(
-                family, preset, li, sub_name, mod.in_features, group_size, policy
-            )
-            if scheme is None:
+    def _calib_exp_fwd(hidden_states, top_k_index, top_k_weights):
+        hs = hidden_states.detach().float()
+        exp_h_shared.addmm_(hs.T, hs)
+        shared_cnt[0] += hs.shape[0]
+        final_hs = torch.zeros_like(hidden_states)
+        expert_mask = F.one_hot(top_k_index, num_classes=n_exp + 1).permute(2, 1, 0)
+        for e_t in torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero():
+            e_idx = int(e_t[0].item())
+            if e_idx >= n_exp:
                 continue
-            H_m = hessians.get(sub_name)
+            top_k_pos, token_idx = torch.where(expert_mask[e_idx])
+            cur = hidden_states[token_idx]
+            cur_f = cur.float()
+            exp_h_gu[e_idx] += (cur_f.T @ cur_f).cpu()
+            exp_counts[e_idx] += cur_f.shape[0]
+            gate, up = F.linear(cur, experts_mod.gate_up_proj[e_idx]).chunk(2, dim=-1)
+            inter = experts_mod.act_fn(gate) * up
+            inter_f = inter.float()
+            exp_h_dn[e_idx] += (inter_f.T @ inter_f).cpu()
+            out_e = F.linear(inter, experts_mod.down_proj[e_idx])
+            out_e = out_e * top_k_weights[token_idx, top_k_pos, None]
+            final_hs.index_add_(0, token_idx, out_e.to(final_hs.dtype))
+        return final_hs
+
+    experts_mod.forward = _calib_exp_fwd  # type: ignore[method-assign]
+    return orig_fwd, exp_h_gu, exp_h_dn, exp_counts, exp_h_shared, shared_cnt
+
+
+@torch.no_grad()
+def _calibrate_layer_hessians(
+    ctx: _QuantizeCtx,
+    layer: nn.Module,
+    lin_mods: dict[str, nn.Linear],
+    experts_mod: nn.Module | None,
+    li: int,
+    rotary: nn.Module,
+    states_cpu: list[torch.Tensor],
+    ids_cpu: list[torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], Any, Any, Any, Any, int]:
+    hessians: dict[str, torch.Tensor] = {}
+    h_counts: dict[str, int] = {}
+    hooks = []
+
+    for sub_name, mod in lin_mods.items():
+        if _decide_linear_scheme(
+            ctx.family, ctx.preset, li, sub_name, mod.in_features, ctx.group_size, ctx.policy
+        ) is None:
+            continue
+        hessians[sub_name] = torch.zeros(
+            (mod.in_features, mod.in_features), dtype=torch.float32, device=ctx.device
+        )
+        h_counts[sub_name] = 0
+
+        def _make_hook(nm: str):
+            def _hook(_m, inp, _out):
+                x = inp[0].detach().reshape(-1, inp[0].shape[-1]).float()
+                if x.shape[0] > 0:
+                    hessians[nm].addmm_(x.T, x)
+                    h_counts[nm] += x.shape[0]
+
+            return _hook
+
+        hooks.append(mod.register_forward_hook(_make_hook(sub_name)))
+
+    orig_exp_fwd = exp_h_gu = exp_h_dn = exp_counts = exp_h_shared = None
+    shared_cnt = [0]
+    has_experts = experts_mod is not None and hasattr(experts_mod, "gate_up_proj")
+    if has_experts and experts_mod is not None:
+        orig_exp_fwd, exp_h_gu, exp_h_dn, exp_counts, exp_h_shared, shared_cnt = (
+            _install_expert_calib_hook(experts_mod, ctx.device)
+        )
+
+    for i, st_cpu in enumerate(states_cpu):
+        _run_layer_forward(
+            ctx.family, ctx.text_cfg, layer, li, st_cpu.to(ctx.device, dtype=torch.float32),
+            rotary, input_ids_cpu=ids_cpu[i] if ctx.family == "qwen4_exp" else None,
+        )
+
+    for hk in hooks:
+        hk.remove()
+    if has_experts and experts_mod is not None:
+        experts_mod.forward = orig_exp_fwd  # type: ignore[method-assign]
+    for nm, H_m in hessians.items():
+        if h_counts[nm] > 0:
+            H_m.mul_(1.0 / h_counts[nm])
+
+    return hessians, exp_h_gu, exp_h_dn, exp_counts, exp_h_shared, shared_cnt[0]
+
+
+@torch.no_grad()
+def _quantize_layer_linears(
+    ctx: _QuantizeCtx,
+    layer_prefix: str,
+    lin_mods: dict[str, nn.Linear],
+    hessians: dict[str, torch.Tensor],
+    li: int,
+) -> tuple[set[str], dict[str, Any]]:
+    quantized: set[str] = set()
+    metrics: dict[str, Any] = {}
+    thresh = float(ctx.policy.get("promote_down_rel_thresh", 0.0))
+
+    for sub_name, mod in lin_mods.items():
+        scheme = _decide_linear_scheme(
+            ctx.family, ctx.preset, li, sub_name, mod.in_features, ctx.group_size, ctx.policy
+        )
+        if scheme is None:
+            continue
+        full_base = f"{layer_prefix}{sub_name}"
+        H_m = hessians.get(sub_name)
+        tensors, w_hat, rel_err = quantize_matrix_volta(
+            mod.weight.data, scheme, group_size=ctx.group_size, H=H_m,
+            use_gptq=ctx.policy["use_gptq"], use_clip_search=ctx.policy["use_clip_search"],
+        )
+        # Sensitivity-guided dynamic promotion of high-error Muse-Glimmer `mlp.down_proj` to VQ8!
+        if scheme == "vq6" and sub_name == "mlp.down_proj" and thresh > 0.0 and rel_err > thresh:
             tensors, w_hat, rel_err = quantize_matrix_volta(
-                mod.weight.data,
-                scheme,
-                group_size=group_size,
-                H=H_m,
-                use_gptq=policy["use_gptq"],
-                use_clip_search=policy["use_clip_search"],
+                mod.weight.data, "vq8", group_size=ctx.group_size, H=H_m,
+                use_gptq=ctx.policy["use_gptq"], use_clip_search=ctx.policy["use_clip_search"],
             )
-            # Sensitivity-guided dynamic promotion of high-error Muse-Glimmer `mlp.down_proj` to VQ8!
-            thresh = float(policy.get("promote_down_rel_thresh", 0.0))
-            if (
-                scheme == "vq6"
-                and sub_name == "mlp.down_proj"
-                and thresh > 0.0
-                and rel_err > thresh
-            ):
-                tensors8, w_hat8, rel_err8 = quantize_matrix_volta(
-                    mod.weight.data,
-                    "vq8",
-                    group_size=group_size,
-                    H=H_m,
-                    use_gptq=policy["use_gptq"],
-                    use_clip_search=policy["use_clip_search"],
-                )
-                scheme = "vq8"
-                tensors, w_hat, rel_err = tensors8, w_hat8, rel_err8
+            scheme = "vq8"
 
-            for suf, t in tensors.items():
-                writer.add(f"{full_base}.{suf}", t)
-            if scheme == "vq8":
-                vq8_modules.append(full_base)
-            else:
-                vq6_modules.append(full_base)
-            mod.weight.data.copy_(w_hat)
-            quantized_param_names.add(f"{sub_name}.weight")
-            layer_metrics["linears"][sub_name] = {"scheme": scheme, "rel_err": round(rel_err, 6)}
+        for suf, t in tensors.items():
+            ctx.writer.add(f"{full_base}.{suf}", t)
+        (ctx.vq8_modules if scheme == "vq8" else ctx.vq6_modules).append(full_base)
+        assert w_hat is not None
+        mod.weight.data.copy_(w_hat)
+        quantized.add(f"{sub_name}.weight")
+        metrics[sub_name] = {"scheme": scheme, "rel_err": round(rel_err, 6)}
+    return quantized, metrics
 
-        # Quantize Q4S routed MoE experts (3D fused gate_up_proj & down_proj)
-        if experts_mod is not None and hasattr(experts_mod, "gate_up_proj"):
-            n_exp = int(experts_mod.num_experts)
-            h_dim = int(experts_mod.hidden_dim)
-            i_dim = int(experts_mod.intermediate_dim)
-            w13_scheme = policy["expert_w13"]
-            w2_scheme = (
-                "vq8"
-                if li in policy["boundary_expert_w2_vq8"]
-                else policy["expert_w2"]
-            )
-            expert_schemes_record[f"layer_{li}_w13"] = w13_scheme
-            expert_schemes_record[f"layer_{li}_w2"] = w2_scheme
 
-            H_sh = (exp_h_shared / max(exp_shared_cnt, 1)) if exp_h_shared is not None else None
+@torch.no_grad()
+def _quantize_layer_experts(
+    ctx: _QuantizeCtx,
+    layer_prefix: str,
+    experts_mod: nn.Module,
+    li: int,
+    exp_h_gu: torch.Tensor | None,
+    exp_h_dn: torch.Tensor | None,
+    exp_counts: torch.Tensor | None,
+    exp_h_shared: torch.Tensor | None,
+    exp_shared_cnt: int,
+    quantized: set[str],
+) -> dict[str, Any]:
+    w13_scheme = ctx.policy["expert_w13"]
+    w2_scheme = "vq8" if li in ctx.policy["boundary_expert_w2_vq8"] else ctx.policy["expert_w2"]
+    ctx.expert_schemes[f"layer_{li}_w13"] = w13_scheme
+    ctx.expert_schemes[f"layer_{li}_w2"] = w2_scheme
+    H_sh = (exp_h_shared / max(exp_shared_cnt, 1)) if exp_h_shared is not None else None
 
-            w13_pack, err_w13_mean = quantize_experts_batched_volta(
-                experts_mod.gate_up_proj.data,
-                w13_scheme,
-                group_size=group_size,
-                H_cpu=exp_h_gu if use_calib else None,
-                counts=exp_counts if use_calib else None,
-                H_shared=H_sh if use_calib else None,
-                alpha_shrink=256.0,
-                use_gptq=policy["use_gptq"],
-                use_clip_search=policy["use_clip_search"],
-                batch_size=32,
-            )
-            w2_pack, err_w2_mean = quantize_experts_batched_volta(
-                experts_mod.down_proj.data,
-                w2_scheme,
-                group_size=group_size,
-                H_cpu=exp_h_dn if use_calib else None,
-                counts=exp_counts if use_calib else None,
-                H_shared=None,
-                min_cnt=32,
-                use_gptq=policy["use_gptq"],
-                use_clip_search=policy["use_clip_search"],
-                batch_size=64,
-            )
-
-            for suf, t in w13_pack.items():
-                writer.add(f"{layer_prefix}mlp.experts.gate_up_proj.{suf}", t)
-            for suf, t in w2_pack.items():
-                writer.add(f"{layer_prefix}mlp.experts.down_proj.{suf}", t)
-            quantized_param_names.add("mlp.experts.gate_up_proj")
-            quantized_param_names.add("mlp.experts.down_proj")
-            layer_metrics["experts"] = {
-                "w13_scheme": w13_scheme,
-                "w13_mean_rel_err": round(err_w13_mean, 6),
-                "w2_scheme": w2_scheme,
-                "w2_mean_rel_err": round(err_w2_mean, 6),
-            }
-
-        # Write all remaining unquantized params (norms, biases, conv1d, HC, routers, etc.)
-        for pname, param in layer.named_parameters():
-            if pname in quantized_param_names:
-                continue
-            full_key = f"{layer_prefix}{pname}"
-            if "ple_embedding.ngram_embedding" in pname:
-                if reader.has(full_key):
-                    src_shard = reader.weight_map[full_key]
-                    dst_shard = out_dir / f"ple_src_{src_shard}"
-                    if not dst_shard.exists():
-                        os.symlink(str((model_dir / src_shard).resolve()), str(dst_shard))
-                    extra_ple_weight_map[full_key] = dst_shard.name
-                else:
-                    # 128-part sharded PLE ngram_embedding.shard_0..127.weight:
-                    # Symlink pure-PLE shards (0 extra bytes), and copy ONLY PLE tensors out of
-                    # any mixed shard (e.g. shard 11) so vLLM's *.safetensors glob never sees
-                    # stale BF16 non-PLE weights!
-                    shard_keys_by_file: dict[str, list[str]] = {}
-                    for wk, wf in reader.weight_map.items():
-                        shard_keys_by_file.setdefault(wf, []).append(wk)
-                    part_idx = 0
-                    while True:
-                        sk = f"{layer_prefix}ple.ple_embedding.ngram_embedding.shard_{part_idx}.weight"
-                        if not reader.has(sk):
-                            break
-                        src_shard = reader.weight_map[sk]
-                        is_pure_ple = all(
-                            "ple_embedding.ngram_embedding.shard_" in k
-                            for k in shard_keys_by_file.get(src_shard, ())
-                        )
-                        if is_pure_ple:
-                            dst_shard = out_dir / f"ple_src_{src_shard}"
-                            if not dst_shard.exists():
-                                os.symlink(str((model_dir / src_shard).resolve()), str(dst_shard))
-                            extra_ple_weight_map[sk] = dst_shard.name
-                        else:
-                            writer.add(sk, reader.get(sk))
-                        part_idx += 1
-                continue
-            # Preserve exact checkpoint dtype (BF16 -> FP16 for Volta FP16 serving; keep F32 for A_log/dt_bias)
-            raw_orig_dt = reader.get(full_key).dtype if reader.has(full_key) else torch.float16
-            if raw_orig_dt == torch.float32:
-                out_dt = torch.float32
-            elif raw_orig_dt in (torch.bfloat16, torch.float16):
-                out_dt = torch.float16
-            else:
-                out_dt = raw_orig_dt
-            writer.add(full_key, param.data.to(out_dt))
-
-        # Also preserve any persistent buffers stored in the source checkpoint (e.g. Q4S PLE hash buffers)
-        for bname, buf in layer.named_buffers():
-            full_key = f"{layer_prefix}{bname}"
-            if reader.has(full_key):
-                raw_b = reader.get(full_key)
-                writer.add(full_key, raw_b)
-
-        # Sequential error propagation: propagate calibration states through QUANTIZED layer
-        if use_calib:
-            for i in range(len(states_cpu)):
-                h_in = states_cpu[i].to(device, dtype=torch.float32)
-                h_out = _run_layer_forward(
-                    family,
-                    text_cfg,
-                    layer,
-                    li,
-                    h_in,
-                    rotary,
-                    input_ids_cpu=ids_cpu[i] if family == "qwen4_exp" else None,
-                )
-                states_cpu[i] = h_out.to(torch.float16).cpu()
-
-        report_layers.append(layer_metrics)
-        down_info = layer_metrics["linears"].get("mlp.down_proj") or layer_metrics.get("experts")
-        print(
-            f"  [quantize] L{li:02d}/{n_layers-1} done ({time.time()-t_l:.1f}s) | {down_info}",
-            flush=True,
-        )
-
-        del layer, hessians, exp_h_gu, exp_h_dn, exp_h_shared
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    # 3. Final norm / HC mixer + lm_head
-    norm_prefix = (
-        f"{lang_prefix}norm."
-        if family == "muse_glimmer"
-        else f"{lang_prefix}hyper_connection_mixer."
+    w13_pack, err_w13 = quantize_experts_batched_volta(
+        experts_mod.gate_up_proj.data, w13_scheme, group_size=ctx.group_size,
+        H_cpu=exp_h_gu if ctx.use_calib else None, counts=exp_counts if ctx.use_calib else None,
+        H_shared=H_sh if ctx.use_calib else None, alpha_shrink=256.0,
+        use_gptq=ctx.policy["use_gptq"], use_clip_search=ctx.policy["use_clip_search"], batch_size=32,
     )
-    _load_submodule_weights(final_norm, reader, norm_prefix, device, torch.float32)
+    w2_pack, err_w2 = quantize_experts_batched_volta(
+        experts_mod.down_proj.data, w2_scheme, group_size=ctx.group_size,
+        H_cpu=exp_h_dn if ctx.use_calib else None, counts=exp_counts if ctx.use_calib else None,
+        H_shared=None, min_cnt=32,
+        use_gptq=ctx.policy["use_gptq"], use_clip_search=ctx.policy["use_clip_search"], batch_size=64,
+    )
+    for suf, t in w13_pack.items():
+        ctx.writer.add(f"{layer_prefix}mlp.experts.gate_up_proj.{suf}", t)
+    for suf, t in w2_pack.items():
+        ctx.writer.add(f"{layer_prefix}mlp.experts.down_proj.{suf}", t)
+    quantized.update(("mlp.experts.gate_up_proj", "mlp.experts.down_proj"))
+    return {
+        "w13_scheme": w13_scheme, "w13_mean_rel_err": round(err_w13, 6),
+        "w2_scheme": w2_scheme, "w2_mean_rel_err": round(err_w2, 6),
+    }
+
+
+def _link_or_copy_ple_shards(ctx: _QuantizeCtx, full_key: str, layer_prefix: str) -> None:
+    if ctx.reader.has(full_key):
+        src_shard = ctx.reader.weight_map[full_key]
+        dst_shard = ctx.out_dir / f"ple_src_{src_shard}"
+        if not dst_shard.exists():
+            os.symlink(str((ctx.model_dir / src_shard).resolve()), str(dst_shard))
+        ctx.extra_weight_map[full_key] = dst_shard.name
+        return
+
+    # 128-part sharded PLE ngram_embedding.shard_0..127.weight:
+    # Symlink pure-PLE shards (0 extra bytes); copy ONLY PLE tensors out of mixed shards.
+    part_idx = 0
+    while True:
+        sk = f"{layer_prefix}ple.ple_embedding.ngram_embedding.shard_{part_idx}.weight"
+        if not ctx.reader.has(sk):
+            break
+        src_shard = ctx.reader.weight_map[sk]
+        is_pure_ple = all(
+            "ple_embedding.ngram_embedding.shard_" in k
+            for k in ctx.shard_keys_by_file.get(src_shard, ())
+        )
+        if is_pure_ple:
+            dst_shard = ctx.out_dir / f"ple_src_{src_shard}"
+            if not dst_shard.exists():
+                os.symlink(str((ctx.model_dir / src_shard).resolve()), str(dst_shard))
+            ctx.extra_weight_map[sk] = dst_shard.name
+        else:
+            ctx.writer.add(sk, ctx.reader.get(sk))
+        part_idx += 1
+
+
+def _write_unquantized_layer_tensors(
+    ctx: _QuantizeCtx, layer: nn.Module, layer_prefix: str, quantized: set[str]
+) -> None:
+    for pname, param in layer.named_parameters():
+        if pname in quantized:
+            continue
+        full_key = f"{layer_prefix}{pname}"
+        if "ple_embedding.ngram_embedding" in pname:
+            _link_or_copy_ple_shards(ctx, full_key, layer_prefix)
+            continue
+        # Preserve exact checkpoint dtype (BF16 -> FP16 for Volta FP16 serving; keep F32 for A_log/dt_bias)
+        raw_dt = ctx.reader.get(full_key).dtype if ctx.reader.has(full_key) else torch.float16
+        out_dt = torch.float16 if raw_dt in (torch.bfloat16, torch.float16) else raw_dt
+        ctx.writer.add(full_key, param.data.to(out_dt))
+
+    for bname, _ in layer.named_buffers():
+        full_key = f"{layer_prefix}{bname}"
+        if ctx.reader.has(full_key):
+            ctx.writer.add(full_key, ctx.reader.get(full_key))
+
+
+@torch.no_grad()
+def _quantize_final_and_lm_head(
+    ctx: _QuantizeCtx, final_norm: nn.Module, states_cpu: list[torch.Tensor]
+) -> None:
+    norm_prefix = (
+        f"{ctx.lang_prefix}norm."
+        if ctx.family == "muse_glimmer"
+        else f"{ctx.lang_prefix}hyper_connection_mixer."
+    )
+    _load_submodule_weights(final_norm, ctx.reader, norm_prefix, ctx.device, torch.float32)
     final_norm.eval()
     for pname, param in final_norm.named_parameters():
         full_key = f"{norm_prefix}{pname}"
-        raw_dt = reader.get(full_key).dtype if reader.has(full_key) else torch.float16
-        out_dt = torch.float32 if raw_dt == torch.float32 else torch.float16
-        writer.add(full_key, param.data.to(out_dt))
+        raw_dt = ctx.reader.get(full_key).dtype if ctx.reader.has(full_key) else torch.float16
+        ctx.writer.add(full_key, param.data.to(torch.float32 if raw_dt == torch.float32 else torch.float16))
 
     H_lm: torch.Tensor | None = None
-    if use_calib:
-        h_dim = int(text_cfg.hidden_size)
-        H_lm = torch.zeros((h_dim, h_dim), dtype=torch.float32, device=device)
+    if ctx.use_calib:
+        h_dim = int(ctx.text_cfg.hidden_size)
+        H_lm = torch.zeros((h_dim, h_dim), dtype=torch.float32, device=ctx.device)
         n_tok_lm = 0
-        for i in range(len(states_cpu)):
-            h_f = final_norm(states_cpu[i].to(device, dtype=torch.float32)).reshape(-1, h_dim)
+        for st_cpu in states_cpu:
+            h_f = final_norm(st_cpu.to(ctx.device, dtype=torch.float32)).reshape(-1, h_dim)
             H_lm.addmm_(h_f.T, h_f)
             n_tok_lm += h_f.shape[0]
         H_lm.mul_(1.0 / max(n_tok_lm, 1))
 
-    if reader.has("lm_head.weight"):
-        lm_w_cpu = reader.get("lm_head.weight")
-        lm_scheme = "vq6" if preset == "volta_q6_rtn" else "vq8"
+    if ctx.reader.has("lm_head.weight"):
+        lm_w_cpu = ctx.reader.get("lm_head.weight")
+        lm_scheme = "vq6" if ctx.preset == "volta_q6_rtn" else "vq8"
         lm_tensors, _, lm_err = quantize_matrix_volta(
-            lm_w_cpu,
-            lm_scheme,
-            group_size=group_size,
-            H=H_lm,
-            use_gptq=policy["use_gptq"],
-            use_clip_search=policy["use_clip_search"],
-            work_device=device,
-            return_w_hat=False,
+            lm_w_cpu, lm_scheme, group_size=ctx.group_size, H=H_lm,
+            use_gptq=ctx.policy["use_gptq"], use_clip_search=ctx.policy["use_clip_search"],
+            work_device=ctx.device, return_w_hat=False,
         )
         del lm_w_cpu
         for suf, t in lm_tensors.items():
-            writer.add(f"lm_head.{suf}", t)
-        if lm_scheme == "vq8":
-            vq8_modules.append("lm_head")
-        else:
-            vq6_modules.append("lm_head")
-        print(f"  [lm_head] {lm_scheme.upper()} G={group_size} rel_err={lm_err:.3e}", flush=True)
+            ctx.writer.add(f"lm_head.{suf}", t)
+        (ctx.vq8_modules if lm_scheme == "vq8" else ctx.vq6_modules).append("lm_head")
+        print(f"  [lm_head] {lm_scheme.upper()} G={ctx.group_size} rel_err={lm_err:.3e}", flush=True)
 
-    # Optional self-contained quantized vision shard symlink (e.g. Muse-Glimmer native int4 vision)
-    if args.vision_safetensors:
-        vis_src = Path(args.vision_safetensors).resolve()
-        if not vis_src.is_file():
-            raise FileNotFoundError(f"vision_safetensors not found: {vis_src}")
-        vis_dst = out_dir / "vision_int4.safetensors"
-        if vis_dst.exists() or vis_dst.is_symlink():
-            vis_dst.unlink()
-        os.symlink(str(vis_src), str(vis_dst))
-        vis_prefixes = (
-            "vision_tower.",
-            "vision_adapter.",
-            "vision_projection.",
-            "model.vision_tower.",
-            "model.vision_adapter.",
-            "model.vision_projection.",
-            "model.vision_encoder.",
-            "vision_encoder.",
-            "model.perception_emb_norm.",
-            "perception_emb_norm.",
-            "model.visual.",
-            "visual.",
-        )
-        with safe_open(str(vis_src), framework="pt", device="cpu") as vf:
-            n_vis = 0
-            for vk in vf.keys():
-                if vk.startswith(vis_prefixes):
-                    extra_ple_weight_map[vk] = vis_dst.name
-                    n_vis += 1
-        print(f"  [vision] linked {vis_src.name} -> {vis_dst.name} ({n_vis} vision tensors)", flush=True)
 
-    reader.close()
-    writer.finalize(extra_weight_map=extra_ple_weight_map or None)
+def _link_vision_safetensors(ctx: _QuantizeCtx, vision_safetensors: str) -> None:
+    vis_src = Path(vision_safetensors).resolve()
+    if not vis_src.is_file():
+        raise FileNotFoundError(f"vision_safetensors not found: {vis_src}")
+    vis_dst = ctx.out_dir / "vision_int4.safetensors"
+    if vis_dst.exists() or vis_dst.is_symlink():
+        vis_dst.unlink()
+    os.symlink(str(vis_src), str(vis_dst))
+    with safe_open(str(vis_src), framework="pt", device="cpu") as vf:
+        n_vis = 0
+        for vk in vf.keys():
+            if vk.startswith(_VISION_PREFIXES):
+                ctx.extra_weight_map[vk] = vis_dst.name
+                n_vis += 1
+    print(f"  [vision] linked {vis_src.name} -> {vis_dst.name} ({n_vis} vision tensors)", flush=True)
 
-    # 4. Copy tokenizer / metadata & write config.json with quantization_config
-    for meta_name in (
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "chat_template.jinja",
-        "processor_config.json",
-        "preprocessor_config.json",
-        "video_preprocessor_config.json",
-        "image_processor_config.json",
-        "special_tokens_map.json",
-        "vocab.json",
-        "merges.txt",
-    ):
-        src_p = model_dir / meta_name
+
+def _write_quantized_metadata(ctx: _QuantizeCtx, report_layers: list[dict[str, Any]], t0: float) -> None:
+    for meta_name in _TOKENIZER_META_FILES:
+        src_p = ctx.model_dir / meta_name
         if src_p.is_file():
-            shutil.copy2(str(src_p), str(out_dir / meta_name))
+            shutil.copy2(str(src_p), str(ctx.out_dir / meta_name))
 
-    cfg_dict = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    if family == "qwen4_exp":
+    cfg_dict = json.loads((ctx.model_dir / "config.json").read_text(encoding="utf-8"))
+    if ctx.family == "qwen4_exp":
         # Normalize official HF `qwen4_moe` -> NEUROMANCE / transformers 5.25 `qwen4_exp`
-        if str(cfg_dict.get("model_type", "")).lower() == "qwen4_moe":
+        mtype = str(cfg_dict.get("model_type", "")).lower()
+        if mtype == "qwen4_moe":
             cfg_dict["model_type"] = "qwen4_exp"
             cfg_dict["architectures"] = ["Qwen4ExpForConditionalGeneration"]
-        elif str(cfg_dict.get("model_type", "")).lower() == "qwen4_moe_text":
+        elif mtype == "qwen4_moe_text":
             cfg_dict["model_type"] = "qwen4_exp_text"
             cfg_dict["architectures"] = ["Qwen4ExpForCausalLM"]
         if isinstance(cfg_dict.get("text_config"), dict):
@@ -1969,40 +1796,158 @@ def cmd_quantize(args: argparse.Namespace) -> None:
                 tc["model_type"] = "qwen4_exp_text"
             tc["dtype"] = "float16"
             tc.setdefault("num_nextn_predict_layers", int(tc.get("mtp_num_hidden_layers", 1)))
-    quant_cfg = {
-        "quant_method": "volta_q68",
-        "preset": preset,
-        "default_scheme": policy["default_scheme"],
-        "group_size": group_size,
-        "vq8_modules": sorted(set(vq8_modules)),
-        "vq6_modules": sorted(set(vq6_modules)),
-        "modules_to_not_convert": sorted(set(unquant_modules)),
-        "expert_schemes": expert_schemes_record,
-    }
-    cfg_dict["quantization_config"] = quant_cfg
-    (out_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
 
-    # Save quantization audit report
-    n_vq8 = len(set(vq8_modules))
-    n_vq6 = len(set(vq6_modules))
+    cfg_dict["quantization_config"] = {
+        "quant_method": "volta_q68",
+        "preset": ctx.preset,
+        "default_scheme": ctx.policy["default_scheme"],
+        "group_size": ctx.group_size,
+        "vq8_modules": sorted(set(ctx.vq8_modules)),
+        "vq6_modules": sorted(set(ctx.vq6_modules)),
+        "modules_to_not_convert": sorted(set(ctx.unquant_modules)),
+        "expert_schemes": ctx.expert_schemes,
+    }
+    (ctx.out_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+
+    n_vq8, n_vq6 = len(set(ctx.vq8_modules)), len(set(ctx.vq6_modules))
     report = {
-        "model": str(model_dir),
-        "out_dir": str(out_dir),
-        "family": family,
-        "preset": preset,
-        "group_size": group_size,
-        "total_written_gib": round(writer.total_bytes / (1024.0**3), 3),
+        "model": str(ctx.model_dir),
+        "out_dir": str(ctx.out_dir),
+        "family": ctx.family,
+        "preset": ctx.preset,
+        "group_size": ctx.group_size,
+        "total_written_gib": round(ctx.writer.total_bytes / (1024.0**3), 3),
         "n_vq8_modules": n_vq8,
         "n_vq6_modules": n_vq6,
         "elapsed_s": round(time.time() - t0, 1),
         "layers": report_layers,
     }
-    (out_dir / "volta_q68_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (ctx.out_dir / "volta_q68_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(
-        f"[quantize] COMPLETE -> {out_dir} | {writer.total_bytes / (1024.0**3):.2f} GiB | "
+        f"[quantize] COMPLETE -> {ctx.out_dir} | {ctx.writer.total_bytes / (1024.0**3):.2f} GiB | "
         f"vq8={n_vq8} vq6={n_vq6} | elapsed={time.time()-t0:.1f}s",
         flush=True,
     )
+
+
+@torch.no_grad()
+def cmd_quantize(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    model_dir, out_dir = Path(args.model), Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    family, _hf_cfg, text_cfg, lang_prefix = _detect_model_family(model_dir)
+    text_cfg._attn_implementation = "sdpa"
+    n_layers = int(text_cfg.num_hidden_layers)
+    policy = _preset_config(family, str(args.preset), n_layers)
+
+    reader = ShardedSafetensorsReader(model_dir)
+    # Precompute shard -> keys map ONCE (avoids O(L * shards) rescans inside the layer loop).
+    shard_keys_by_file: dict[str, list[str]] = {}
+    for wk, wf in reader.weight_map.items():
+        shard_keys_by_file.setdefault(wf, []).append(wk)
+
+    ctx = _QuantizeCtx(
+        model_dir=model_dir,
+        out_dir=out_dir,
+        family=family,
+        preset=str(args.preset),
+        text_cfg=text_cfg,
+        lang_prefix=lang_prefix,
+        group_size=int(args.group_size),
+        policy=policy,
+        device=torch.device(args.device),
+        reader=reader,
+        writer=ShardedSafetensorsWriter(out_dir),
+        shard_keys_by_file=shard_keys_by_file,
+        use_calib=bool(policy["use_gptq"] or policy["use_clip_search"]),
+    )
+    print(
+        f"[quantize] family={ctx.family} preset={ctx.preset} G={ctx.group_size} "
+        f"gptq={policy['use_gptq']} clip={policy['use_clip_search']} "
+        f"layers={n_layers} device={ctx.device}",
+        flush=True,
+    )
+
+    calib_seqs = (
+        build_calibration_seqs(
+            args.calib_jsonl, str(model_dir),
+            num_samples=int(args.calib_samples), seq_len=int(args.calib_seq_len),
+        )
+        if ctx.use_calib
+        else []
+    )
+
+    # 1. Embeddings
+    embed, rotary, final_norm = _build_embed_and_final(ctx.family, ctx.text_cfg)
+    _load_submodule_weights(embed, ctx.reader, f"{ctx.lang_prefix}embed_tokens.", ctx.device, torch.float32)
+    rotary = rotary.to(device=ctx.device, dtype=torch.float32)
+    states_cpu, ids_cpu = _prepare_and_write_embeddings(
+        ctx, embed, calib_seqs, max(1, int(getattr(args, "calib_batch_size", 1)))
+    )
+    del embed
+    torch.cuda.empty_cache()
+
+    # 2. Stream all transformer layers 0 .. n_layers-1
+    report_layers: list[dict[str, Any]] = []
+    for li in range(n_layers):
+        t_l = time.time()
+        layer = _build_layer_module(ctx.family, ctx.text_cfg, li)
+        layer_prefix = f"{ctx.lang_prefix}layers.{li}."
+        _load_submodule_weights(
+            layer, ctx.reader, layer_prefix, ctx.device, torch.float32,
+            cpu_substrings=("ple_embedding.ngram_embedding",),
+        )
+        if ctx.family == "qwen4_exp":
+            _wrap_q4s_cpu_ple_embedding(layer, ctx.device, reader=ctx.reader, layer_prefix=layer_prefix)
+        layer.eval()
+
+        lin_mods = {sn: m for sn, m in layer.named_modules() if isinstance(m, nn.Linear)}
+        experts_mod = getattr(getattr(layer, "mlp", None), "experts", None)
+
+        hessians: dict[str, torch.Tensor] = {}
+        exp_h_gu = exp_h_dn = exp_counts = exp_h_shared = None
+        exp_shared_cnt = 0
+        if ctx.use_calib:
+            hessians, exp_h_gu, exp_h_dn, exp_counts, exp_h_shared, exp_shared_cnt = (
+                _calibrate_layer_hessians(ctx, layer, lin_mods, experts_mod, li, rotary, states_cpu, ids_cpu)
+            )
+
+        quantized, linears_metrics = _quantize_layer_linears(ctx, layer_prefix, lin_mods, hessians, li)
+        layer_metrics: dict[str, Any] = {"layer": li, "linears": linears_metrics}
+        if experts_mod is not None and hasattr(experts_mod, "gate_up_proj"):
+            layer_metrics["experts"] = _quantize_layer_experts(
+                ctx, layer_prefix, experts_mod, li,
+                exp_h_gu, exp_h_dn, exp_counts, exp_h_shared, exp_shared_cnt, quantized,
+            )
+
+        _write_unquantized_layer_tensors(ctx, layer, layer_prefix, quantized)
+
+        # Sequential error propagation: propagate calibration states through QUANTIZED layer
+        if ctx.use_calib:
+            for i in range(len(states_cpu)):
+                h_out = _run_layer_forward(
+                    ctx.family, ctx.text_cfg, layer, li,
+                    states_cpu[i].to(ctx.device, dtype=torch.float32),
+                    rotary, input_ids_cpu=ids_cpu[i] if ctx.family == "qwen4_exp" else None,
+                )
+                states_cpu[i] = h_out.to(torch.float16).cpu()
+
+        report_layers.append(layer_metrics)
+        down_info = layer_metrics["linears"].get("mlp.down_proj") or layer_metrics.get("experts")
+        print(f"  [quantize] L{li:02d}/{n_layers-1} done ({time.time()-t_l:.1f}s) | {down_info}", flush=True)
+        del layer, hessians, exp_h_gu, exp_h_dn, exp_h_shared
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # 3. Final norm / HC mixer + lm_head + optional vision shard
+    _quantize_final_and_lm_head(ctx, final_norm, states_cpu)
+    if args.vision_safetensors:
+        _link_vision_safetensors(ctx, args.vision_safetensors)
+    ctx.reader.close()
+    ctx.writer.finalize(extra_weight_map=ctx.extra_weight_map or None)
+
+    # 4. Copy tokenizer / metadata & write config.json + audit report
+    _write_quantized_metadata(ctx, report_layers, t0)
 
 
 def main() -> None:

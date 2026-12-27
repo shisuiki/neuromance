@@ -1,6 +1,6 @@
-"""Volta (sm_70) plugin for serving thinkingmachines/Inkling-2-Mini on 1Cat-vLLM v1.6.0.
+"""Volta (sm_70) plugin for serving thinkingmachines/Inkling-2-Mini on vLLM.
 
-Zero edits to 1Cat-vLLM site-packages; zero interference with Qwen3.8-27B / q27fuse.
+Zero interference with Qwen3.8-27B / q27fuse.
 """
 
 from __future__ import annotations

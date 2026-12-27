@@ -6,7 +6,7 @@ TREE="${1:-$SCRIPT_DIR}"
 BUILD_PREFIX="${2:-${Q27_FUSE_BUILD:-$HOME/.cache/q27fuse/build}}"
 
 if [ -z "${CUDA_HOME:-}" ]; then
-  for cand in /usr/local/cuda /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12; do
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12 /usr/local/cuda; do
     if [ -x "$cand/bin/nvcc" ]; then
       export CUDA_HOME="$cand"
       export PATH="$cand/bin:$PATH"

@@ -516,7 +516,6 @@ void launch_v(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K,
 }
 }  // namespace
 void set_variant(int64_t v) { MLPV = (int)v; }
-int64_t get_variant() { return MLPV; }
 
 torch::Tensor mlp(torch::Tensor x, torch::Tensor wgu, torch::Tensor wd, double epi_gu, double epi_d, int64_t ir,
                   torch::Tensor ws);
@@ -712,7 +711,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mlp", &mlp, "NVFP4 MLP (gate+up, SiLU-and-mul, down): decode kernels up to 64 rows (chunked up to 256), dequant + cuBLAS above");
   m.def("mlp_dp", &mlp_dp, "NVFP4 MLP with TP4 sentinel DirectPush epilogue on down_proj (M=1..192)");
   m.def("set_variant", &set_variant, "smallrows: kernel variant bits (see MLPV)");
-  m.def("get_variant", &get_variant, "smallrows: kernel variant bits");
-  m.def("chunk_plan", &chunk_plan, "row chunks the decode kernels take for 65..256 rows");
   m.def("set_chunked_max", &set_chunked_max, "rows up to which prefill uses 64-row chunks of the decode kernels (test hook)");
 }

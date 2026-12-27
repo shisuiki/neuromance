@@ -1763,7 +1763,6 @@ void k8v4_gate_only(torch::Tensor attn_tmp, torch::Tensor qkv, torch::Tensor out
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init, "Initialize K8V4 kernel attributes and occupancy cache");
-  m.def("k8v4_splits", &k8v4_splits, "Plan resident split count S");
   m.def("k8v4_workspace", &k8v4_workspace, "Required (po, pml) workspace floats");
   m.def("k8v4_prep_write", &k8v4_prep_write, "Fused Q/K norm + M-RoPE + K8V4 cache write (+ optional H32 & ExactVPool)");
   m.def("attn_k8v4_mq", &attn_k8v4_mq, "Volta sm_70 split-KV HMMA.884 K8V4 decode/verify attention");

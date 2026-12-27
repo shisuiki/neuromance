@@ -7,7 +7,7 @@ use std::env;
 pub enum BackendRole {
     /// Symmetric prefill+decode replica (e.g. 4x V100 TP4/EP4 board).
     Unified,
-    /// FLOPS-dense prefill-preferred accelerator (e.g. future 4090-48GB TP1 elastic PD node).
+    /// FLOPS-dense prefill-preferred accelerator (e.g. RTX 4090-48GB TP1 elastic PD node).
     PrefillPreferred,
     /// Bandwidth-dense decode-preferred replica (e.g. V100 decode pool in PD mode).
     DecodePreferred,
@@ -152,6 +152,12 @@ impl RouterConfig {
         let pd_disagg = env_pd.unwrap_or(args.pd_disagg || (has_p && has_d));
         let pd_shm_dir = args
             .pd_shm_dir
+            .or_else(|| {
+                env::var("NEUROMANCE_PD_SHM_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| {
                 env::var("HONEYCOMB_PD_SHM_DIR")
                     .ok()

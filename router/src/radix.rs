@@ -274,7 +274,7 @@ pub fn extract_prefix_probe(data: Option<&Value>) -> PrefixProbe {
                 };
             }
 
-            // Single message: chunked 2048-byte prefix LPM if long, else single-turn key
+            // Single message: fixed 2048-byte prefix key
             let content = msgs[0]
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -292,7 +292,7 @@ pub fn extract_prefix_probe(data: Option<&Value>) -> PrefixProbe {
         }
     }
 
-    // Raw /v1/completions prompt: chunked prefix LPM at 8KB, 4KB, 2KB strides
+    // Raw /v1/completions prompt: chunked prefix LPM at 32KB, 16KB, 8KB, 2KB strides
     if let Some(p_val) = map.get("prompt") {
         let p_str = match p_val {
             Value::String(s) => s.as_str(),

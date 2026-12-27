@@ -332,15 +332,27 @@ def get_unit_pids(user: str, unit: str) -> set[int]:
 
 
 def get_gpu_compute_pids() -> set[int]:
-    out = subprocess.check_output(
-        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+    """Return compute-app PIDs active on Tesla V100 GPUs only (ignores e.g. RTX 4090 prefill)."""
+    gpu_out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=uuid,name", "--format=csv,noheader"],
         text=True,
     )
-    pids = set()
+    v100_uuids = {
+        parts[0].strip()
+        for ln in gpu_out.strip().splitlines()
+        if len(parts := ln.split(",", 1)) == 2 and "V100" in parts[1]
+    }
+    if not v100_uuids:
+        return set()
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"],
+        text=True,
+    )
+    pids: set[int] = set()
     for ln in out.strip().splitlines():
-        ln = ln.strip()
-        if ln.isdigit():
-            pids.add(int(ln))
+        parts = [p.strip() for p in ln.split(",", 1)]
+        if len(parts) == 2 and parts[0] in v100_uuids and parts[1].isdigit():
+            pids.add(int(parts[1]))
     return pids
 
 
@@ -499,9 +511,8 @@ def cmd_canary(args: argparse.Namespace) -> int:
     golden_path = args.state_dir / f"golden_canary_{safe_model}.json"
     golden = load_json(golden_path, {})
 
-    def run_suite(nonce: str = "") -> tuple[dict[str, Any], list[str]]:
+    def run_suite(nonce: str = "") -> dict[str, Any]:
         outputs: dict[str, Any] = {}
-        details: list[str] = []
         for name, prompt in CANARY_PROMPTS:
             outputs[name] = run_prompt_canary(args.url, model, nonce + prompt, max_tokens=args.max_tokens)
         # Fresh-nonce probe always exercises uncached prefill + new KV allocation
@@ -512,9 +523,29 @@ def cmd_canary(args: argparse.Namespace) -> int:
             fresh_nonce + "Reply with the exact sum of 144 + 233 and nothing else.",
             max_tokens=24,
         )
-        return outputs, details
+        return outputs
 
-    outputs, _ = run_suite()
+    def compare_suite(suite_out: dict[str, Any]) -> tuple[list[str], list[str]]:
+        suite_failures: list[str] = []
+        suite_notes: list[str] = []
+        if golden.get("prompts"):
+            for name, _ in CANARY_PROMPTS:
+                ok_p, msg_p = compare_against_golden(
+                    name,
+                    suite_out[name],
+                    golden["prompts"][name],
+                    max_lp_drift=args.max_logprob_drift,
+                    min_token_match_ratio=args.min_token_match,
+                )
+                (suite_notes if ok_p else suite_failures).append(msg_p)
+        fk = suite_out["fresh_kv"]
+        if not fk.get("ok") or "377" not in fk.get("text_preview", ""):
+            suite_failures.append(
+                f"fresh_kv sanity failed: {fk.get('error') or fk.get('text_preview', '')[:80]}"
+            )
+        return suite_failures, suite_notes
+
+    outputs = run_suite()
     failures: list[str] = []
     notes: list[str] = []
 
@@ -532,24 +563,10 @@ def cmd_canary(args: argparse.Namespace) -> int:
             notes.append(f"initialized golden canary baseline at {golden_path}")
         else:
             failures.append("failed to initialize golden baseline: one or more prompts errored")
-    else:
-        for name, _ in CANARY_PROMPTS:
-            ok_p, msg_p = compare_against_golden(
-                name,
-                outputs[name],
-                golden["prompts"][name],
-                max_lp_drift=args.max_logprob_drift,
-                min_token_match_ratio=args.min_token_match,
-            )
-            if ok_p:
-                notes.append(msg_p)
-            else:
-                failures.append(msg_p)
 
-    # Verify fresh_kv sanity (no NaN/Inf/empty; answer contains 377)
-    fk = outputs["fresh_kv"]
-    if not fk.get("ok") or "377" not in fk.get("text_preview", ""):
-        failures.append(f"fresh_kv sanity failed: {fk.get('error') or fk.get('text_preview', '')[:80]}")
+    cmp_failures, cmp_notes = compare_suite(outputs)
+    failures.extend(cmp_failures)
+    notes.extend(cmp_notes)
 
     if new_xids:
         failures.append(f"new NVRM Xid(s): {new_xids[-1]}")
@@ -560,21 +577,7 @@ def cmd_canary(args: argparse.Namespace) -> int:
     if failures:
         # Retry once (clearing GPU prefix cache first if available) to separate transient vs persistent corruption
         reset_kv_prefix_cache(args.url, reset_external=False)
-        retry_out, _ = run_suite()
-        retry_failures: list[str] = []
-        if golden.get("prompts"):
-            for name, _ in CANARY_PROMPTS:
-                ok_p, msg_p = compare_against_golden(
-                    name,
-                    retry_out[name],
-                    golden["prompts"][name],
-                    max_lp_drift=args.max_logprob_drift,
-                    min_token_match_ratio=args.min_token_match,
-                )
-                if not ok_p:
-                    retry_failures.append(msg_p)
-        if not retry_out["fresh_kv"].get("ok") or "377" not in retry_out["fresh_kv"].get("text_preview", ""):
-            retry_failures.append("fresh_kv retry failed")
+        retry_failures, _ = compare_suite(run_suite())
 
         now_ts = time.time()
         recent = [ts for ts in state.get("transients_24h", []) if (now_ts - ts) <= 86400.0]
@@ -643,18 +646,21 @@ def cmd_canary(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default=os.environ.get("VLLM_URL", "http://127.0.0.1:8000"))
+    ap.add_argument("--url", default=os.environ.get("VLLM_URL", "http://127.0.0.1:8001"))
     ap.add_argument("--vllm-user", default=os.environ.get("VLLM_USER", "endmin"))
     ap.add_argument("--vllm-service", default=os.environ.get("VLLM_SERVICE", ""))
     ap.add_argument(
         "--service-candidates",
-        default=os.environ.get("VLLM_SERVICE_CANDIDATES", "inkling-vllm.service,qwen38-vllm.service"),
+        default=os.environ.get(
+            "VLLM_SERVICE_CANDIDATES",
+            "q4s-pd-decode.service,q4s-dp0.service,inkling-vllm.service,qwen38-vllm.service",
+        ),
     )
     ap.add_argument("--state-dir", type=Path, default=Path(os.environ.get("V100_HEALTH_STATE_DIR", "/var/lib/v100-health")))
     ap.add_argument("--log-file", type=Path, default=Path(os.environ.get("V100_HEALTH_LOG", "/var/log/v100-smi/health.jsonl")))
     ap.add_argument("--events-log", type=Path, default=Path(os.environ.get("V100_EVENTS_LOG", "/var/log/v100-smi/events.log")))
     ap.add_argument("--unlock-bin", default=os.environ.get("V100_UNLOCK_BIN", "/usr/local/sbin/v100-unlock"))
-    ap.add_argument("--python-bin", default=os.environ.get("V100_SCRUB_PYTHON", "/data/venvs/1cat_154/bin/python"))
+    ap.add_argument("--python-bin", default=os.environ.get("V100_SCRUB_PYTHON", "/data/venvs/1cat_161/bin/python"))
     ap.add_argument("--scrub-script", type=Path, default=Path(os.environ.get("V100_SCRUB_SCRIPT", "/usr/local/sbin/v100_mem_scrub.py")))
     ap.add_argument("--fallback-to-stock", action="store_true", default=os.environ.get("FALLBACK_TO_STOCK", "0") == "1")
 

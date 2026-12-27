@@ -1,10 +1,10 @@
 """q4sfuse.pp_fastpath - V2 runner PP fastpaths for Contiguous PP2 x TP4 & Disagg P + PP2-D.
 
-Zero edits to 1Cat-vLLM site-packages; opt out via `Q4S_PP_FASTPATH=0`.
+Zero edits to upstream vLLM site-packages; opt out via `Q4S_PP_FASTPATH=0`.
 
 Transfers cleanly to both monolithic PP2 and Disaggregated Prefill + PP2-Decode (`P + PP2-D`):
   1. **V2 CUDA-graph padded intermediate-tensor bridge**:
-     1Cat-vLLM's `VLLM_V41_PP_RANK0=1` (metadata-free TP0-only PCIe send/recv + NVLink
+     `VLLM_V41_PP_RANK0=1` (metadata-free TP0-only PCIe send/recv + NVLink
      CustomAllreduce inside PP1) sends exact unpadded `[:num_scheduled_tokens]` slices, whereas
      V2 `GPUModelRunner.execute_model` copies `[:num_tokens_after_padding]` (crashing whenever
      `num_scheduled_tokens < num_tokens_after_padding`, e.g. 248 vs 256 during warmup or padded
@@ -12,7 +12,7 @@ Transfers cleanly to both monolithic PP2 and Disaggregated Prefill + PP2-Decode 
      preserves `AsyncIntermediateTensors` comm/prep overlap, copies exact `[:m]` tokens directly
      into `self.intermediate_tensors`, zero-pads the small bucket tail, and lets V2's
      `v[:n].copy_(v[:n])` become a zero-copy self-copy no-op.
-     Note: On 1Cat-vLLM 1.6.1 V2, keep `VLLM_V41_PP_RECV_EARLY=0`, `VLLM_V41_PP_RECV_SIDE=0`,
+     Note: Keep `VLLM_V41_PP_RECV_EARLY=0`, `VLLM_V41_PP_RECV_SIDE=0`,
      and `VLLM_V41_PP_SEND_DEFER=0` (those V1/IB flags race under V2 async / high-KV pressure).
   2. **Fused single-broadcast `PPHandler` (`PP1 -> PP0` reverse path)**:
      Replaces `PPHandler`'s 2 per-step cross-PCIe `torch.distributed.broadcast` calls
@@ -28,40 +28,28 @@ Target deployment: homogenized symmetric 8x V100-SXM2-16GB (`4x PCIe 3.0 x8` per
 from __future__ import annotations
 
 import functools
-import logging
-import os
 from typing import Any
 
 import torch
 
-try:
-    from vllm.logger import init_logger
+from ._utils import env_bool, get_logger
 
-    log = init_logger("vllm.q4sfuse.pp_fastpath")
-except Exception:
-    log = logging.getLogger("q4sfuse.pp_fastpath")
+log = get_logger("pp_fastpath")
 
 _INSTALLED = False
 _RING_SLOTS = 8
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def enabled() -> bool:
-    return _env_bool("Q4S_PP_FASTPATH", True)
+    return env_bool("Q4S_PP_FASTPATH", True)
 
 
 def fused_bcast_enabled() -> bool:
-    return enabled() and _env_bool("Q4S_PP_FUSE_BCAST", True)
+    return enabled() and env_bool("Q4S_PP_FUSE_BCAST", True)
 
 
 def pp_gdn_spec_replay_enabled() -> bool:
-    return enabled() and _env_bool("Q4S_PP_GDN_SPEC_REPLAY", True)
+    return enabled() and env_bool("Q4S_PP_GDN_SPEC_REPLAY", True)
 
 
 def blocking_copy_event_enabled() -> bool:

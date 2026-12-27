@@ -37,6 +37,7 @@ def _sudo_prefix() -> list[str]:
 
 
 def query_gpus() -> list[dict[str, Any]]:
+    """Query Tesla V100 GPUs only (leaves non-V100 GPUs such as RTX 4090 untouched)."""
     out = subprocess.check_output(
         [
             "nvidia-smi",
@@ -49,6 +50,8 @@ def query_gpus() -> list[dict[str, Any]]:
     rows = []
     for line in out.strip().splitlines():
         p = [x.strip() for x in line.split(",")]
+        if len(p) < 11 or "V100" not in p[2]:
+            continue
         rows.append(
             {
                 "gpu": int(p[0]),
@@ -160,11 +163,12 @@ def measure_point(
 ) -> list[dict[str, Any]]:
     set_power_limits(limits_by_bdf)
     n_gpus = len(gpus)
+    gpu_to_slot = {g["gpu"]: slot for slot, g in enumerate(gpus)}
     q: mp.Queue = mp.Queue()
     bar = mp.Barrier(n_gpus)
     procs = [
-        mp.Process(target=_bench_worker, args=(r, kind, dur_s, bar, q))
-        for r in range(n_gpus)
+        mp.Process(target=_bench_worker, args=(g["gpu"], kind, dur_s, bar, q))
+        for g in gpus
     ]
     for p in procs:
         p.start()
@@ -183,12 +187,13 @@ def measure_point(
 
     res = sorted([q.get() for _ in range(n_gpus)], key=lambda x: x["gpu"])
     for r in res:
-        g = r["gpu"]
-        r["bdf"] = gpus[g]["bdf"]
-        r["limit_w"] = int(limits_by_bdf[gpus[g]["bdf"]])
-        r["sm_mhz"] = round(sum(s[g]["sm_mhz"] for s in samples) / len(samples), 1)
-        r["power_w"] = round(sum(s[g]["power_w"] for s in samples) / len(samples), 1)
-        r["temp_c"] = max(s[g]["temp_c"] for s in samples)
+        slot = gpu_to_slot[r["gpu"]]
+        bdf = gpus[slot]["bdf"]
+        r["bdf"] = bdf
+        r["limit_w"] = int(limits_by_bdf[bdf])
+        r["sm_mhz"] = round(sum(s[slot]["sm_mhz"] for s in samples) / len(samples), 1)
+        r["power_w"] = round(sum(s[slot]["power_w"] for s in samples) / len(samples), 1)
+        r["temp_c"] = max(s[slot]["temp_c"] for s in samples)
     return res
 
 
@@ -219,10 +224,11 @@ def compute_balanced_limits(
 ) -> tuple[dict[str, int], float]:
     """Match faster-bin GPUs down to the slowest GPU's throughput at target_pl."""
     n_gpus = len(gpus)
+    gpu_to_slot = {g["gpu"]: slot for slot, g in enumerate(gpus)}
     curves: list[list[tuple[int, float]]] = [[] for _ in range(n_gpus)]
     for pl, rows in sorted(prefill_sweep.items()):
         for r in rows:
-            curves[r["gpu"]].append((pl, r["tflops"]))
+            curves[gpu_to_slot[r["gpu"]]].append((pl, r["tflops"]))
 
     # Find each GPU's throughput at target_pl (exact or interpolated)
     at_target = []
@@ -340,7 +346,7 @@ def main() -> int:
     args = ap.parse_args()
     gpus = query_gpus()
     if not gpus:
-        print("No NVIDIA GPUs detected.", file=sys.stderr)
+        print("No NVIDIA V100 GPUs detected.", file=sys.stderr)
         return 1
 
     orig_limits = {g["bdf"]: int(round(g["limit_w"])) for g in gpus}

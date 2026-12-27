@@ -1894,7 +1894,6 @@ void k6v4_unrot_gate(torch::Tensor attn_rot, torch::Tensor qkv, torch::Tensor ou
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init, "Initialize K6V4 kernel attributes and occupancy cache");
-  m.def("k6v4_splits", &k6v4_splits, "Plan resident split count S");
   m.def("k6v4_workspace", &k6v4_workspace, "Required (po, pml) workspace floats");
   m.def("k6v4_prep_write", &k6v4_prep_write, "Fused Q/K norm + M-RoPE + H_256 + K6V4 cache write (+ ExactVPool)");
   m.def("attn_k6v4_mq", &attn_k6v4_mq, "Volta sm_70 split-KV HMMA.884 TurboQuant K6V4 decode/verify attention");

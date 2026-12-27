@@ -30,18 +30,13 @@ Addresses five queuing / TTFT bottlenecks observed on V100-16GB hybrid Qwen4-35B
 
 from __future__ import annotations
 
-import logging
 import math
-import os
 import time
 from typing import Any
 
-try:
-    from vllm.logger import init_logger
+from ._utils import env_bool, env_float, env_int, get_logger
 
-    log = init_logger("vllm.q4sfuse.sched_queue")
-except Exception:
-    log = logging.getLogger("q4sfuse.sched_queue")
+log = get_logger("sched_queue")
 
 _INSTALLED = False
 
@@ -51,52 +46,25 @@ _MIN_INFLIGHT_SAFE_STEPS = 3
 _DEFAULT_COLD_GRACE_STEPS = 32
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _env_int(name: str, default: int, min_val: int = 0) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(min_val, int(raw.strip()))
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float, min_val: float = 0.0) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(min_val, float(raw.strip()))
-    except ValueError:
-        return default
-
-
 def enabled() -> bool:
-    return _env_bool("Q4S_SCHED_QUEUE", True)
+    return env_bool("Q4S_SCHED_QUEUE", True)
 
 
 def load_config() -> dict[str, Any]:
     return {
-        "short_turn_tok": _env_int("Q4S_SCHED_SHORT_TURN_TOK", 1024, min_val=64),
-        "short_reserve_cap": _env_int("Q4S_SCHED_SHORT_RESERVE_CAP", 2048, min_val=128),
-        "aging_tau_s": _env_float("Q4S_SCHED_AGING_TAU_S", 2.0, min_val=0.1),
-        "hard_age_s": _env_float("Q4S_SCHED_HARD_AGE_S", 8.0, min_val=0.5),
-        "lpm_bucket": _env_int("Q4S_SCHED_LPM_BUCKET", 2048, min_val=256),
-        "watermark_pct": _env_int("Q4S_SCHED_WATERMARK_PCT", 5, min_val=0),
-        "short_coadmit": _env_bool("Q4S_SCHED_SHORT_COADMIT", True),
-        "burst_ramp": _env_bool("Q4S_SCHED_BURST_RAMP", True),
-        "ppc_pressure_pct": _env_int("Q4S_SCHED_PPC_PRESSURE_PCT", 20, min_val=0),
-        "pp_phase_interleave": _env_bool("Q4S_PP_PHASE_INTERLEAVE", True),
-        "pp_prefill_cap": _env_int("Q4S_PP_PREFILL_CAP", 4096, min_val=512),
-        "pp_long_prefill_cap": _env_int("Q4S_PP_LONG_PREFILL_CAP", 2048, min_val=512),
-        "pp_decode_rounds": _env_int("Q4S_PP_DECODE_ROUNDS", 4, min_val=1),
+        "short_turn_tok": env_int("Q4S_SCHED_SHORT_TURN_TOK", 1024, min_val=64),
+        "short_reserve_cap": env_int("Q4S_SCHED_SHORT_RESERVE_CAP", 2048, min_val=128),
+        "aging_tau_s": env_float("Q4S_SCHED_AGING_TAU_S", 2.0, min_val=0.1),
+        "hard_age_s": env_float("Q4S_SCHED_HARD_AGE_S", 8.0, min_val=0.5),
+        "lpm_bucket": env_int("Q4S_SCHED_LPM_BUCKET", 2048, min_val=256),
+        "watermark_pct": env_int("Q4S_SCHED_WATERMARK_PCT", 5, min_val=0),
+        "short_coadmit": env_bool("Q4S_SCHED_SHORT_COADMIT", True),
+        "burst_ramp": env_bool("Q4S_SCHED_BURST_RAMP", True),
+        "ppc_pressure_pct": env_int("Q4S_SCHED_PPC_PRESSURE_PCT", 20, min_val=0),
+        "pp_phase_interleave": env_bool("Q4S_PP_PHASE_INTERLEAVE", True),
+        "pp_prefill_cap": env_int("Q4S_PP_PREFILL_CAP", 4096, min_val=512),
+        "pp_long_prefill_cap": env_int("Q4S_PP_LONG_PREFILL_CAP", 2048, min_val=512),
+        "pp_decode_rounds": env_int("Q4S_PP_DECODE_ROUNDS", 4, min_val=1),
     }
 
 
@@ -386,7 +354,6 @@ def order_waiting_requests(
     short_tok = cfg["short_turn_tok"]
     aging_tau = cfg["aging_tau_s"]
     hard_age = cfg["hard_age_s"]
-    lpm_bucket = cfg["lpm_bucket"]
 
     meta: dict[str, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
@@ -586,6 +553,291 @@ def _get_stats(scheduler: Any) -> dict[str, int]:
     return stats
 
 
+def _prepare_pp_interleave_step(
+    sched: Any, running: Any, cfg: dict[str, Any]
+) -> tuple[bool, int, str | None, int | None, set[str]]:
+    """Prepare PP>1 phase-interleave state for this tick (under VLLM_V41_DECODE_PROTECT=1)."""
+    pp_interleave = bool(
+        cfg["pp_phase_interleave"]
+        and getattr(sched, "use_pp", False)
+        and getattr(sched, "v41_decode_protect", False)
+        and getattr(sched, "phase_separation", None) is None
+        and not getattr(sched, "_q4s_in_pp_recurse", False)
+    )
+    pp_size = max(
+        1,
+        int(getattr(getattr(sched, "parallel_config", None), "pipeline_parallel_size", 1) or 1),
+    )
+    if not pp_interleave:
+        return False, pp_size, None, None, set()
+
+    pp_pre_decode_rids = {r.request_id for r in running if _prefill_remaining(r) == 0}
+    has_pf_run = any(_prefill_remaining(r) > 0 for r in running)
+    has_pf_wait = bool(sched.waiting or getattr(sched, "skipped_waiting", None)) and len(running) < sched.max_num_running_reqs
+    if not (len(pp_pre_decode_rids) > 0 and (has_pf_run or has_pf_wait)):
+        sched._q4s_pp_dec_due = 0
+        sched._q4s_pp_pf_steps = 0
+        return True, pp_size, None, None, pp_pre_decode_rids
+
+    already_forced = bool(getattr(sched, "_v41_force_decode_once", False))
+    pp_dec_due = int(getattr(sched, "_q4s_pp_dec_due", 0) or 0)
+    cur_step = int(getattr(sched, "current_step", 0) or 0)
+    has_elig_dec = any(
+        _prefill_remaining(r) == 0
+        and cur_step >= int(getattr(r, "next_decode_eligible_step", 0) or 0)
+        and int(getattr(r, "num_output_placeholders", 0) or 0) == 0
+        for r in running
+    )
+    if already_forced or (pp_dec_due > 0 and has_elig_dec):
+        sched._v41_force_decode_once = True
+        return True, pp_size, "decode", None, pp_pre_decode_rids
+
+    cache_cfg = getattr(sched, "cache_config", None)
+    blk_floor = max(
+        int(getattr(cache_cfg, "block_size", 0) or 0),
+        int(getattr(sched, "mamba_state_block_size", 0) or 0),
+    )
+    max_pf_comp = max(
+        (int(getattr(r, "num_computed_tokens", 0) or 0) for r in running if _prefill_remaining(r) > 0),
+        default=0,
+    )
+    base_pf_cap = cfg["pp_long_prefill_cap"] if max_pf_comp >= 32768 else cfg["pp_prefill_cap"]
+    pf_cap = max(base_pf_cap, blk_floor)
+    cur_max = int(getattr(sched, "max_num_scheduled_tokens", 8192) or 8192)
+    pp_saved_max_sched: int | None = None
+    if pf_cap < cur_max:
+        pp_saved_max_sched = cur_max
+        sched.max_num_scheduled_tokens = pf_cap
+    return True, pp_size, "prefill", pp_saved_max_sched, pp_pre_decode_rids
+
+
+def _reorder_waiting_for_step(
+    sched: Any,
+    running: Any,
+    cfg: dict[str, Any],
+    stats: dict[str, int],
+    will_skip_waiting: bool,
+    split_active: bool,
+    has_decode: bool,
+) -> tuple[list[Any], dict[str, dict[str, Any]]]:
+    meta: dict[str, dict[str, Any]] = {}
+    ordered_waiting: list[Any] = []
+    if not will_skip_waiting and sched.waiting and len(sched.waiting) < 2 and len(running) < sched.max_num_running_reqs:
+        if cfg["short_coadmit"] and split_active and has_decode:
+            ordered_waiting, meta, _ = order_waiting_requests(sched, list(sched.waiting), now=time.time(), cfg=cfg)
+    elif not will_skip_waiting and len(sched.waiting) >= 2:
+        cur_list = list(sched.waiting)
+        ordered_waiting, meta, demotes = order_waiting_requests(sched, cur_list, now=time.time(), cfg=cfg)
+        if ordered_waiting != cur_list:
+            sched.waiting.clear()
+            sched.waiting.extend(ordered_waiting)
+            stats["reorders"] += 1
+        if demotes:
+            stats["non_hol_demotes"] += demotes
+    for rec in meta.values():
+        u = rec["uncached"]
+        if u <= cfg["short_turn_tok"]:
+            stats["short_seen"] += 1
+        elif u <= 2048:
+            stats["med_seen"] += 1
+    return ordered_waiting, meta
+
+
+def _setup_short_turn_coadmit(
+    sched: Any,
+    running: Any,
+    running_prefills: list[Any],
+    max_pf_comp: int,
+    ordered_waiting: list[Any],
+    meta: dict[str, dict[str, Any]],
+    cfg: dict[str, Any],
+    stats: dict[str, int],
+) -> tuple[int | None, list[tuple[Any, int]], bool]:
+    short_tok = cfg["short_turn_tok"]
+    long_running = [r for r in running_prefills if _prefill_remaining(r) > short_tok]
+    short_tail_running = [r for r in running_prefills if 0 < _prefill_remaining(r) <= short_tok]
+    if not long_running:
+        return None, [], False
+    if short_tail_running or getattr(sched, "skipped_waiting", None):
+        cd = int(getattr(sched, "_q4s_yield_cooldown", 0) or 0)
+        if cd > 0:
+            sched._q4s_yield_cooldown = cd - 1
+        return None, [], False
+
+    ready_short, short_reserve = _select_ready_short_waiting(sched, ordered_waiting, meta, cfg=cfg)
+    if not (ready_short and short_reserve > 0):
+        return None, [], False
+
+    base_cap = int(getattr(sched, "_split_mtp_concurrent_prefill_cap", 2048) or 2048)
+    max_sched = int(getattr(sched, "max_num_scheduled_tokens", 8192) or 8192)
+    if max_pf_comp < 16384 and len(long_running) == 1 and (base_cap + short_reserve) <= min(4096, max_sched):
+        r_long = long_running[0]
+        orig_rcap = int(getattr(r_long, "prefill_chunk_cap", 0) or 0)
+        sched._split_mtp_concurrent_prefill_cap = base_cap + short_reserve
+        r_long.prefill_chunk_cap = base_cap if orig_rcap <= 0 else min(orig_rcap, base_cap)
+        stats["short_coadmits"] += 1
+        return base_cap, [(r_long, orig_rcap)], False
+
+    cd = int(getattr(sched, "_q4s_yield_cooldown", 0) or 0)
+    if cd <= 0:
+        sched._q4s_yield_req_ids = {r.request_id for r in long_running}
+        sched._q4s_running_ids_snapshot = {r.request_id for r in running}
+        sched._q4s_short_only_waiting_ids = {r.request_id for r in ready_short}
+        sched._q4s_yield_cooldown = 1
+        stats["short_yields"] += 1
+        return None, [], True
+    sched._q4s_yield_cooldown = cd - 1
+    return None, [], False
+
+
+def _pp_decode_burst_len(sched: Any, pp_size: int, cfg: dict[str, Any]) -> int:
+    dec_now = sum(1 for r in sched.running if _prefill_remaining(r) == 0)
+    pf_backlog = (
+        sum(1 for r in sched.running if _prefill_remaining(r) > 0)
+        + len(sched.waiting)
+        + len(getattr(sched, "skipped_waiting", ()) or ())
+    )
+    if dec_now <= 1:
+        return 2 if pf_backlog <= 4 else 1
+    if dec_now <= 2 and pf_backlog >= 2:
+        return pp_size
+    rounds = min(cfg["pp_decode_rounds"], 2) if pf_backlog > 4 else cfg["pp_decode_rounds"]
+    return pp_size * rounds
+
+
+def _advance_pp_interleave_step(
+    sched: Any,
+    out: Any,
+    pp_size: int,
+    pp_step_kind: str,
+    pp_pre_decode_rids: set[str],
+    cfg: dict[str, Any],
+) -> None:
+    sched_toks = int(getattr(out, "total_num_scheduled_tokens", 0) or 0)
+    if pp_step_kind == "decode":
+        if sched_toks > 0:
+            sched._q4s_pp_dec_due = max(0, int(getattr(sched, "_q4s_pp_dec_due", 0) or 0) - 1)
+        return
+    if pp_step_kind != "prefill":
+        return
+    sched_rids = getattr(out, "num_scheduled_tokens", None) or {}
+    scheduled_was_decode = bool(sched_rids) and all(rid in pp_pre_decode_rids for rid in sched_rids)
+    if scheduled_was_decode:
+        sched._q4s_pp_pf_steps = 0
+        sched._q4s_pp_dec_due = max(0, _pp_decode_burst_len(sched, pp_size, cfg) - 1)
+    elif sched_toks > 0:
+        pf_steps = int(getattr(sched, "_q4s_pp_pf_steps", 0) or 0) + 1
+        if pf_steps >= pp_size:
+            sched._q4s_pp_pf_steps = 0
+            sched._q4s_pp_dec_due = _pp_decode_burst_len(sched, pp_size, cfg)
+        else:
+            sched._q4s_pp_pf_steps = pf_steps
+
+
+def _apply_burst_ramp_and_telemetry(
+    sched: Any, cfg: dict[str, Any], is_conc_pf: bool, stats: dict[str, int]
+) -> None:
+    if (
+        cfg["burst_ramp"]
+        and is_conc_pf
+        and int(getattr(sched, "_split_mtp_decode_steps_due", 0) or 0) > 1
+    ):
+        active_decoders = sum(1 for r in sched.running if _prefill_remaining(r) == 0)
+        active_prefills = len(sched.running) - active_decoders
+        queued = len(sched.waiting) + len(getattr(sched, "skipped_waiting", ()) or ())
+        if active_decoders == 1 and (active_prefills + queued) >= 1:
+            sched._split_mtp_decode_steps_due = 1
+            stats["burst_ramps"] += 1
+        elif (
+            active_decoders == 2
+            and (active_prefills >= 1 or queued >= 2)
+            and int(getattr(sched, "_split_mtp_decode_steps_due", 0) or 0) > 2
+        ):
+            sched._split_mtp_decode_steps_due = 2
+            stats["burst_ramps"] += 1
+
+    tot_ev = sum(stats.values())
+    if tot_ev > int(getattr(sched, "_q4s_sched_last_logged_total", 0) or 0):
+        now_mono = time.monotonic()
+        if (now_mono - float(getattr(sched, "_q4s_sched_last_log_t", 0.0) or 0.0)) >= 15.0:
+            sched._q4s_sched_last_log_t = now_mono
+            sched._q4s_sched_last_logged_total = tot_ev
+            log.info(
+                "q4sfuse.sched_queue stats: reorders=%d coadmits=%d yields=%d "
+                "non_hol=%d burst_ramps=%d ppc_evicts=%d short_seen=%d med_seen=%d",
+                stats["reorders"], stats["short_coadmits"], stats["short_yields"],
+                stats["non_hol_demotes"], stats["burst_ramps"], stats["ppc_evicts"],
+                stats["short_seen"], stats["med_seen"],
+            )
+
+
+def _schedule_step_impl(
+    sched: Any, orig_schedule: Any, fcfs_policy: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+):
+    if not enabled() or getattr(sched, "policy", None) != fcfs_policy:
+        return orig_schedule(sched, *args, **kwargs)
+
+    cfg = load_config()
+    stats = _get_stats(sched)
+
+    evicted = maybe_release_partial_cache_pressure(sched, pressure_pct=cfg["ppc_pressure_pct"])
+    if evicted:
+        stats["ppc_evicts"] += evicted
+
+    split_active = bool(
+        getattr(sched, "_split_mtp_phase_pure", False) and getattr(sched, "phase_separation", None) is None
+    )
+    decode_due = int(getattr(sched, "_split_mtp_decode_steps_due", 0) or 0)
+    force_dec = bool(getattr(sched, "_split_mtp_force_decode_once", False))
+    running = getattr(sched, "running", ()) or ()
+    has_decode = any(_prefill_remaining(r) == 0 for r in running)
+
+    pp_interleave, pp_size, pp_step_kind, pp_saved_max_sched, pp_pre_decode_rids = _prepare_pp_interleave_step(
+        sched, running, cfg
+    )
+    will_skip_waiting = (split_active and has_decode and (force_dec or decode_due > 0)) or pp_step_kind == "decode"
+    ordered_waiting, meta = _reorder_waiting_for_step(
+        sched, running, cfg, stats, will_skip_waiting, split_active, has_decode
+    )
+
+    is_conc_pf, _, running_prefills, max_pf_comp = _is_split_mtp_prefill_step(sched)
+    saved_cap: int | None = None
+    saved_req_caps: list[tuple[Any, int]] = []
+    used_yield = False
+    if cfg["short_coadmit"] and is_conc_pf and running_prefills and ordered_waiting:
+        saved_cap, saved_req_caps, used_yield = _setup_short_turn_coadmit(
+            sched, running, running_prefills, max_pf_comp, ordered_waiting, meta, cfg, stats
+        )
+
+    if pp_interleave:
+        sched._q4s_in_pp_recurse = True
+    try:
+        out = orig_schedule(sched, *args, **kwargs)
+    finally:
+        if pp_interleave:
+            sched._q4s_in_pp_recurse = False
+        if pp_saved_max_sched is not None:
+            sched.max_num_scheduled_tokens = pp_saved_max_sched
+        if saved_cap is not None:
+            sched._split_mtp_concurrent_prefill_cap = saved_cap
+        for req, orig_rcap in saved_req_caps:
+            req.prefill_chunk_cap = orig_rcap
+        if used_yield:
+            sched._q4s_yield_req_ids = None
+            sched._q4s_running_ids_snapshot = None
+            sched._q4s_short_only_waiting_ids = None
+
+    if pp_interleave and pp_step_kind is not None:
+        _advance_pp_interleave_step(sched, out, pp_size, pp_step_kind, pp_pre_decode_rids, cfg)
+
+    if used_yield and int(getattr(out, "total_num_scheduled_tokens", 0) or 0) == 0:
+        sched._split_mtp_decode_steps_due = 0
+        sched._q4s_yield_cooldown = 2
+
+    _apply_burst_ramp_and_telemetry(sched, cfg, is_conc_pf, stats)
+    return out
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED or not enabled():
@@ -615,327 +867,12 @@ def install() -> None:
         if short_only:
             running_ids = getattr(self, "_q4s_running_ids_snapshot", None) or ()
             if request.request_id not in running_ids and request.request_id not in short_only:
-                # Waiting loop (scheduler.py:1701): stop admitting non-short waiting prompts during
-                # a short-turn yield step so running long prefills are never jumped by a long prompt.
                 return 0
         assert orig_balanced is not None
         return orig_balanced(self, request, num_computed_tokens, num_new_tokens)
 
     def _wrapped_schedule(self: Any, *args: Any, **kwargs: Any):
-        if not enabled() or getattr(self, "policy", None) != SchedulingPolicy.FCFS:
-            return orig_schedule(self, *args, **kwargs)
-
-        cfg = load_config()
-        stats = _get_stats(self)
-
-        # 1. Dynamic PartialPrefixCache pressure release (only mature cold unhit entries).
-        evicted = maybe_release_partial_cache_pressure(
-            self, pressure_pct=cfg["ppc_pressure_pct"]
-        )
-        if evicted:
-            stats["ppc_evicts"] += evicted
-
-        # Detect whether this step will skip the waiting loop (pure Phase.DECODE under split-MTP
-        # or PP decode-protect interleaving).
-        split_active = bool(
-            getattr(self, "_split_mtp_phase_pure", False)
-            and getattr(self, "phase_separation", None) is None
-        )
-        decode_due = int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0)
-        force_dec = bool(getattr(self, "_split_mtp_force_decode_once", False))
-        running = getattr(self, "running", ()) or ()
-        has_decode = any(_prefill_remaining(r) == 0 for r in running)
-
-        # PP>1 phase interleaving (under VLLM_V41_DECODE_PROTECT=1):
-        # 1Cat's built-in v41_decode_protect is strict prefill-first (which stalls active decoders
-        # across long multi-request prefill bursts), while v41_decode_protect=0 mixes M=8192
-        # prefills with decoders (eager mode, 3-4s ITL stalls). Interleave `pp_size` pipelined
-        # bounded pure-PREFILL chunks (default 2048 tok, matching block_size) with
-        # `pp_size * pp_decode_rounds` pure FULL-graph DECODE micro-steps so both PP stages stay
-        # saturated while bounding decode ITL and freeing KV blocks continuously.
-        pp_interleave = bool(
-            cfg["pp_phase_interleave"]
-            and getattr(self, "use_pp", False)
-            and getattr(self, "v41_decode_protect", False)
-            and getattr(self, "phase_separation", None) is None
-            and not getattr(self, "_q4s_in_pp_recurse", False)
-        )
-        pp_saved_max_sched: int | None = None
-        pp_step_kind: str | None = None  # "decode" | "prefill" | None
-        pp_pre_decode_rids: set[str] = set()
-        pp_size = max(
-            1,
-            int(
-                getattr(
-                    getattr(self, "parallel_config", None),
-                    "pipeline_parallel_size",
-                    1,
-                )
-                or 1
-            ),
-        )
-        if pp_interleave:
-            pp_pre_decode_rids = {r.request_id for r in running if _prefill_remaining(r) == 0}
-            active_decoders = len(pp_pre_decode_rids)
-            has_pf_run = any(_prefill_remaining(r) > 0 for r in running)
-            has_pf_wait = bool(
-                self.waiting or getattr(self, "skipped_waiting", None)
-            ) and len(running) < self.max_num_running_reqs
-            has_pf = has_pf_run or has_pf_wait
-            if active_decoders > 0 and has_pf:
-                already_forced = bool(getattr(self, "_v41_force_decode_once", False))
-                pp_dec_due = int(getattr(self, "_q4s_pp_dec_due", 0) or 0)
-                cur_step = int(getattr(self, "current_step", 0) or 0)
-                has_elig_dec = any(
-                    _prefill_remaining(r) == 0
-                    and cur_step >= int(getattr(r, "next_decode_eligible_step", 0) or 0)
-                    and int(getattr(r, "num_output_placeholders", 0) or 0) == 0
-                    for r in running
-                )
-                if already_forced or (pp_dec_due > 0 and has_elig_dec):
-                    self._v41_force_decode_once = True
-                    pp_step_kind = "decode"
-                else:
-                    # Pure Phase.PREFILL turn: bound chunk size so PP stages pipeline cleanly
-                    # without multi-second stalls on resident decoders. Use `pp_prefill_cap`
-                    # (default 4096) at short/medium context for fast burst ramp-up, stepping down
-                    # to `pp_long_prefill_cap` (default 2048) once prefill context >= 32K.
-                    cache_cfg = getattr(self, "cache_config", None)
-                    blk_floor = max(
-                        int(getattr(cache_cfg, "block_size", 0) or 0),
-                        int(getattr(self, "mamba_state_block_size", 0) or 0),
-                    )
-                    max_pf_comp = max(
-                        (
-                            int(getattr(r, "num_computed_tokens", 0) or 0)
-                            for r in running
-                            if _prefill_remaining(r) > 0
-                        ),
-                        default=0,
-                    )
-                    base_pf_cap = (
-                        cfg["pp_long_prefill_cap"]
-                        if max_pf_comp >= 32768
-                        else cfg["pp_prefill_cap"]
-                    )
-                    pf_cap = max(base_pf_cap, blk_floor)
-                    cur_max = int(getattr(self, "max_num_scheduled_tokens", 8192) or 8192)
-                    if pf_cap < cur_max:
-                        pp_saved_max_sched = cur_max
-                        self.max_num_scheduled_tokens = pf_cap
-                    pp_step_kind = "prefill"
-            else:
-                self._q4s_pp_dec_due = 0
-                self._q4s_pp_pf_steps = 0
-
-        will_skip_waiting = (
-            (split_active and has_decode and (force_dec or decode_due > 0))
-            or pp_step_kind == "decode"
-        )
-
-        meta: dict[str, dict[str, Any]] = {}
-        ordered_waiting: list[Any] = []
-
-        # 2. Reorder self.waiting (LPM + Aging-SRPT + non-HOL KV fit) when waiting can be admitted.
-        if not will_skip_waiting and self.waiting and len(self.waiting) < 2 and len(running) < self.max_num_running_reqs:
-            # Single waiting request: peek only if needed for short-turn co-admission check.
-            if cfg["short_coadmit"] and split_active and has_decode:
-                ordered_waiting, meta, _ = order_waiting_requests(
-                    self, list(self.waiting), now=time.time(), cfg=cfg
-                )
-        elif not will_skip_waiting and len(self.waiting) >= 2:
-            cur_list = list(self.waiting)
-            ordered_waiting, meta, demotes = order_waiting_requests(
-                self, cur_list, now=time.time(), cfg=cfg
-            )
-            if ordered_waiting != cur_list:
-                self.waiting.clear()
-                self.waiting.extend(ordered_waiting)
-                stats["reorders"] += 1
-            if demotes:
-                stats["non_hol_demotes"] += demotes
-        if meta:
-            for rec in meta.values():
-                u = rec["uncached"]
-                if u <= cfg["short_turn_tok"]:
-                    stats["short_seen"] += 1
-                elif u <= 2048:
-                    stats["med_seen"] += 1
-
-        # 3. Short-turn co-admission / 1-step alternating yield past running long prefills.
-        is_conc_pf, _, running_prefills, max_pf_comp = _is_split_mtp_prefill_step(self)
-        saved_cap: int | None = None
-        saved_req_caps: list[tuple[Any, int]] = []
-        used_yield = False
-
-        if cfg["short_coadmit"] and is_conc_pf and running_prefills and ordered_waiting:
-            short_tok = cfg["short_turn_tok"]
-            long_running = [
-                r for r in running_prefills if _prefill_remaining(r) > short_tok
-            ]
-            # Never interfere if an already-admitted short tail is finishing this step.
-            short_tail_running = [
-                r for r in running_prefills if 0 < _prefill_remaining(r) <= short_tok
-            ]
-            if long_running and not short_tail_running and not getattr(self, "skipped_waiting", None):
-                ready_short, short_reserve = _select_ready_short_waiting(
-                    self, ordered_waiting, meta, cfg=cfg
-                )
-                if ready_short and short_reserve > 0:
-                    base_cap = int(getattr(self, "_split_mtp_concurrent_prefill_cap", 2048) or 2048)
-                    max_sched = int(getattr(self, "max_num_scheduled_tokens", 8192) or 8192)
-                    coadmit_ceiling = min(4096, max_sched)
-                    # Path A: Co-admit in the same step when < 16K context and 1 running long prefill.
-                    if (
-                        max_pf_comp < 16384
-                        and len(long_running) == 1
-                        and (base_cap + short_reserve) <= coadmit_ceiling
-                    ):
-                        r_long = long_running[0]
-                        saved_cap = base_cap
-                        orig_rcap = int(getattr(r_long, "prefill_chunk_cap", 0) or 0)
-                        saved_req_caps.append((r_long, orig_rcap))
-                        self._split_mtp_concurrent_prefill_cap = base_cap + short_reserve
-                        r_long.prefill_chunk_cap = (
-                            base_cap if orig_rcap <= 0 else min(orig_rcap, base_cap)
-                        )
-                        stats["short_coadmits"] += 1
-                    else:
-                        # Path B: 1-step alternating yield with strict 1:1 cooldown so running
-                        # long prefills never starve under continuous short-turn arrivals.
-                        cd = int(getattr(self, "_q4s_yield_cooldown", 0) or 0)
-                        if cd <= 0:
-                            self._q4s_yield_req_ids = {r.request_id for r in long_running}
-                            self._q4s_running_ids_snapshot = {r.request_id for r in running}
-                            self._q4s_short_only_waiting_ids = {r.request_id for r in ready_short}
-                            self._q4s_yield_cooldown = 1
-                            used_yield = True
-                            stats["short_yields"] += 1
-                        else:
-                            self._q4s_yield_cooldown = cd - 1
-            elif long_running:
-                # Normal prefill step for running long prefills: decay yield cooldown.
-                cd = int(getattr(self, "_q4s_yield_cooldown", 0) or 0)
-                if cd > 0:
-                    self._q4s_yield_cooldown = cd - 1
-
-        if pp_interleave:
-            self._q4s_in_pp_recurse = True
-        try:
-            out = orig_schedule(self, *args, **kwargs)
-        finally:
-            if pp_interleave:
-                self._q4s_in_pp_recurse = False
-            if pp_saved_max_sched is not None:
-                self.max_num_scheduled_tokens = pp_saved_max_sched
-            if saved_cap is not None:
-                self._split_mtp_concurrent_prefill_cap = saved_cap
-            for req, orig_rcap in saved_req_caps:
-                req.prefill_chunk_cap = orig_rcap
-            if used_yield:
-                self._q4s_yield_req_ids = None
-                self._q4s_running_ids_snapshot = None
-                self._q4s_short_only_waiting_ids = None
-
-        # Advance PP phase-interleave state machine after step completes.
-        if pp_interleave and pp_step_kind is not None:
-            sched_toks = int(getattr(out, "total_num_scheduled_tokens", 0) or 0)
-            if pp_step_kind == "decode":
-                if sched_toks > 0:
-                    self._q4s_pp_dec_due = max(
-                        0, int(getattr(self, "_q4s_pp_dec_due", 0) or 0) - 1
-                    )
-            elif pp_step_kind == "prefill":
-                # Detect if scheduler.py:1922 recursed into Phase.DECODE due to full KV.
-                sched_rids = getattr(out, "num_scheduled_tokens", None) or {}
-                scheduled_was_decode = bool(sched_rids) and all(
-                    rid in pp_pre_decode_rids for rid in sched_rids
-                )
-                def _pp_dec_burst() -> int:
-                    dec_now = sum(1 for r in self.running if _prefill_remaining(r) == 0)
-                    pf_backlog = (
-                        sum(1 for r in self.running if _prefill_remaining(r) > 0)
-                        + len(self.waiting)
-                        + len(getattr(self, "skipped_waiting", ()) or ())
-                    )
-                    if dec_now <= 1:
-                        return 2 if pf_backlog <= 4 else 1
-                    if dec_now <= 2 and pf_backlog >= 2:
-                        return pp_size  # 1 round per microbatch during initial burst ramp-up
-                    # Under heavy prefill backlog (>4), run 2 full decode rounds (4 micro-steps)
-                    # to keep ITL p50 low (~20ms) while dedicating ~85% of wall time to draining
-                    # prefills; under light arrivals (<=4), give decoders full pp_decode_rounds.
-                    rounds = (
-                        min(cfg["pp_decode_rounds"], 2)
-                        if pf_backlog > 4
-                        else cfg["pp_decode_rounds"]
-                    )
-                    return pp_size * rounds
-
-                if scheduled_was_decode:
-                    # KV pressure forced decode; give decoders a full decode burst to free blocks.
-                    self._q4s_pp_pf_steps = 0
-                    self._q4s_pp_dec_due = max(0, _pp_dec_burst() - 1)
-                elif sched_toks > 0:
-                    pf_steps = int(getattr(self, "_q4s_pp_pf_steps", 0) or 0) + 1
-                    if pf_steps >= pp_size:
-                        self._q4s_pp_pf_steps = 0
-                        self._q4s_pp_dec_due = _pp_dec_burst()
-                    else:
-                        self._q4s_pp_pf_steps = pf_steps
-
-        # Safety net: if a yield step unexpectedly scheduled 0 tokens (e.g. inflight snapshot hold),
-        # reset decode_steps_due to 0 and extend cooldown so the next tick immediately runs R_long.
-        if used_yield and int(getattr(out, "total_num_scheduled_tokens", 0) or 0) == 0:
-            self._split_mtp_decode_steps_due = 0
-            self._q4s_yield_cooldown = 2
-
-        # 4. Burst ramp-up: when <= 2 decoders are active and peer prefills are running or
-        # queued, tighten post-prefill decode steps due so early decoders do not finish far
-        # ahead of concurrent prefills (preserves C=2..4 decode overlap while keeping S>=3 ITL).
-        if (
-            cfg["burst_ramp"]
-            and is_conc_pf
-            and int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0) > 1
-        ):
-            active_decoders = sum(
-                1 for r in self.running if _prefill_remaining(r) == 0
-            )
-            active_prefills = len(self.running) - active_decoders
-            queued = len(self.waiting) + len(getattr(self, "skipped_waiting", ()) or ())
-            if active_decoders == 1 and (active_prefills + queued) >= 1:
-                self._split_mtp_decode_steps_due = 1
-                stats["burst_ramps"] += 1
-            elif (
-                active_decoders == 2
-                and (active_prefills >= 1 or queued >= 2)
-                and int(getattr(self, "_split_mtp_decode_steps_due", 0) or 0) > 2
-            ):
-                self._split_mtp_decode_steps_due = 2
-                stats["burst_ramps"] += 1
-
-        # Periodic low-overhead telemetry (at most once per 15s when counters advance).
-        tot_ev = sum(stats.values())
-        if tot_ev > int(getattr(self, "_q4s_sched_last_logged_total", 0) or 0):
-            now_mono = time.monotonic()
-            last_t = float(getattr(self, "_q4s_sched_last_log_t", 0.0) or 0.0)
-            if (now_mono - last_t) >= 15.0:
-                self._q4s_sched_last_log_t = now_mono
-                self._q4s_sched_last_logged_total = tot_ev
-                log.info(
-                    "q4sfuse.sched_queue stats: reorders=%d coadmits=%d yields=%d "
-                    "non_hol=%d burst_ramps=%d ppc_evicts=%d short_seen=%d med_seen=%d",
-                    stats["reorders"],
-                    stats["short_coadmits"],
-                    stats["short_yields"],
-                    stats["non_hol_demotes"],
-                    stats["burst_ramps"],
-                    stats["ppc_evicts"],
-                    stats["short_seen"],
-                    stats["med_seen"],
-                )
-
-        return out
+        return _schedule_step_impl(self, orig_schedule, SchedulingPolicy.FCFS, args, kwargs)
 
     if orig_balanced is not None:
         Scheduler._balanced_prefill_chunk = _wrapped_balanced_prefill_chunk  # type: ignore[method-assign]

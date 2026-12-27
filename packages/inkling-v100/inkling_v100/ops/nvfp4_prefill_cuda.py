@@ -9,12 +9,11 @@ Reads directly from in-place QPN-prepacked NVFP4 weights.
 
 from __future__ import annotations
 
-import importlib.util
-import os
-from pathlib import Path
 from types import ModuleType
 
 import torch
+
+from ._cuda_loader import load_ext
 
 _EXT_NAME = "inkling_nvfp4_prefill"
 _EXT: ModuleType | None = None
@@ -32,49 +31,15 @@ DEFAULT_PREFILL_MODE = 0
 _SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 
 
-def _pkg_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_ext_dir() -> Path:
-    env = os.environ.get("INKLING_V100_EXT_DIR")
-    base = Path(env) if env else (_pkg_dir() / "_ext")
-    return base / "nvfp4_prefill"
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
 def load_nvfp4_prefill_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
     """Compile (once, into `inkling_v100/_ext/nvfp4_prefill/`) and import `nvfp4_prefill_moe.cu`."""
     global _EXT
     if _EXT is not None and not force_rebuild:
         return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc = _pkg_dir() / "csrc" / "nvfp4_prefill_moe.cu"
-    _EXT = load_sm70_cuda_ext(
-        name=_EXT_NAME,
-        sources=[csrc],
-        build_dir=_default_ext_dir(),
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
+    _EXT = load_ext(
+        _EXT_NAME,
+        "nvfp4_prefill_moe.cu",
+        "nvfp4_prefill",
         force_rebuild=force_rebuild,
         verbose=verbose,
     )

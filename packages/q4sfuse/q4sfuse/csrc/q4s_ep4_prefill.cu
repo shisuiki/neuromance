@@ -26,61 +26,14 @@
 //   4. Zero-sync CUDA-graph-safe dispatch across all M = 1..4096+:
 //        - Auto mode (mode 0): T<=128 -> BM=8 (WK=4); T<=384 -> 2-bucket (BM=16 + BM=8);
 //          T>384 -> exact-fit 3-bucket (BM=64 + BM=32 + BM=16).
-//   5. Bit-exact QPN Dequantization (`q4s_nvfp4_qpn_dequant_expert` / `_batch`) + cuBLAS FP16
+//   5. Bit-exact QPN Dequantization (`q4s_nvfp4_qpn_dequant_expert`) + cuBLAS FP16
 //      reference path (mode 5) for verification and ablation.
 
-#include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cublas_v2.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
-#include <algorithm>
-#include <cstdint>
-#include <mutex>
+#include "q4s_ep4_prefill_common.cuh"
 
 namespace {
 
-constexpr int MAX_DEVS = 32;
-constexpr int MAX_E_LOCAL = 128;
-constexpr int MAX_TOPK = 32;
-
-#define CUDA_CHECK(call)                                                                 \
-  do {                                                                                   \
-    cudaError_t _err = (call);                                                           \
-    TORCH_CHECK(_err == cudaSuccess, "CUDA error: ", cudaGetErrorString(_err));          \
-  } while (0)
-
-#define CUBLAS_CHECK(call)                                                               \
-  do {                                                                                   \
-    cublasStatus_t _st = (call);                                                         \
-    TORCH_CHECK(_st == CUBLAS_STATUS_SUCCESS, "cuBLAS error code: ", (int)_st);          \
-  } while (0)
-
-// Exact Volta HMMA.884 (row.col, FP16xFP16 -> FP32 accumulate).
-__device__ __forceinline__ void mma884(
-    float* d, unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
-  const __half2 ha = *reinterpret_cast<const __half2*>(&a);
-  const __half2 hb = *reinterpret_cast<const __half2*>(&b);
-  const __half2 r = __hmul2(ha, hb);
-  return *reinterpret_cast<const unsigned*>(&r);
-}
-
-__device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
-  uint2 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
-               : "l"(p));
-  return v;
-}
+using namespace q4s_ep4_prefill_common;
 
 // Exact OCP FP8 E4M3FN byte -> FP32 in pure register ALU (zero constant-cache serialization).
 __device__ __forceinline__ float e4m3_to_f32(unsigned u) {
@@ -110,12 +63,6 @@ __device__ __forceinline__ float e2m1_from_u4(unsigned c) {
   return __uint_as_float(bits);
 }
 
-// Exact standard SwiGLU * route_weight in FP32 (sm_70-safe IEEE expf/__fdiv_rn, no softcap).
-__device__ __forceinline__ float swiglu_weighted(float g, float u, float gamma) {
-  const float sig = __fdiv_rn(1.0f, 1.0f + expf(-g));
-  return ((g * sig) * u) * gamma;
-}
-
 // Zero-RAW-stall QPN k=0..7 step: runs k=0..3 across all RB accumulators FIRST,
 // then unpacks b2,b3 and runs k=4..7 across all RB accumulators.
 template <int RB>
@@ -135,137 +82,6 @@ __device__ __forceinline__ void mma_qpn_k8_cb1(
 #pragma unroll
   for (int rb = 0; rb < RB; ++rb) {
     mma884(acc[rb], a[rb].z, a[rb].w, b2, b3);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 1. Zero-Sync Tile Builders (Single-BM, 2-Bucket, and Exact-Fit 3-Bucket)
-// ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256, 4)
-k_prepare_prefill_tiles_single(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tile_desc,
-    int32_t* __restrict__ tile_count,
-    int max_g,
-    int BM) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int nt = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      const int m = s1 - s0;
-      if (m <= 0) continue;
-      const int e = gids[g];
-      for (int r0 = 0; r0 < m; r0 += BM) {
-        const int rows = (m - r0 < BM) ? (m - r0) : BM;
-        tile_desc[nt] = make_int4(e, s0 + r0, rows, 0);
-        nt++;
-      }
-    }
-    tile_count[0] = nt;
-  }
-}
-
-// 2-bucket exact-fit splitter for medium batches:
-//   - While rem > 8: emit BM=16 tile (rows in 9..16)
-//   - Else if rem > 0: emit BM=8 tile (rows in 1..8)
-__global__ void __launch_bounds__(256, 4)
-k_prepare_small_tiles_2b(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tiles_16,
-    int4* __restrict__ tiles_8,
-    int32_t* __restrict__ counts2,
-    int max_g) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int n16 = 0, n8 = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
-      const int e = gids[g];
-      int cur = s0;
-      while (rem > 8) {
-        const int rows = (rem < 16) ? rem : 16;
-        tiles_16[n16++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
-      }
-      if (rem > 0) {
-        tiles_8[n8++] = make_int4(e, cur, rem, 0);
-      }
-    }
-    counts2[0] = n16;
-    counts2[1] = n8;
-  }
-}
-
-// Exact-fit 3-bucket splitter for large prefill batches:
-//   - While rem > 32: emit BM=64 tile (rows in 33..64 -> both row-warps active)
-//   - Else if rem > 16: emit BM=32 tile (rows in 17..32 -> both row-warps active)
-//   - Else if rem > 0:  emit BM=16 tile (rows in 1..16)
-__global__ void __launch_bounds__(256, 4)
-k_prepare_prefill_tiles_multi(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tiles_64,
-    int4* __restrict__ tiles_32,
-    int4* __restrict__ tiles_16,
-    int32_t* __restrict__ counts3,
-    int max_g) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int n64 = 0, n32 = 0, n16 = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
-      const int e = gids[g];
-      int cur = s0;
-      while (rem > 32) {
-        const int rows = (rem < 64) ? rem : 64;
-        tiles_64[n64++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
-      }
-      if (rem > 16) {
-        tiles_32[n32++] = make_int4(e, cur, rem, 0);
-      } else if (rem > 0) {
-        tiles_16[n16++] = make_int4(e, cur, rem, 0);
-      }
-    }
-    counts3[0] = n64;
-    counts3[1] = n32;
-    counts3[2] = n16;
   }
 }
 
@@ -985,247 +801,24 @@ inline void launch_q4s_qpn_dequant(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Routing Fallback, Gather, Stacked SwiGLU, Atomic-Free Combine, Scatter
+// 4. Launch Wrappers
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256, 4)
-k_route_ids_count(
-    const int32_t* __restrict__ ids,
-    int32_t* __restrict__ rank_buf,
-    int32_t* __restrict__ counts,
-    int S) {
-  const int idx = blockIdx.x * 256 + threadIdx.x;
-  if (idx >= S) return;
-  const int el = ids[idx];
-  rank_buf[idx] = (el >= 0) ? atomicAdd(&counts[el], 1) : -1;
-}
-
-__global__ void __launch_bounds__(64, 1)
-k_route_ids_scan(
-    int32_t* __restrict__ counts,
-    int32_t* __restrict__ base,
-    int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff,
-    int E_local,
-    int max_g) {
-  if (threadIdx.x != 0) return;
-  int n_active = 0;
-  int off = 0;
-  for (int e = 0; e < E_local; ++e) {
-    const int c = counts[e];
-    counts[e] = 0;
-    base[e] = off;
-    if (c > 0) {
-      gids[n_active] = e;
-      goff[n_active] = off;
-      n_active++;
-      off += c;
-    }
-  }
-  for (int g = n_active; g < max_g; ++g) gids[g] = 0;
-  for (int g = n_active; g <= max_g; ++g) goff[g] = off;
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_route_ids_scatter_perm(
-    const int32_t* __restrict__ ids,
-    const int32_t* __restrict__ rank_buf,
-    const int32_t* __restrict__ base,
-    int32_t* __restrict__ perm,
-    int S) {
-  const int idx = blockIdx.x * 256 + threadIdx.x;
-  if (idx >= S) return;
-  const int el = ids[idx];
-  if (el >= 0) {
-    perm[base[el] + rank_buf[idx]] = idx;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_gather_tokens(
-    const uint4* __restrict__ x_u4,
-    const int32_t* __restrict__ perm,
-    int32_t* __restrict__ inv_perm,
-    uint4* __restrict__ x_sorted_u4,
-    int n_local,
-    int topk,
-    int H8) {
-  const int row = blockIdx.x;
-  if (row >= n_local) return;
-  const int slot = perm[row];
-  if (threadIdx.x == 0 && inv_perm != nullptr) {
-    inv_perm[slot] = row;
-  }
-  const int tok = slot / topk;
-  const uint4* src = x_u4 + static_cast<size_t>(tok) * static_cast<size_t>(H8);
-  uint4* dst = x_sorted_u4 + static_cast<size_t>(row) * static_cast<size_t>(H8);
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    dst[c] = __ldg(src + c);
-  }
-}
-
-// Stacked SwiGLU for mode 5 reference: y13 [n_rows, 2*I] = [gate_0..I-1, up_0..I-1] -> inter [n_rows, I].
-__global__ void __launch_bounds__(256, 4)
-k_swiglu_stacked_sorted(
-    const uint4* __restrict__ y13_u4,
-    const float* __restrict__ weights,
-    const int32_t* __restrict__ perm,
-    uint4* __restrict__ inter_u4,
-    int n_rows,
-    int I8) {
-  const int row = blockIdx.x;
-  if (row >= n_rows) return;
-  const float gamma = __ldg(weights + perm[row]);
-  const uint4* gate_src = y13_u4 + static_cast<size_t>(row) * static_cast<size_t>(2 * I8);
-  const uint4* up_src = gate_src + static_cast<size_t>(I8);
-  uint4* dst = inter_u4 + static_cast<size_t>(row) * static_cast<size_t>(I8);
-
-  auto eval_h2 = [&](unsigned g_u, unsigned u_u) -> unsigned {
-    const float2 gf = __half22float2(*reinterpret_cast<const __half2*>(&g_u));
-    const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(&u_u));
-    const __half2 r = __floats2half2_rn(
-        swiglu_weighted(gf.x, uf.x, gamma),
-        swiglu_weighted(gf.y, uf.y, gamma));
-    return *reinterpret_cast<const unsigned*>(&r);
-  };
-
-  for (int c = threadIdx.x; c < I8; c += blockDim.x) {
-    const uint4 gv = gate_src[c];
-    const uint4 uv = up_src[c];
-    uint4 o;
-    o.x = eval_h2(gv.x, uv.x);
-    o.y = eval_h2(gv.y, uv.y);
-    o.z = eval_h2(gv.z, uv.z);
-    o.w = eval_h2(gv.w, uv.w);
-    dst[c] = o;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_combine_from_sorted(
-    const uint4* __restrict__ y2_u4,
-    const int32_t* __restrict__ inv_perm,
-    const uint4* __restrict__ shared_u4,
+inline void launch_combine_nvfp4(
+    const __half* y2_ptr,
+    const int32_t* inv_perm_ptr,
+    const uint4* shared_u4,
     int T_shared,
-    uint4* __restrict__ out_u4,
+    __half* out_ptr,
     int T,
     int topk,
-    int H8) {
-  __shared__ int sh_row[MAX_TOPK];
-  const int tok = blockIdx.x;
-  if (tok >= T) return;
-
-  if (threadIdx.x < topk) {
-    sh_row[threadIdx.x] = inv_perm[tok * topk + threadIdx.x];
-  }
-  __syncthreads();
-
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (int k = 0; k < topk; ++k) {
-      const int r = sh_row[k];
-      if (r >= 0) {
-        const uint4 v = __ldg(y2_u4 + static_cast<size_t>(r) * static_cast<size_t>(H8) + c);
-        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
-        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
-        const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
-        const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
-        a0 += f01.x; a1 += f01.y;
-        a2 += f23.x; a3 += f23.y;
-        a4 += f45.x; a5 += f45.y;
-        a6 += f67.x; a7 += f67.y;
-      }
-    }
-    if (shared_u4 != nullptr && tok < T_shared) {
-      const uint4 sv = __ldg(shared_u4 + static_cast<size_t>(tok) * static_cast<size_t>(H8) + c);
-      const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
-      const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
-      const float2 s45 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
-      const float2 s67 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
-      a0 += s01.x; a1 += s01.y;
-      a2 += s23.x; a3 += s23.y;
-      a4 += s45.x; a5 += s45.y;
-      a6 += s67.x; a7 += s67.y;
-    }
-    const __half2 h01 = __floats2half2_rn(a0, a1);
-    const __half2 h23 = __floats2half2_rn(a2, a3);
-    const __half2 h45 = __floats2half2_rn(a4, a5);
-    const __half2 h67 = __floats2half2_rn(a6, a7);
-    uint4 o;
-    o.x = *reinterpret_cast<const unsigned*>(&h01);
-    o.y = *reinterpret_cast<const unsigned*>(&h23);
-    o.z = *reinterpret_cast<const unsigned*>(&h45);
-    o.w = *reinterpret_cast<const unsigned*>(&h67);
-    out_u4[static_cast<size_t>(tok) * static_cast<size_t>(H8) + c] = o;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_scatter_rows(
-    const uint4* __restrict__ y2_u4,
-    const int32_t* __restrict__ perm,
-    uint4* __restrict__ down_u4,
-    int n_local,
-    int H8) {
-  const int row = blockIdx.x;
-  if (row >= n_local) return;
-  const int dst_row = perm[row];
-  const uint4* src = y2_u4 + static_cast<size_t>(row) * static_cast<size_t>(H8);
-  uint4* dst = down_u4 + static_cast<size_t>(dst_row) * static_cast<size_t>(H8);
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    dst[c] = src[c];
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 5. Helpers & Launch Wrappers
-// ---------------------------------------------------------------------------
-struct DevState {
-  bool inited = false;
-  int32_t* h_meta_pinned = nullptr;
-};
-
-std::mutex g_dev_mu;
-DevState g_dev_state[MAX_DEVS];
-
-DevState& get_dev_state(int dev) {
-  TORCH_CHECK(dev >= 0 && dev < MAX_DEVS, "Device index out of range: ", dev);
-  std::lock_guard<std::mutex> lk(g_dev_mu);
-  DevState& st = g_dev_state[dev];
-  if (!st.inited) {
-    CUDA_CHECK(cudaMallocHost(&st.h_meta_pinned, (2 * MAX_E_LOCAL + 2) * sizeof(int32_t)));
-    st.inited = true;
-  }
-  return st;
-}
-
-inline int pick_row_threads(int n_vecs) {
-  if (n_vecs <= 256 && (n_vecs % 32 == 0) && n_vecs > 0) return n_vecs;
-  return 256;
-}
-
-inline void cublas_tn_gemm_f16(
-    cublasHandle_t handle,
-    const __half* a_row_mk,
-    const __half* b_row_nk,
-    __half* c_row_mn,
-    int M,
-    int N,
-    int K) {
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
-  CUBLAS_CHECK(cublasGemmEx(
-      handle,
-      CUBLAS_OP_T,
-      CUBLAS_OP_N,
-      N, M, K,
-      &alpha,
-      b_row_nk, CUDA_R_16F, K,
-      a_row_mk, CUDA_R_16F, K,
-      &beta,
-      c_row_mn, CUDA_R_16F, N,
-      CUBLAS_COMPUTE_32F,
-      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    int H,
+    cudaStream_t stream) {
+  const int H8 = H / 8;
+  const int comb_th = pick_row_threads(H8);
+  k_combine_from_sorted<false><<<T, comb_th, 0, stream>>>(
+      reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
+      shared_u4, nullptr, 0, T_shared, reinterpret_cast<uint4*>(out_ptr),
+      T, T, topk, H8, 1.0f);
 }
 
 template <int BM, int MIN_BLOCKS>
@@ -1283,11 +876,7 @@ void launch_hmma_single_bn64(
       reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1);
 
   if (combine) {
-    const int H8 = H / 8;
-    const int comb_th = pick_row_threads(H8);
-    k_combine_from_sorted<<<T, comb_th, 0, stream>>>(
-        reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
-        shared_u4, T_shared, reinterpret_cast<uint4*>(out_ptr), T, topk, H8);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
   }
 }
 
@@ -1346,11 +935,7 @@ void launch_hmma_single_bm8(
       reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1);
 
   if (combine) {
-    const int H8 = H / 8;
-    const int comb_th = pick_row_threads(H8);
-    k_combine_from_sorted<<<T, comb_th, 0, stream>>>(
-        reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
-        shared_u4, T_shared, reinterpret_cast<uint4*>(out_ptr), T, topk, H8);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
   }
 }
 
@@ -1421,11 +1006,7 @@ void launch_hmma_small_2b(
       H, I, topk, scat);
 
   if (combine) {
-    const int H8 = H / 8;
-    const int comb_th = pick_row_threads(H8);
-    k_combine_from_sorted<<<T, comb_th, 0, stream>>>(
-        reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
-        shared_u4, T_shared, reinterpret_cast<uint4*>(out_ptr), T, topk, H8);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
   }
 }
 
@@ -1510,11 +1091,7 @@ void launch_hmma_exact_fit_multi(
       H, I, topk, scat);
 
   if (combine) {
-    const int H8 = H / 8;
-    const int comb_th = pick_row_threads(H8);
-    k_combine_from_sorted<<<T, comb_th, 0, stream>>>(
-        reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
-        shared_u4, T_shared, reinterpret_cast<uint4*>(out_ptr), T, topk, H8);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
   }
 }
 
@@ -1555,41 +1132,6 @@ void q4s_nvfp4_qpn_dequant_expert(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void q4s_nvfp4_qpn_dequant_batch(
-    torch::Tensor w_qpn,
-    torch::Tensor s_qpn,
-    torch::Tensor g_t,
-    torch::Tensor expert_ids_dev,
-    int64_t n_experts,
-    torch::Tensor out_buf,
-    bool use_direct) {
-  TORCH_CHECK(w_qpn.is_cuda() && w_qpn.is_contiguous() && w_qpn.scalar_type() == torch::kUInt8);
-  TORCH_CHECK(s_qpn.is_cuda() && s_qpn.is_contiguous() && s_qpn.scalar_type() == torch::kUInt8);
-  TORCH_CHECK(g_t.is_cuda() && g_t.is_contiguous() && g_t.scalar_type() == torch::kFloat32);
-  TORCH_CHECK(expert_ids_dev.is_cuda() && expert_ids_dev.is_contiguous() &&
-              expert_ids_dev.scalar_type() == torch::kInt32);
-  TORCH_CHECK(out_buf.is_cuda() && out_buf.is_contiguous() &&
-              out_buf.scalar_type() == torch::kFloat16 && out_buf.dim() == 3);
-  if (n_experts <= 0) return;
-
-  const int N = static_cast<int>(out_buf.size(1));
-  const int K = static_cast<int>(out_buf.size(2));
-  const int g_stride = (g_t.dim() == 2 && g_t.size(1) == 2) ? 2 : 1;
-  const int E = static_cast<int>(g_t.numel()) / g_stride;
-  TORCH_CHECK(out_buf.size(0) >= n_experts && expert_ids_dev.numel() >= n_experts);
-  TORCH_CHECK(N % 32 == 0 && K % 16 == 0, "Expected N % 32 == 0 and K % 16 == 0");
-  TORCH_CHECK(w_qpn.numel() == static_cast<int64_t>(E) * N * (K / 2), "w_qpn numel mismatch");
-  TORCH_CHECK(s_qpn.numel() == static_cast<int64_t>(E) * N * (K / 16), "s_qpn numel mismatch");
-
-  const at::cuda::CUDAGuard guard(out_buf.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  launch_q4s_qpn_dequant(
-      w_qpn.data_ptr<uint8_t>(), s_qpn.data_ptr<uint8_t>(), g_t.data_ptr<float>(), g_stride,
-      expert_ids_dev.data_ptr<int32_t>(), 0, static_cast<int>(n_experts),
-      reinterpret_cast<__half*>(out_buf.data_ptr<at::Half>()), N, K, use_direct, stream);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
 void q4s_nvfp4_route_from_ids(
     torch::Tensor ids,
     torch::Tensor perm,
@@ -1599,25 +1141,9 @@ void q4s_nvfp4_route_from_ids(
     torch::Tensor scratch_base,
     torch::Tensor scratch_rank,
     int64_t E_local) {
-  TORCH_CHECK(ids.is_cuda() && ids.is_contiguous() && ids.scalar_type() == torch::kInt32);
-  const int S = static_cast<int>(ids.numel());
-  if (S == 0) return;
-  TORCH_CHECK(E_local > 0 && E_local <= MAX_E_LOCAL);
-  const int max_g = std::min(S, static_cast<int>(E_local));
-
-  const at::cuda::CUDAGuard guard(ids.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const int blocks = (S + 255) / 256;
-  k_route_ids_count<<<blocks, 256, 0, stream>>>(
-      ids.data_ptr<int32_t>(), scratch_rank.data_ptr<int32_t>(),
-      scratch_counts.data_ptr<int32_t>(), S);
-  k_route_ids_scan<<<1, 64, 0, stream>>>(
-      scratch_counts.data_ptr<int32_t>(), scratch_base.data_ptr<int32_t>(),
-      gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), static_cast<int>(E_local), max_g);
-  k_route_ids_scatter_perm<<<blocks, 256, 0, stream>>>(
-      ids.data_ptr<int32_t>(), scratch_rank.data_ptr<int32_t>(), scratch_base.data_ptr<int32_t>(),
-      perm.data_ptr<int32_t>(), S);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  route_from_ids_impl(
+      std::move(ids), std::move(perm), std::move(gids), std::move(goff),
+      std::move(scratch_counts), std::move(scratch_base), std::move(scratch_rank), E_local);
 }
 
 // Main Q4S EP=4 prefill/batch MoE runner.
@@ -1880,9 +1406,9 @@ void q4s_ep4_prefill_moe_forward(
   }
 
   if (combine) {
-    k_combine_from_sorted<<<T, gather_th, 0, stream>>>(
-        reinterpret_cast<const uint4*>(y2_h), inv_perm_ptr,
-        shared_u4, T_shared, reinterpret_cast<uint4*>(out.data_ptr<at::Half>()), T, static_cast<int>(topk), H8);
+    launch_combine_nvfp4(
+        y2_h, inv_perm_ptr, shared_u4, T_shared,
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, static_cast<int>(topk), H, stream);
   } else {
     k_scatter_rows<<<n_local, gather_th, 0, stream>>>(
         reinterpret_cast<const uint4*>(y2_h), perm_ptr,
@@ -1894,8 +1420,6 @@ void q4s_ep4_prefill_moe_forward(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("q4s_nvfp4_qpn_dequant_expert", &q4s_nvfp4_qpn_dequant_expert,
         "Bit-exact Volta sm_70 QPN NVFP4 -> FP16 [N, K] dequantization (single expert)");
-  m.def("q4s_nvfp4_qpn_dequant_batch", &q4s_nvfp4_qpn_dequant_batch,
-        "Bit-exact Volta sm_70 QPN NVFP4 -> FP16 [B, N, K] batched dequantization");
   m.def("q4s_nvfp4_route_from_ids", &q4s_nvfp4_route_from_ids,
         "Fast CUDA EP=4 routing (ids -> perm, gids, goff) for prefill MoE");
   m.def("q4s_ep4_prefill_moe_forward", &q4s_ep4_prefill_moe_forward,

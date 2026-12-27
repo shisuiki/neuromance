@@ -89,12 +89,12 @@ def _worker(
         errors = 0
         checks_done = 0
 
-        def verify_const(val_i32: int) -> int:
+        def verify_const(arr: Any, val_i32: int) -> int:
             nonlocal errors, checks_done
             bad = 0
             for off in range(0, n_i32, chunk_i32):
                 end = min(off + chunk_i32, n_i32)
-                bad += int((buf[off:end] != val_i32).sum().item())
+                bad += int((arr[off:end] != val_i32).sum().item())
             errors += bad
             checks_done += 1
             return bad
@@ -103,7 +103,7 @@ def _worker(
         for pat in (0, -1, 0x55555555, -0x55555556):
             buf.fill_(pat)
             torch.cuda.synchronize()
-            verify_const(pat)
+            verify_const(buf, pat)
 
         # 2. Address-unique moving pattern + bit-inverted pass across full VRAM
         idx_tile = torch.arange(chunk_i32, dtype=torch.int32, device=dev)
@@ -140,11 +140,11 @@ def _worker(
                 for _ in range(20):
                     torch.mm(ga, gb, out=gc)
                 torch.cuda.synchronize()
-                verify_const(0x3C6EF372)
+                verify_const(buf, 0x3C6EF372)
                 alt = -0x3C6EF373
                 buf.fill_(alt)
                 torch.cuda.synchronize()
-                verify_const(alt)
+                verify_const(buf, alt)
                 buf.fill_(0x3C6EF372)
                 torch.cuda.synchronize()
                 soak_iters += 1
@@ -172,29 +172,51 @@ def _worker(
         out_q.put({"rank": rank, "ok": False, "error": traceback.format_exc()})
 
 
-def query_gpu_count() -> int:
+def query_v100_gpu_ids() -> list[int]:
+    """Return NVIDIA GPU indices whose product name contains 'V100' (skips e.g. RTX 4090)."""
     out = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], text=True
+        ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"], text=True
     )
-    return len([ln for ln in out.strip().splitlines() if ln.strip()])
+    ids: list[int] = []
+    for ln in out.strip().splitlines():
+        parts = [p.strip() for p in ln.split(",", 1)]
+        if len(parts) == 2 and parts[0].isdigit() and "V100" in parts[1]:
+            ids.append(int(parts[0]))
+    return ids
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--soak-sec", type=float, default=15.0, help="Sustained thermal+GEMM soak seconds per GPU (default: 15)")
     ap.add_argument("--headroom-gib", type=float, default=1.5, help="Free VRAM headroom to reserve per GPU (default: 1.5)")
+    ap.add_argument("--gpu-ids", default="", help="Optional comma-separated GPU indices to scrub (default: auto-detect V100 GPUs)")
     ap.add_argument("--golden", type=Path, default=None, help="Verify per-GPU GEMM hashes against golden JSON")
     ap.add_argument("--save-golden", type=Path, default=None, help="Save per-GPU golden GEMM hashes + baseline to JSON")
     ap.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to path")
     args = ap.parse_args()
 
-    n_gpus = query_gpu_count()
+    if args.gpu_ids.strip():
+        gpu_ids = [int(x.strip()) for x in args.gpu_ids.split(",") if x.strip()]
+    else:
+        gpu_ids = query_v100_gpu_ids()
+    if not gpu_ids:
+        report = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "passed": False,
+            "wall_sec": 0.0,
+            "soak_sec": args.soak_sec,
+            "failures": ["No V100 GPUs detected"],
+            "gpus": [],
+        }
+        print(json.dumps(report, indent=2))
+        return 1
+
     mp.set_start_method("spawn")
     q: mp.Queue = mp.Queue()
     t0 = time.perf_counter()
     procs = [
-        mp.Process(target=_worker, args=(r, args.soak_sec, args.headroom_gib, q))
-        for r in range(n_gpus)
+        mp.Process(target=_worker, args=(gid, args.soak_sec, args.headroom_gib, q))
+        for gid in gpu_ids
     ]
     for p in procs:
         p.start()
@@ -202,7 +224,7 @@ def main() -> int:
         p.join()
     wall_s = round(time.perf_counter() - t0, 2)
 
-    results = sorted([q.get() for _ in range(n_gpus)], key=lambda x: x["rank"])
+    results = sorted([q.get() for _ in gpu_ids], key=lambda x: x["rank"])
 
     golden_map: dict[int, str] = {}
     if args.golden and args.golden.exists():

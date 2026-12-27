@@ -33,19 +33,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 from typing import Any
 
 import torch
 from torch.nn.parameter import Parameter, UninitializedParameter
 
-try:
-    from vllm.logger import init_logger
+from ._utils import get_logger
 
-    log = init_logger("vllm.q4sfuse.sm89_prefill")
-except Exception:
-    log = logging.getLogger("q4sfuse.sm89_prefill")
+log = get_logger("sm89_prefill")
 
 _INSTALLED = False
 _EXT: Any = None
@@ -305,27 +301,10 @@ def _patch_routed_experts_gguf_loader() -> None:
     RoutedExperts.weight_loader = _gguf_weight_loader  # type: ignore[method-assign]
 
 
-def _patch_gguf_ops_and_layers() -> None:
-    """Hook `vllm.model_executor.layers.quantization.gguf` for fast native SM89 execution."""
-    from vllm import _custom_ops as ops
-    from vllm.model_executor.layers.quantization import gguf as gguf_mod
-
-    if getattr(gguf_mod, "_q4s_sm89_patched", False):
-        return
-    gguf_mod._q4s_sm89_patched = True
-
-    mode = sm89_mode()
-    moe_mode = sm89_moe_mode()
-    min_dim = _dense_min_dim()
-
-    # 1. Replace `_ensure_gguf_cuda_ops` so SM89 NEVER attempts to compile `sm70_gguf`.
+def _patch_sm89_gguf_dequant_and_matmul(ops: Any, gguf_mod: Any, mode: str) -> None:
     def _sm89_ensure_ops() -> None:
         sm89_ext()
 
-    gguf_mod._ensure_gguf_cuda_ops = _sm89_ensure_ops
-
-    # 2. Replace `ops.ggml_dequantize` / `ops.ggml_dequantize_out` / `_dequantize_gguf_rows`
-    #    (used by `GGUFEmbeddingMethod` for `embed_tokens` and `lm_head`!).
     def _sm89_ggml_dequantize(
         W: torch.Tensor, quant_type: int, m: int, n: int, dtype: torch.dtype | None = None
     ) -> torch.Tensor:
@@ -337,18 +316,11 @@ def _patch_gguf_ops_and_layers() -> None:
         else:
             out.copy_(dequant_gguf_tensor(W, int(quant_type), dtype=out.dtype))
 
-    ops.ggml_dequantize = _sm89_ggml_dequantize  # type: ignore[assignment]
-    ops.ggml_dequantize_out = _sm89_ggml_dequantize_out  # type: ignore[assignment]
-
     def _sm89_dequantize_gguf_rows(
         quant: torch.Tensor, qweight_type: int, hidden_size: int, dtype: torch.dtype
     ) -> torch.Tensor:
         return dequant_gguf_tensor(quant, int(qweight_type), dtype=dtype)
 
-    gguf_mod.dequantize_gguf_rows = _sm89_dequantize_gguf_rows  # type: ignore[assignment]
-
-    # 3. Replace `_fused_mul_mat_gguf` (fallback for any remaining un-converted GGUF linear,
-    #    including `lm_head` which runs at M=1!).
     def _sm89_fused_mul_mat_gguf(
         x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
     ) -> torch.Tensor:
@@ -357,25 +329,19 @@ def _patch_gguf_ops_and_layers() -> None:
             return torch.empty((0, qweight.shape[0]), dtype=x.dtype, device=x.device)
         if int(qweight_type) in gguf_mod.UNQUANTIZED_TYPES:
             return x @ qweight.T
-        n = int(qweight.shape[0])
-        k = int(x.shape[1])
-        # Chunk large N (e.g. lm_head vocab=248320!) to avoid allocating 1 GB FP16 scratch.
-        max_elems = 32 * 1024 * 1024  # 64 MiB FP16
-        chunk_n = max(1, min(n, max_elems // max(1, k)))
+        n, k = int(qweight.shape[0]), int(x.shape[1])
+        chunk_n = max(1, min(n, (32 * 1024 * 1024) // max(1, k)))
         scratch = _get_dequant_scratch(x.device, chunk_n * k)
         qw = qweight if qweight.is_contiguous() else qweight.contiguous()
         use_acc16 = (mode == "fp16") and (m >= 64) and (x.dtype == torch.float16)
         if chunk_n >= n:
             w16 = scratch[: n * k].view(n, k)
             _sm89_ggml_dequantize_out(qw, w16, int(qweight_type))
-            if use_acc16:
-                return sm89_ext().sm89_gemm_fp16_acc16(x, w16)
-            return torch.mm(x, w16.T)
+            return sm89_ext().sm89_gemm_fp16_acc16(x, w16) if use_acc16 else torch.mm(x, w16.T)
         out = torch.empty((m, n), dtype=x.dtype, device=x.device)
         for n0 in range(0, n, chunk_n):
             n1 = min(n0 + chunk_n, n)
-            cn = n1 - n0
-            w16 = scratch[: cn * k].view(cn, k)
+            w16 = scratch[: (n1 - n0) * k].view(n1 - n0, k)
             _sm89_ggml_dequantize_out(qw[n0:n1], w16, int(qweight_type))
             if use_acc16:
                 out[:, n0:n1].copy_(sm89_ext().sm89_gemm_fp16_acc16(x, w16))
@@ -383,20 +349,43 @@ def _patch_gguf_ops_and_layers() -> None:
                 torch.mm(x, w16.T, out=out[:, n0:n1])
         return out
 
+    gguf_mod._ensure_gguf_cuda_ops = _sm89_ensure_ops
+    ops.ggml_dequantize = _sm89_ggml_dequantize  # type: ignore[assignment]
+    ops.ggml_dequantize_out = _sm89_ggml_dequantize_out  # type: ignore[assignment]
+    gguf_mod.dequantize_gguf_rows = _sm89_dequantize_gguf_rows  # type: ignore[assignment]
     gguf_mod.fused_mul_mat_gguf = _sm89_fused_mul_mat_gguf  # type: ignore[assignment]
 
-    # 4. Hook `GGUFLinearMethod.process_weights_after_loading` & `apply`:
-    #    Pre-convert heavy dense GGUF layers to W8A8 INT8 / FP8 (or exact FP16 for tiny layers).
+
+def _sm89_apply_w8_linear(
+    ops: Any, kind: str, x2d: torch.Tensor, w_col: torch.Tensor, w_sc: torch.Tensor
+) -> torch.Tensor:
+    m, n = int(x2d.shape[0]), int(w_col.shape[1])
+    if m == 0:
+        return torch.empty((0, n), dtype=x2d.dtype, device=x2d.device)
+    if kind == "fp8":
+        xq, xs = ops.scaled_fp8_quant(x2d, use_per_token_if_dynamic=True)
+        return ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype)
+    if m > 2048 and n > 8192:
+        # Dodge CUTLASS SM89 heuristic cliff at (M=4096, N=12288) -> 292 TOPS at M<=2048!
+        out = torch.empty((m, n), dtype=x2d.dtype, device=x2d.device)
+        for m0 in range(0, m, 2048):
+            m1 = min(m0 + 2048, m)
+            xq, xs, _ = ops.scaled_int8_quant(x2d[m0:m1])
+            out[m0:m1].copy_(ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype))
+        return out
+    xq, xs, _ = ops.scaled_int8_quant(x2d)
+    return ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype)
+
+
+def _patch_sm89_gguf_linear(ops: Any, gguf_mod: Any, mode: str, min_dim: int) -> None:
     orig_lin_proc = gguf_mod.GGUFLinearMethod.process_weights_after_loading
     orig_lin_apply = gguf_mod.GGUFLinearMethod.apply
 
     def _sm89_linear_process(self: Any, layer: torch.nn.Module) -> None:
         global _LOGGED_DENSE
         orig_lin_proc(self, layer)
-        # Skip embedding / lm_head (GGUFEmbeddingMethod subclasses GGUFLinearMethod).
         if isinstance(self, gguf_mod.GGUFEmbeddingMethod):
             return
-        # If `_prepare_dense_weight` already promoted to UnquantizedLinearMethod, nothing to do.
         if not hasattr(layer, "qweight"):
             _DENSE_COUNTS["skipped_other"] += 1
             return
@@ -404,56 +393,42 @@ def _patch_gguf_ops_and_layers() -> None:
             _DENSE_COUNTS["skipped_shard"] += 1
             return
         qw = layer.qweight
-        if not qw.is_cuda or qw.ndim != 2 or qw.numel() == 0:
-            _DENSE_COUNTS["skipped_other"] += 1
-            return
-        qtype = int(layer.qweight_type.weight_type)
+        qtype = int(layer.qweight_type.weight_type) if (qw.is_cuda and qw.ndim == 2 and qw.numel() > 0) else -1
         if qtype not in _QTYPE_SUPPORTED:
             _DENSE_COUNTS["skipped_other"] += 1
             return
         n = int(qw.shape[0])
         k = _qtype_k_from_row_bytes(int(qw.shape[1]), qtype)
 
-        # Tiny projections (in_proj_b/a, HC down/inject/up) -> exact FP16 (< 80 MiB total).
         if n < min_dim or k < min_dim or (n % 16) != 0 or (k % 16) != 0:
-            w16 = dequant_gguf_tensor(qw, qtype, dtype=torch.float16).contiguous()
-            layer._sm89_fp16_w = w16
+            layer._sm89_fp16_w = dequant_gguf_tensor(qw, qtype, dtype=torch.float16).contiguous()
             layer._sm89_kind = "fp16"
             layer.qweight = Parameter(torch.empty((0,), dtype=torch.uint8, device=qw.device), False)
             _DENSE_COUNTS["fp16_tiny"] += 1
             return
 
         if mode in ("int8", "fp8"):
-            is_fp8 = mode == "fp8"
-            wq, wsc = sm89_ext().sm89_gguf_to_w8(qw.contiguous(), qtype, k, is_fp8)
-            # Store row-major [N, K]; pass .t() -> col-major [K, N] stride (1, K) to cutlass_scaled_mm!
+            wq, wsc = sm89_ext().sm89_gguf_to_w8(qw.contiguous(), qtype, k, mode == "fp8")
             layer._sm89_w_nk = wq.contiguous()
             layer._sm89_w_scale = wsc.view(1, n).contiguous()
             layer._sm89_kind = mode
-            # Free raw GGUF weight immediately so peak VRAM stays lean!
             layer.qweight = Parameter(torch.empty((0,), dtype=torch.uint8, device=qw.device), False)
             _DENSE_COUNTS[mode] += 1
             if not _LOGGED_DENSE:
                 _LOGGED_DENSE = True
                 log.info(
                     "q4sfuse.sm89_prefill: dense GGUF -> SM89 W8A8 %s active (cutlass_scaled_mm, min_dim=%d)",
-                    mode.upper(),
-                    min_dim,
+                    mode.upper(), min_dim,
                 )
 
     def _sm89_linear_apply(
-        self: Any,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
+        self: Any, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         kind = getattr(layer, "_sm89_kind", None)
-        if kind is None:
+        if kind not in ("fp16", "int8", "fp8"):
             return orig_lin_apply(self, layer, x, bias)
-
         if self.layout is not None:
             x = self.layout.input_to_gguf(x)
-
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, x.shape[-1])
         m = int(x2d.shape[0])
@@ -465,34 +440,8 @@ def _patch_gguf_ops_and_layers() -> None:
                 out = sm89_ext().sm89_gemm_fp16_acc16(x2d, w16)
             else:
                 out = torch.mm(x2d, w16.T)
-        elif kind == "int8":
-            w_col = layer._sm89_w_nk.t()
-            w_sc = layer._sm89_w_scale
-            n = int(w_col.shape[1])
-            if m == 0:
-                out = torch.empty((0, n), dtype=x2d.dtype, device=x2d.device)
-            elif m > 2048 and n > 8192:
-                # Dodge CUTLASS SM89 heuristic cliff at (M=4096, N=12288) -> 292 TOPS at M<=2048!
-                out = torch.empty((m, n), dtype=x2d.dtype, device=x2d.device)
-                for m0 in range(0, m, 2048):
-                    m1 = min(m0 + 2048, m)
-                    xq, xs, _ = ops.scaled_int8_quant(x2d[m0:m1])
-                    out[m0:m1].copy_(ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype))
-            else:
-                xq, xs, _ = ops.scaled_int8_quant(x2d)
-                out = ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype)
-        elif kind == "fp8":
-            w_col = layer._sm89_w_nk.t()
-            w_sc = layer._sm89_w_scale
-            n = int(w_col.shape[1])
-            if m == 0:
-                out = torch.empty((0, n), dtype=x2d.dtype, device=x2d.device)
-            else:
-                xq, xs = ops.scaled_fp8_quant(x2d, use_per_token_if_dynamic=True)
-                out = ops.cutlass_scaled_mm(xq, w_col, xs, w_sc, x2d.dtype)
         else:
-            return orig_lin_apply(self, layer, x, bias)
-
+            out = _sm89_apply_w8_linear(ops, kind, x2d, layer._sm89_w_nk.t(), layer._sm89_w_scale)
         if bias is not None:
             out.add_(bias)
         return out.reshape(*orig_shape, out.shape[-1])
@@ -500,31 +449,25 @@ def _patch_gguf_ops_and_layers() -> None:
     gguf_mod.GGUFLinearMethod.process_weights_after_loading = _sm89_linear_process  # type: ignore[method-assign]
     gguf_mod.GGUFLinearMethod.apply = _sm89_linear_apply  # type: ignore[method-assign]
 
-    # 5. Hook `GGUFMoEMethod.process_weights_after_loading` & `apply`:
-    #    Pre-convert routed experts to SM89 W8A8 INT8 / FP8 (or exact FP16 on-the-fly dequant).
+
+def _patch_sm89_gguf_moe(gguf_mod: Any, moe_mode: str) -> None:
     from vllm.model_executor.layers.fused_moe import fused_moe as _fm_mod
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
-    # Install tuned SM89 RTX 4090 config for (E=256, N=512) inside Triton MoE selector.
     if not getattr(_fm_mod.try_get_optimal_moe_config, "_q4s_sm89_tuned", False):
         _orig_try_cfg = _fm_mod.try_get_optimal_moe_config
+        _cfg_by_dtype = {
+            "int8_w8a8": _SM89_MOE_CONFIG_INT8,
+            "fp8_w8a8": _SM89_MOE_CONFIG_FP8,
+            None: _SM89_MOE_CONFIG_FP16,
+        }
 
         def _sm89_try_get_optimal_moe_config(
-            w1_shape: tuple[int, ...],
-            w2_shape: tuple[int, ...],
-            top_k: int,
-            dtype: str | None,
-            M: int,
-            *args: Any,
-            **kwargs: Any,
+            w1_shape: tuple[int, ...], w2_shape: tuple[int, ...], top_k: int,
+            dtype: str | None, M: int, *args: Any, **kwargs: Any,
         ) -> dict[str, int]:
-            if len(w1_shape) == 3 and w1_shape[0] == 256 and w1_shape[1] == 1024 and w1_shape[2] == 2048:
-                if dtype == "int8_w8a8":
-                    return dict(_SM89_MOE_CONFIG_INT8)
-                if dtype == "fp8_w8a8":
-                    return dict(_SM89_MOE_CONFIG_FP8)
-                if dtype is None:
-                    return dict(_SM89_MOE_CONFIG_FP16)
+            if len(w1_shape) == 3 and w1_shape == (256, 1024, 2048) and dtype in _cfg_by_dtype:
+                return dict(_cfg_by_dtype[dtype])
             return _orig_try_cfg(w1_shape, w2_shape, top_k, dtype, M, *args, **kwargs)
 
         _sm89_try_get_optimal_moe_config._q4s_sm89_tuned = True  # type: ignore[attr-defined]
@@ -532,31 +475,22 @@ def _patch_gguf_ops_and_layers() -> None:
 
     def _sm89_moe_process(self: Any, layer: Any) -> None:
         global _LOGGED_MOE
-        w13 = layer.w13_qweight
-        w2 = layer.w2_qweight
-        if not w13.is_cuda or not w2.is_cuda:
+        w13, w2 = layer.w13_qweight, layer.w2_qweight
+        if not (w13.is_cuda and w2.is_cuda):
             return
-        qt13 = int(layer.w13_qweight_type.weight_type)
-        qt2 = int(layer.w2_qweight_type.weight_type)
+        qt13, qt2 = int(layer.w13_qweight_type.weight_type), int(layer.w2_qweight_type.weight_type)
         if qt13 not in _QTYPE_SUPPORTED or qt2 not in _QTYPE_SUPPORTED:
             return
-
         if moe_mode in ("int8", "fp8"):
             is_fp8 = moe_mode == "fp8"
             k13 = _qtype_k_from_row_bytes(int(w13.shape[-1]), qt13)
             k2 = _qtype_k_from_row_bytes(int(w2.shape[-1]), qt2)
-            # Convert w13 then immediately release raw w13 before converting w2 -> minimal peak VRAM!
             w13_q, w13_sc = sm89_ext().sm89_gguf_to_w8(w13.contiguous(), qt13, k13, is_fp8)
-            layer.w13_qweight = Parameter(
-                torch.empty((0,), dtype=torch.uint8, device=w13.device), False
-            )
+            layer.w13_qweight = Parameter(torch.empty((0,), dtype=torch.uint8, device=w13.device), False)
             del w13
             w2_q, w2_sc = sm89_ext().sm89_gguf_to_w8(w2.contiguous(), qt2, k2, is_fp8)
-            layer.w2_qweight = Parameter(
-                torch.empty((0,), dtype=torch.uint8, device=w2.device), False
-            )
+            layer.w2_qweight = Parameter(torch.empty((0,), dtype=torch.uint8, device=w2.device), False)
             del w2
-
             layer._sm89_moe_mode = moe_mode
             layer._sm89_w13 = w13_q.contiguous()
             layer._sm89_w2 = w2_q.contiguous()
@@ -564,76 +498,59 @@ def _patch_gguf_ops_and_layers() -> None:
             layer._sm89_w2_scale = w2_sc.unsqueeze(-1).contiguous()
             layer._sm89_qcfg = FusedMoEQuantConfig.make(
                 quant_dtype=torch.float8_e4m3fn if is_fp8 else torch.int8,
-                w1_scale=layer._sm89_w13_scale,
-                w2_scale=layer._sm89_w2_scale,
-                per_act_token_quant=True,
-                per_out_ch_quant=True,
+                w1_scale=layer._sm89_w13_scale, w2_scale=layer._sm89_w2_scale,
+                per_act_token_quant=True, per_out_ch_quant=True,
             )
             if not _LOGGED_MOE:
                 _LOGGED_MOE = True
                 log.info(
                     "q4sfuse.sm89_prefill: MoE GGUF -> SM89 W8A8 %s active (tuned Triton fused_experts, E=%d, 2I=%d, K=%d)",
-                    moe_mode.upper(),
-                    int(w13_q.shape[0]),
-                    int(w13_q.shape[1]),
-                    int(w13_q.shape[2]),
+                    moe_mode.upper(), int(w13_q.shape[0]), int(w13_q.shape[1]), int(w13_q.shape[2]),
                 )
         else:
             layer._sm89_moe_mode = "fp16"
             if not _LOGGED_MOE:
                 _LOGGED_MOE = True
-                log.info(
-                    "q4sfuse.sm89_prefill: MoE GGUF -> exact SM89 FP16 dequant + Triton fused_experts active"
-                )
+                log.info("q4sfuse.sm89_prefill: MoE GGUF -> exact SM89 FP16 dequant + Triton fused_experts active")
 
     def _sm89_moe_apply(
-        self: Any,
-        layer: Any,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        shared_experts: Any,
-        shared_experts_input: torch.Tensor | None,
+        self: Any, layer: Any, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor,
+        shared_experts: Any, shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        mmode = getattr(layer, "_sm89_moe_mode", None)
-        act_enum = layer.activation
-        if mmode in ("int8", "fp8"):
+        if getattr(layer, "_sm89_moe_mode", None) in ("int8", "fp8"):
             return _fm_mod.fused_experts(
-                x,
-                layer._sm89_w13,
-                layer._sm89_w2,
-                topk_weights,
-                topk_ids,
-                activation=act_enum,
-                quant_config=layer._sm89_qcfg,
+                x, layer._sm89_w13, layer._sm89_w2, topk_weights, topk_ids,
+                activation=layer.activation, quant_config=layer._sm89_qcfg,
             )
-        # Exact FP16 baseline mode: dequantize this layer's experts into reusable FP16 buffers.
-        w13 = layer.w13_qweight
-        w2 = layer.w2_qweight
-        qt13 = int(layer.w13_qweight_type.weight_type)
-        qt2 = int(layer.w2_qweight_type.weight_type)
-        e = int(w13.shape[0])
-        n13 = int(w13.shape[1])
-        k13 = _qtype_k_from_row_bytes(int(w13.shape[2]), qt13)
-        n2 = int(w2.shape[1])
-        k2 = _qtype_k_from_row_bytes(int(w2.shape[2]), qt2)
+        w13, w2 = layer.w13_qweight, layer.w2_qweight
+        qt13, qt2 = int(layer.w13_qweight_type.weight_type), int(layer.w2_qweight_type.weight_type)
+        e, n13, k13 = int(w13.shape[0]), int(w13.shape[1]), _qtype_k_from_row_bytes(int(w13.shape[2]), qt13)
+        n2, k2 = int(w2.shape[1]), _qtype_k_from_row_bytes(int(w2.shape[2]), qt2)
         total = e * n13 * k13 + e * n2 * k2
         scratch = _get_dequant_scratch(x.device, total)
         w13_16 = scratch[: e * n13 * k13].view(e, n13, k13)
         w2_16 = scratch[e * n13 * k13 : total].view(e, n2, k2)
         sm89_ext().sm89_dequant_gguf(w13.contiguous(), qt13, w13_16)
         sm89_ext().sm89_dequant_gguf(w2.contiguous(), qt2, w2_16)
-        return _fm_mod.fused_experts(
-            x,
-            w13_16,
-            w2_16,
-            topk_weights,
-            topk_ids,
-            activation=act_enum,
-        )
+        return _fm_mod.fused_experts(x, w13_16, w2_16, topk_weights, topk_ids, activation=layer.activation)
 
     gguf_mod.GGUFMoEMethod.process_weights_after_loading = _sm89_moe_process  # type: ignore[method-assign]
     gguf_mod.GGUFMoEMethod.apply = _sm89_moe_apply  # type: ignore[method-assign]
+
+
+def _patch_gguf_ops_and_layers() -> None:
+    """Hook `vllm.model_executor.layers.quantization.gguf` for fast native SM89 execution."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization import gguf as gguf_mod
+
+    if getattr(gguf_mod, "_q4s_sm89_patched", False):
+        return
+    gguf_mod._q4s_sm89_patched = True
+
+    mode = sm89_mode()
+    _patch_sm89_gguf_dequant_and_matmul(ops, gguf_mod, mode)
+    _patch_sm89_gguf_linear(ops, gguf_mod, mode, _dense_min_dim())
+    _patch_sm89_gguf_moe(gguf_mod, sm89_moe_mode())
 
 
 def is_sm89_platform() -> bool:

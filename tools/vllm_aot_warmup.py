@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Model-agnostic vLLM startup health-check and AOT Triton kernel warmup.
 
-Waits for /health, inspects /v1/models, and executes a compact 3-stage warmup
+Waits for /health, inspects /v1/models, and executes a compact 4-stage warmup
 sequence designed to trigger all lazy Triton/CUDA specializations before real
 user traffic hits:
   1. Long prompt (~4,600 tokens, greedy, max_tokens=16): crosses sparse-attention
      thresholds (e.g. QSA >2048) and writes multiple aligned recurrent/Mamba blocks.
-  2. Concurrent B=2 follow-up sharing the exact Stage-1 prefix (+200 unique tokens,
+  2. Concurrent B>=2 follow-up sharing the exact Stage-1 prefix (+unique tail,
      T=0.7, max_tokens=16): exercises prefix-cache / Mamba-align copy & spec replay,
      sparse top-k rejection, and non-greedy rejection sampling.
-  3. Short sanity ping (<=64 tokens, greedy, max_tokens=8): verifies clean reply.
+  2b. Exact Stage-1 repeat (greedy, max_tokens=4): guarantees an M=1 single-token
+     uncached tail to warm M=1 PLE / decode kernels.
+  3. Short sanity ping (<=64 tokens, greedy, max_tokens=8): verifies clean reply
+     and low-latency path.
+  4. Best-effort Vision warmup (32x32 PNG data URI, greedy, max_tokens=4): warms
+     multimodal ViT / merger paths and auto-skips on text-only models.
 
 Safe to run as a systemd ExecStartPost= hook or manual post-launch gate for any
 model (Q4S GGUF/NVFP4, Q27 NVFP4, Inkling-2-Mini, or vanilla vLLM).

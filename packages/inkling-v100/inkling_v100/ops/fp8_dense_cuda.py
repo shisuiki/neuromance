@@ -3,45 +3,22 @@
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import os
-from pathlib import Path
 from typing import Any
 
 import torch
 from safetensors import safe_open
 
+from ._cuda_loader import load_ext
+
 log = logging.getLogger(__name__)
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
 
 _EXT: Any = None
 _CFG_MAP: dict[str, int] | None = None
 _DEQUANT_WS: dict[torch.device, torch.Tensor] = {}
 _FP8_FILE_CACHE: dict[str, Any] = {}
 _LOGGED_KEYS: set[str] = set()
-
-
-def _ext_dir() -> Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = Path(env_dir)
-    else:
-        p = Path(__file__).resolve().parent.parent / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
 
 
 def fp8_dense_path() -> str | None:
@@ -77,20 +54,13 @@ def load_fp8_dense_ext(verbose: bool = False, force_rebuild: bool = False):
     global _EXT, _CFG_MAP
     if _EXT is not None and not force_rebuild:
         return _EXT
-    from ..sm70_build import load_sm70_cuda_ext
-
-    pkg_dir = Path(__file__).resolve().parent.parent
-    src = pkg_dir / "csrc" / "fp8_dense.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_fp8_dense_sm70",
-        sources=[src],
-        build_dir=_ext_dir() / "fp8_dense",
-        extra_cuda_cflags=[
-            "-O3",
-            "-std=c++17",
-            "-gencode=arch=compute_70,code=sm_70",
-            "--use_fast_math",
-        ],
+    _EXT = load_ext(
+        "inkling_fp8_dense_sm70",
+        "fp8_dense.cu",
+        "fp8_dense",
+        fast_math=True,
+        ptxas_v=False,
+        extra_cflags=None,
         force_rebuild=force_rebuild,
         verbose=verbose,
     )

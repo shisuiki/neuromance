@@ -12,7 +12,7 @@ Environment=DP_VISION_BACKENDS=0
 Environment=DP_LAN_MAX_MODEL_LEN=163840
 Environment=HONEYCOMB_PD_SHM_DIR=/dev/shm/honeycomb_pd
 ExecStart=/data/neuromance/repo/router/target/release/neuromance-router --host 0.0.0.0 --port 8001 --backends http://127.0.0.1:8031 http://127.0.0.1:8021 --pd-disagg
-ExecStartPost=/usr/bin/bash -c 'for i in $(seq 1 180); do curl -sf http://127.0.0.1:8001/dp_status | grep -qE "\"pd_disagg_active\":[[:space:]]*true" && break; kill -0 "$1" 2>/dev/null || exit 1; sleep 1; done && /data/venvs/1cat_161/bin/python /data/1cat/work/v161/vllm_aot_warmup.py --base-url http://127.0.0.1:8001 --timeout 180' _ $MAINPID
+ExecStartPost=/usr/bin/bash -c 'for i in $(seq 1 180); do curl -sf http://127.0.0.1:8001/dp_status | grep -qE "\"pd_disagg_active\":[[:space:]]*true" && break; kill -0 "$1" 2>/dev/null || exit 1; sleep 1; done && /data/venvs/1cat_161/bin/python /data/neuromance/repo/tools/vllm_aot_warmup.py --base-url http://127.0.0.1:8001 --timeout 180' _ $MAINPID
 TimeoutStartSec=240
 Restart=always
 RestartSec=2

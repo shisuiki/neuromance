@@ -11,7 +11,7 @@ Environment=MAX_LEN=163840
 Environment=P_CPU_OFFLOAD_GB=48
 Environment=HONEYCOMB_PD_SHM_DIR=/dev/shm/honeycomb_pd
 Environment=VLLM_CACHE_ROOT=/data/1cat/work/v161/vllm_cache_q4s_pd_prefill
-ExecStartPre=/usr/bin/bash -c 'rm -rf /dev/shm/honeycomb_kv_q4s && mkdir -p /dev/shm/honeycomb_pd && find /dev/shm/honeycomb_pd -maxdepth 1 -name "pd_*" -exec rm -rf {} +'
+ExecStartPre=/usr/bin/bash -c 'rm -rf /dev/shm/honeycomb_kv_q4s && mkdir -p "$HONEYCOMB_PD_SHM_DIR" && find "$HONEYCOMB_PD_SHM_DIR" -maxdepth 1 -name "pd_*" -exec rm -rf {} +'
 ExecStart=/usr/bin/bash /data/neuromance/repo/tools/v100-ops/serve_q4s_p_sm89.sh
 ExecStartPost=/usr/bin/bash -c 'for i in $(seq 1 300); do curl -sf http://127.0.0.1:8031/health >/dev/null && exit 0; kill -0 "$1" 2>/dev/null || exit 1; sleep 1; done; exit 1' _ $MAINPID
 TimeoutStartSec=360

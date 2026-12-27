@@ -722,6 +722,193 @@ class _RingConvRuntime:
                 for t_i, r_slot in enumerate(ring_idx):
                     dst_cache[:, r_slot, :].copy_(src_l[t_i])
 
+    def _fill_block_table_buf(
+        self, input_batch, num_reqs: int, num_reqs_p: int, is_dummy: bool
+    ) -> None:
+        if is_dummy:
+            self.block_table_buf[:num_reqs_p, 0].fill_(self.dummy_slot)
+            return
+        if num_reqs > 0:
+            self.block_table_buf[:num_reqs, 0].copy_(input_batch.idx_mapping[:num_reqs])
+        if num_reqs_p > num_reqs:
+            self.block_table_buf[num_reqs:num_reqs_p, 0].fill_(self.dummy_slot)
+
+    def _plan_ring_tail_writes(self, sched, qsl_np, idx_np, num_reqs: int) -> int:
+        if int(sched.max()) <= RING_MAX_INPLACE_LEN:
+            return 0
+        tail_np = self._tail_meta_cpu.numpy()
+        num_tail = 0
+        for r in range(num_reqs):
+            if int(sched[r]) <= RING_MAX_INPLACE_LEN:
+                continue
+            qend = int(qsl_np[r + 1])
+            rslot = int(idx_np[r])
+            for tok in range(qend - 3, qend):
+                tail_np[0, num_tail] = tok
+                tail_np[1, num_tail] = rslot
+                num_tail += 1
+        if num_tail > 0:
+            self._tail_meta_gpu[:, :num_tail].copy_(
+                self._tail_meta_cpu[:, :num_tail], non_blocking=True
+            )
+        return num_tail
+
+    def _make_anchor_phys_reader(self, input_batch, block_tables):
+        assert self._anchor_gid is not None
+        gid = self._anchor_gid
+        anchor_bt = block_tables[gid]
+        bt_cpu_all = getattr(input_batch, "_block_tables_cpu", None)
+        anchor_bt_batch_cpu = bt_cpu_all[gid] if (bt_cpu_all is not None and gid < len(bt_cpu_all)) else None
+        anchor_bt_slot_cpu = None
+        if anchor_bt_batch_cpu is None:
+            bt_obj = _BLOCK_TABLES_BY_DEV.get(_dev_key(self.device))
+            if bt_obj is not None and gid < len(bt_obj.block_tables):
+                bt_entry = bt_obj.block_tables[gid]
+                anchor_bt_slot_cpu = getattr(bt_entry, "np", None) or getattr(bt_entry, "cpu", None)
+                if anchor_bt_slot_cpu is None:
+                    mirror = getattr(bt_obj, "_inkling_bt_cpu", None)
+                    if mirror is not None and gid < len(mirror):
+                        anchor_bt_slot_cpu = mirror[gid]
+
+        def _read_anchor_phys_id(batch_row: int, req_slot: int, blk_col: int) -> int:
+            if anchor_bt_batch_cpu is not None:
+                return int(anchor_bt_batch_cpu[batch_row, blk_col])
+            if anchor_bt_slot_cpu is not None:
+                return int(anchor_bt_slot_cpu[req_slot, blk_col])
+            return int(anchor_bt[batch_row, blk_col].item())
+
+        return _read_anchor_phys_id
+
+    def _plan_req_apc_step(
+        self,
+        pool,
+        read_phys_id,
+        r: int,
+        rslot: int,
+        rid,
+        start: int,
+        rlen: int,
+        qstart: int,
+        pf_b_pos: list[int],
+        pf_qstart: list[int],
+        pf_start_pos: list[int],
+        pf_req_slots: list[int],
+    ) -> None:
+        anchor_bs = self._anchor_bs
+        stride = self._stride
+        end = start + rlen
+
+        # Detect prefix-hit restore:
+        # 1) Slot marked by `add_request` with num_computed_tokens > 0
+        # 2) New req_id occupying this slot with start > 0
+        # 3) Resumed/recomputed request whose start jumped outside live ring
+        prev_rid = self._slot_req_id.get(rslot)
+        prev_end = self._slot_last_end.get(rslot, -1)
+        needs_restore = start > 0 and (
+            rslot in self._pending_restore_slots
+            or prev_rid != rid
+            or (prev_end >= 0 and start > prev_end)
+        )
+        self._pending_restore_slots.discard(rslot)
+
+        if needs_restore:
+            if start % stride != 0:
+                raise RuntimeError(
+                    f"Inkling2 RingAPC expected prefix hit aligned to stride={stride}, "
+                    f"got start={start} for req_id={rid}"
+                )
+            phys_id = read_phys_id(r, rslot, (start // anchor_bs) - 1)
+            self._restore_slot_checkpoint(pool, rslot, start, phys_id)
+
+        self._slot_req_id[rslot] = rid
+        self._slot_last_end[rslot] = end
+
+        # Re-save the immediately preceding boundary during short/decode steps while
+        # slots (13, 14, 15) remain unoverwritten, guarding against speculative rejection.
+        if rlen <= RING_MAX_INPLACE_LEN and start >= stride:
+            prev_b_pos = (start // stride) * stride - 1
+            if (
+                start - prev_b_pos <= RING_MAX_INPLACE_LEN
+                and end <= prev_b_pos + (RING_CONV_SLOTS - 2)
+            ):
+                prev_phys_id = read_phys_id(r, rslot, prev_b_pos // anchor_bs)
+                self._post_ring_saves.append((rslot, prev_b_pos, prev_phys_id))
+
+        b_pos = ((start // stride) + 1) * stride - 1
+        while b_pos < end:
+            phys_id = read_phys_id(r, rslot, b_pos // anchor_bs)
+            if rlen <= RING_MAX_INPLACE_LEN:
+                self._post_ring_saves.append((rslot, b_pos, phys_id))
+            else:
+                pf_b_pos.append(b_pos)
+                pf_qstart.append(qstart)
+                pf_start_pos.append(start)
+                pf_req_slots.append(rslot)
+                self._prefill_ckpt_blocks.append(phys_id)
+            b_pos += stride
+
+    def _stage_prefill_ckpts(
+        self,
+        pool,
+        pf_b_pos: list[int],
+        pf_qstart: list[int],
+        pf_start_pos: list[int],
+        pf_req_slots: list[int],
+    ) -> tuple[torch.Tensor | None, int]:
+        num_ckpt_writes = len(self._prefill_ckpt_blocks)
+        if num_ckpt_writes == 0:
+            return None, 0
+        self._ensure_ckpt_meta_bufs(num_ckpt_writes)
+        self._prefill_ckpt_bank, ckpt_staging = pool.acquire_prefill_staging(num_ckpt_writes)
+        assert self._ckpt_meta_gpu is not None
+        assert self._ckpt_meta_cpu is not None
+        meta_np = self._ckpt_meta_cpu.numpy()
+        meta_np[0, :num_ckpt_writes] = pf_b_pos
+        meta_np[1, :num_ckpt_writes] = pf_qstart
+        meta_np[2, :num_ckpt_writes] = pf_start_pos
+        meta_np[3, :num_ckpt_writes] = pf_req_slots
+        self._ckpt_meta_gpu[:, :num_ckpt_writes].copy_(
+            self._ckpt_meta_cpu[:, :num_ckpt_writes], non_blocking=True
+        )
+        return ckpt_staging, num_ckpt_writes
+
+    def _plan_apc_step(
+        self,
+        input_batch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+        num_reqs: int,
+        sched,
+        qsl_np,
+        idx_np,
+    ) -> tuple[torch.Tensor | None, int]:
+        pool = self._ensure_apc_ready(kv_cache_config)
+        if pool is None or self._anchor_gid is None:
+            return None, 0
+        read_phys_id = self._make_anchor_phys_reader(input_batch, block_tables)
+        req_ids = input_batch.req_ids
+        comp_np = input_batch.num_computed_tokens_np
+        pf_b_pos: list[int] = []
+        pf_qstart: list[int] = []
+        pf_start_pos: list[int] = []
+        pf_req_slots: list[int] = []
+        for r in range(num_reqs):
+            self._plan_req_apc_step(
+                pool,
+                read_phys_id,
+                r,
+                int(idx_np[r]),
+                req_ids[r],
+                int(comp_np[r]),
+                int(sched[r]),
+                int(qsl_np[r]),
+                pf_b_pos,
+                pf_qstart,
+                pf_start_pos,
+                pf_req_slots,
+            )
+        return self._stage_prefill_ckpts(pool, pf_b_pos, pf_qstart, pf_start_pos, pf_req_slots)
+
     def update(
         self,
         input_batch,
@@ -739,13 +926,7 @@ class _RingConvRuntime:
         num_reqs = input_batch.num_reqs
         num_actual = input_batch.num_tokens
         is_dummy = for_capture or bool(getattr(input_batch, "is_dummy_batch", False))
-        if is_dummy:
-            self.block_table_buf[:num_reqs_p, 0].fill_(self.dummy_slot)
-        else:
-            if num_reqs > 0:
-                self.block_table_buf[:num_reqs, 0].copy_(input_batch.idx_mapping[:num_reqs])
-            if num_reqs_p > num_reqs:
-                self.block_table_buf[num_reqs:num_reqs_p, 0].fill_(self.dummy_slot)
+        self._fill_block_table_buf(input_batch, num_reqs, num_reqs_p, is_dummy)
 
         ring_conv_metadata(
             input_batch.query_start_loc,
@@ -773,162 +954,20 @@ class _RingConvRuntime:
             self._ensure_apc_ready(kv_cache_config)
 
         # Reset per-step RingAPC capture plans
-        self._prefill_ckpt_blocks.clear()
-        self._prefill_ckpt_bank = -1
-        self._post_ring_saves.clear()
-        self._pending_gpu_to_cpu_binds.clear()
+        self.discard_pending()
         ckpt_staging: torch.Tensor | None = None
         num_ckpt_writes = 0
-
         num_tail = 0
+
         if not is_dummy and num_reqs > 0:
             sched = input_batch.num_scheduled_tokens
             qsl_np = input_batch.query_start_loc_np
             idx_np = input_batch.idx_mapping_np
-
-            if int(sched.max()) > RING_MAX_INPLACE_LEN:
-                tail_np = self._tail_meta_cpu.numpy()
-                for r in range(num_reqs):
-                    if int(sched[r]) > RING_MAX_INPLACE_LEN:
-                        qend = int(qsl_np[r + 1])
-                        rslot = int(idx_np[r])
-                        for tok in range(qend - 3, qend):
-                            tail_np[0, num_tail] = tok
-                            tail_np[1, num_tail] = rslot
-                            num_tail += 1
-                if num_tail > 0:
-                    self._tail_meta_gpu[:, :num_tail].copy_(
-                        self._tail_meta_cpu[:, :num_tail], non_blocking=True
-                    )
-
-            # RingAPC: restore checkpoints for prefix-hit requests & plan stride captures.
-            if (
-                self.apc_enabled
-                and block_tables is not None
-                and kv_cache_config is not None
-            ):
-                pool = self._ensure_apc_ready(kv_cache_config)
-                if pool is not None and self._anchor_gid is not None:
-                    anchor_bt = block_tables[self._anchor_gid]
-                    bt_cpu_all = getattr(input_batch, "_block_tables_cpu", None)
-                    anchor_bt_batch_cpu = (
-                        bt_cpu_all[self._anchor_gid]
-                        if bt_cpu_all is not None and self._anchor_gid < len(bt_cpu_all)
-                        else None
-                    )
-                    anchor_bt_slot_cpu = None
-                    if anchor_bt_batch_cpu is None:
-                        bt_obj = _BLOCK_TABLES_BY_DEV.get(_dev_key(self.device))
-                        if bt_obj is not None and self._anchor_gid < len(bt_obj.block_tables):
-                            bt_entry = bt_obj.block_tables[self._anchor_gid]
-                            anchor_bt_slot_cpu = getattr(bt_entry, "np", None)
-                            if anchor_bt_slot_cpu is None:
-                                anchor_bt_slot_cpu = getattr(bt_entry, "cpu", None)
-                            if anchor_bt_slot_cpu is None:
-                                mirror = getattr(bt_obj, "_inkling_bt_cpu", None)
-                                if mirror is not None and self._anchor_gid < len(mirror):
-                                    anchor_bt_slot_cpu = mirror[self._anchor_gid]
-
-                    def _read_anchor_phys_id(batch_row: int, req_slot: int, blk_col: int) -> int:
-                        if anchor_bt_batch_cpu is not None:
-                            return int(anchor_bt_batch_cpu[batch_row, blk_col])
-                        if anchor_bt_slot_cpu is not None:
-                            return int(anchor_bt_slot_cpu[req_slot, blk_col])
-                        return int(anchor_bt[batch_row, blk_col].item())
-
-                    anchor_bs = self._anchor_bs
-                    stride = self._stride
-                    req_ids = input_batch.req_ids
-                    comp_np = input_batch.num_computed_tokens_np
-
-                    pf_b_pos: list[int] = []
-                    pf_qstart: list[int] = []
-                    pf_start_pos: list[int] = []
-                    pf_req_slots: list[int] = []
-
-                    for r in range(num_reqs):
-                        rslot = int(idx_np[r])
-                        rid = req_ids[r]
-                        start = int(comp_np[r])
-                        rlen = int(sched[r])
-                        end = start + rlen
-
-                        # Detect prefix-hit restore:
-                        # 1) Slot marked by `add_request` with num_computed_tokens > 0
-                        # 2) New req_id occupying this slot with start > 0
-                        # 3) Resumed/recomputed request whose start jumped outside live ring
-                        prev_rid = self._slot_req_id.get(rslot)
-                        prev_end = self._slot_last_end.get(rslot, -1)
-                        needs_restore = False
-                        if start > 0:
-                            if rslot in self._pending_restore_slots:
-                                needs_restore = True
-                            elif prev_rid != rid:
-                                needs_restore = True
-                            elif prev_end >= 0 and start > prev_end:
-                                needs_restore = True
-                        self._pending_restore_slots.discard(rslot)
-
-                        if needs_restore:
-                            if start % stride != 0:
-                                raise RuntimeError(
-                                    f"Inkling2 RingAPC expected prefix hit aligned to stride={stride}, "
-                                    f"got start={start} for req_id={rid}"
-                                )
-                            blk_idx = (start // anchor_bs) - 1
-                            phys_id = _read_anchor_phys_id(r, rslot, blk_idx)
-                            self._restore_slot_checkpoint(pool, rslot, start, phys_id)
-
-                        self._slot_req_id[rslot] = rid
-                        self._slot_last_end[rslot] = end
-
-                        # Plan stride checkpoints for all `b_pos = k * stride - 1` in `[start, end)`.
-                        # Also re-save the immediately preceding boundary during short/decode steps
-                        # while slots (13, 14, 15) are still unoverwritten in the 16-slot ring,
-                        # guarding against async-scheduled speculative rejection straddling a stride.
-                        if rlen <= RING_MAX_INPLACE_LEN and start >= stride:
-                            prev_b_pos = (start // stride) * stride - 1
-                            if (
-                                start - prev_b_pos <= RING_MAX_INPLACE_LEN
-                                and end <= prev_b_pos + (RING_CONV_SLOTS - 2)
-                            ):
-                                prev_blk = prev_b_pos // anchor_bs
-                                prev_phys_id = _read_anchor_phys_id(r, rslot, prev_blk)
-                                self._post_ring_saves.append((rslot, prev_b_pos, prev_phys_id))
-
-                        first_k = (start // stride) + 1
-                        b_pos = first_k * stride - 1
-                        if b_pos < end:
-                            qstart = int(qsl_np[r])
-                            while b_pos < end:
-                                blk_i = b_pos // anchor_bs
-                                phys_id = _read_anchor_phys_id(r, rslot, blk_i)
-                                if rlen <= RING_MAX_INPLACE_LEN:
-                                    self._post_ring_saves.append((rslot, b_pos, phys_id))
-                                else:
-                                    pf_b_pos.append(b_pos)
-                                    pf_qstart.append(qstart)
-                                    pf_start_pos.append(start)
-                                    pf_req_slots.append(rslot)
-                                    self._prefill_ckpt_blocks.append(phys_id)
-                                b_pos += stride
-
-                    num_ckpt_writes = len(self._prefill_ckpt_blocks)
-                    if num_ckpt_writes > 0:
-                        self._ensure_ckpt_meta_bufs(num_ckpt_writes)
-                        self._prefill_ckpt_bank, ckpt_staging = pool.acquire_prefill_staging(
-                            num_ckpt_writes
-                        )
-                        assert self._ckpt_meta_gpu is not None
-                        assert self._ckpt_meta_cpu is not None
-                        meta_np = self._ckpt_meta_cpu.numpy()
-                        meta_np[0, :num_ckpt_writes] = pf_b_pos
-                        meta_np[1, :num_ckpt_writes] = pf_qstart
-                        meta_np[2, :num_ckpt_writes] = pf_start_pos
-                        meta_np[3, :num_ckpt_writes] = pf_req_slots
-                        self._ckpt_meta_gpu[:, :num_ckpt_writes].copy_(
-                            self._ckpt_meta_cpu[:, :num_ckpt_writes], non_blocking=True
-                        )
+            num_tail = self._plan_ring_tail_writes(sched, qsl_np, idx_np, num_reqs)
+            if self.apc_enabled and block_tables is not None and kv_cache_config is not None:
+                ckpt_staging, num_ckpt_writes = self._plan_apc_step(
+                    input_batch, block_tables, kv_cache_config, num_reqs, sched, qsl_np, idx_np
+                )
 
         self.current_meta = InklingSconvMetadata(
             block_table=self.block_table_buf[:num_reqs_p],
@@ -1199,100 +1238,97 @@ def _is_inkling_ring_apc_kv_config(kv_cache_config: KVCacheConfig) -> bool:
     return any(".attn.pass" in ln for g in groups for ln in g.layer_names)
 
 
-def _install_ring_apc_engine_core_hooks() -> None:
-    """Hook EngineCore's KVCacheManager/Coordinator/BlockPool to align APC hits for RingAPC."""
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_coordinator import (
-        HybridKVCacheCoordinator,
-        UnitaryKVCacheCoordinator,
+def _resolve_mgr_reuse_window(mgr) -> int | None:
+    reuse_win = getattr(mgr, "reuse_window", None)
+    if reuse_win is not None:
+        return int(reuse_win)
+    mgr_cfg = getattr(mgr, "manager_config", None)
+    params = getattr(mgr_cfg, "params", None)
+    sw = getattr(params, "sliding_window", None)
+    return int(sw) if sw is not None else None
+
+
+def _configure_ring_apc_managers(self, stride: int, anchor_gid: int, anchor_bs: int) -> None:
+    """Attach `_RingAPCCoreTracker` and align SWA managers to RingAPC's stride."""
+    global _ACTIVE_CORE_TRACKER
+    tracker = _ACTIVE_CORE_TRACKER
+    if tracker is None or tracker.anchor_gid != anchor_gid:
+        tracker = _RingAPCCoreTracker(
+            anchor_gid=anchor_gid,
+            anchor_bs=anchor_bs,
+            stride_tokens=stride,
+            max_slots=ring_apc_max_slots(),
+        )
+        _ACTIVE_CORE_TRACKER = tracker
+    self.coordinator._inkling_ring_apc_tracker = tracker
+    self.block_pool._inkling_ring_apc_tracker = tracker
+    try:
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            SparseSlidingWindowManager as _SparseSWAMgr,
+        )
+    except ImportError:
+        _SparseSWAMgr = ()
+    retention_logged: int | None = None
+    coord_ret = getattr(self.coordinator, "retention_interval", None)
+    single_mgrs = getattr(self.coordinator, "single_type_managers", ())
+    has_sparse_swa = bool(_SparseSWAMgr) and any(isinstance(m, _SparseSWAMgr) for m in single_mgrs)
+    for mgr in single_mgrs:
+        if hasattr(mgr, "alignment_tokens"):
+            mgr.alignment_tokens = stride
+        if (
+            hasattr(mgr, "cache_hit_alignment_tokens")
+            and getattr(mgr, "block_size", 0) > 0
+            and stride % int(mgr.block_size) == 0
+        ):
+            mgr.cache_hit_alignment_tokens = stride
+        reuse_win = _resolve_mgr_reuse_window(mgr)
+        if reuse_win is None:
+            continue
+        if hasattr(mgr, "hold_reply_window"):
+            mgr.hold_reply_window = True
+        if isinstance(mgr, _SparseSWAMgr) or getattr(mgr, "retention_interval", None) not in (None, 0):
+            continue
+        retention = resolve_ring_apc_retention(stride, reuse_win)
+        if hasattr(mgr, "retention_interval"):
+            mgr.retention_interval = retention
+        if (
+            not has_sparse_swa
+            and hasattr(self.coordinator, "retention_interval")
+            and coord_ret in (None, 0)
+        ):
+            self.coordinator.retention_interval = retention
+            coord_ret = retention
+        retention_logged = retention
+    log.info(
+        "Inkling2 RingAPC EngineCore enabled: stride=%d tok, retention=%s tok, "
+        "anchor_group=%d (bs=%d), core_tracked_slots=%d.",
+        stride,
+        retention_logged,
+        anchor_gid,
+        anchor_bs,
+        tracker.max_slots,
     )
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-    if getattr(KVCacheManager.__init__, "_inkling_ring_apc", False):
+
+def _record_cached_ring_apc_blocks(
+    pool, blocks, num_cached_blocks: int, num_full_blocks: int, kv_cache_group_id: int, block_mask
+) -> None:
+    tracker: _RingAPCCoreTracker | None = getattr(pool, "_inkling_ring_apc_tracker", None)
+    if (
+        tracker is None
+        or kv_cache_group_id != tracker.anchor_gid
+        or num_cached_blocks >= num_full_blocks
+    ):
         return
+    for i in range(num_cached_blocks, num_full_blocks):
+        if block_mask is not None and not block_mask[i - num_cached_blocks]:
+            continue
+        blk = blocks[i]
+        if not blk.is_null and blk.block_hash is not None:
+            tracker.on_block_cached(kv_cache_group_id, i, blk.block_id)
 
-    orig_mgr_init = KVCacheManager.__init__
 
-    def _wrapped_mgr_init(self, *args, **kwargs):
-        global _ACTIVE_CORE_TRACKER
-        orig_mgr_init(self, *args, **kwargs)
-        if self.enable_caching and _is_inkling_ring_apc_kv_config(self.kv_cache_config):
-            anchor = select_ring_apc_anchor_group(self.kv_cache_config)
-            if anchor is not None:
-                anchor_gid, anchor_bs = anchor
-                stride = resolve_ring_apc_stride(self.kv_cache_config)
-                tracker = _ACTIVE_CORE_TRACKER
-                if tracker is None or tracker.anchor_gid != anchor_gid:
-                    tracker = _RingAPCCoreTracker(
-                        anchor_gid=anchor_gid,
-                        anchor_bs=anchor_bs,
-                        stride_tokens=stride,
-                        max_slots=ring_apc_max_slots(),
-                    )
-                    _ACTIVE_CORE_TRACKER = tracker
-                self.coordinator._inkling_ring_apc_tracker = tracker
-                self.block_pool._inkling_ring_apc_tracker = tracker
-                # Align SWA managers to RingAPC's stride and retain SWA replay windows
-                # in normal LRU (instead of eager `reuse_first=True` recycling) so
-                # stride-aligned prompt ends, multi-turn reply ends, and periodic
-                # branching prefixes all hit while preserving high multi-session capacity.
-                try:
-                    from vllm.v1.core.single_type_kv_cache_manager import (
-                        SparseSlidingWindowManager as _SparseSWAMgr,
-                    )
-                except ImportError:
-                    _SparseSWAMgr = ()
-                retention_logged: int | None = None
-                coord_ret = getattr(self.coordinator, "retention_interval", None)
-                single_mgrs = getattr(self.coordinator, "single_type_managers", ())
-                has_sparse_swa = bool(_SparseSWAMgr) and any(
-                    isinstance(m, _SparseSWAMgr) for m in single_mgrs
-                )
-                for mgr in single_mgrs:
-                    if hasattr(mgr, "alignment_tokens"):
-                        mgr.alignment_tokens = stride
-                    if (
-                        hasattr(mgr, "cache_hit_alignment_tokens")
-                        and getattr(mgr, "block_size", 0) > 0
-                        and stride % int(mgr.block_size) == 0
-                    ):
-                        mgr.cache_hit_alignment_tokens = stride
-                    reuse_win = getattr(mgr, "reuse_window", None)
-                    if reuse_win is None:
-                        mgr_cfg = getattr(mgr, "manager_config", None)
-                        params = getattr(mgr_cfg, "params", None)
-                        reuse_win = getattr(params, "sliding_window", None)
-                    if reuse_win is not None:
-                        if hasattr(mgr, "hold_reply_window"):
-                            mgr.hold_reply_window = True
-                        if not isinstance(mgr, _SparseSWAMgr):
-                            cur_mgr_ret = getattr(mgr, "retention_interval", None)
-                            if cur_mgr_ret in (None, 0):
-                                retention = resolve_ring_apc_retention(stride, int(reuse_win))
-                                if hasattr(mgr, "retention_interval"):
-                                    mgr.retention_interval = retention
-                                if (
-                                    not has_sparse_swa
-                                    and hasattr(self.coordinator, "retention_interval")
-                                    and coord_ret in (None, 0)
-                                ):
-                                    self.coordinator.retention_interval = retention
-                                    coord_ret = retention
-                                retention_logged = retention
-                log.info(
-                    "Inkling2 RingAPC EngineCore enabled: stride=%d tok, retention=%s tok, "
-                    "anchor_group=%d (bs=%d), core_tracked_slots=%d.",
-                    stride,
-                    retention_logged,
-                    anchor_gid,
-                    anchor_bs,
-                    tracker.max_slots,
-                )
-
-    _wrapped_mgr_init._inkling_ring_apc = True  # type: ignore[attr-defined]
-    KVCacheManager.__init__ = _wrapped_mgr_init
-
-    # Hook BlockPool.cache_full_blocks and _maybe_evict_cached_block
+def _hook_block_pool_ring_apc(BlockPool) -> None:
     orig_cache_full = BlockPool.cache_full_blocks
 
     def _wrapped_cache_full_blocks(
@@ -1319,18 +1355,9 @@ def _install_ring_apc_engine_core_hooks() -> None:
             *args,
             **kwargs,
         )
-        tracker: _RingAPCCoreTracker | None = getattr(self, "_inkling_ring_apc_tracker", None)
-        if (
-            tracker is not None
-            and kv_cache_group_id == tracker.anchor_gid
-            and num_cached_blocks < num_full_blocks
-        ):
-            for i in range(num_cached_blocks, num_full_blocks):
-                if block_mask is not None and not block_mask[i - num_cached_blocks]:
-                    continue
-                blk = blocks[i]
-                if not blk.is_null and blk.block_hash is not None:
-                    tracker.on_block_cached(kv_cache_group_id, i, blk.block_id)
+        _record_cached_ring_apc_blocks(
+            self, blocks, num_cached_blocks, num_full_blocks, kv_cache_group_id, block_mask
+        )
 
     BlockPool.cache_full_blocks = _wrapped_cache_full_blocks
 
@@ -1348,97 +1375,130 @@ def _install_ring_apc_engine_core_hooks() -> None:
 
     BlockPool._maybe_evict_cached_block = _wrapped_evict
 
-    # Hook coordinator.find_longest_cache_hit so hits are aligned to stride boundaries
-    # AND re-queried through the coordinator (keeping SWA-1024 + DSpark SWA windows exact!).
-    def _wrap_find_longest(cls):
-        orig_find = cls.find_longest_cache_hit
 
-        def _empty_hit(coord, three_tuple: bool):
-            if hasattr(coord, "shared_prefix_boundary"):
-                coord.shared_prefix_boundary = 0
-            n_groups = len(coord.single_type_managers)
-            empty_blocks = tuple([] for _ in range(n_groups))
-            return (empty_blocks, 0, 0) if three_tuple else (empty_blocks, 0)
+def _empty_ring_apc_hit(coord, three_tuple: bool):
+    if hasattr(coord, "shared_prefix_boundary"):
+        coord.shared_prefix_boundary = 0
+    empty_blocks = tuple([] for _ in range(len(coord.single_type_managers)))
+    return (empty_blocks, 0, 0) if three_tuple else (empty_blocks, 0)
 
-        def _wrapped_find(self, block_hashes, max_cache_hit_length: int, *args, **kwargs):
-            tracker: _RingAPCCoreTracker | None = getattr(
-                self, "_inkling_ring_apc_tracker", None
-            )
-            if tracker is None:
-                return orig_find(self, block_hashes, max_cache_hit_length, *args, **kwargs)
-            three_tuple = _V035_KV_CONFIG or bool(args or kwargs)
-            if max_cache_hit_length < tracker.stride_tokens:
-                return _empty_hit(self, three_tuple)
 
-            stride = tracker.stride_tokens
-            # Account for EAGLE/DFlash +1 block lookahead drop so aligned hits
-            # do not cascade downward by `eagle_pad` on re-query.
-            eagle_pad = 0
-            attn_groups = getattr(self, "attention_groups", None)
-            if attn_groups:
-                for ag in attn_groups:
-                    if getattr(ag, "use_eagle", False):
-                        eagle_pad = max(eagle_pad, ag.spec.block_size)
-            elif getattr(self, "drop_eagle_group_ids", None):
-                eagle_pad = getattr(self, "block_size", 0)
+def _ring_apc_eagle_pad(coord) -> int:
+    eagle_pad = 0
+    attn_groups = getattr(coord, "attention_groups", None)
+    if attn_groups:
+        for ag in attn_groups:
+            if getattr(ag, "use_eagle", False):
+                eagle_pad = max(eagle_pad, ag.spec.block_size)
+    elif getattr(coord, "drop_eagle_group_ids", None):
+        eagle_pad = getattr(coord, "block_size", 0)
+    return eagle_pad
 
-            eff_max = max_cache_hit_length - eagle_pad
-            if eff_max < stride:
-                return _empty_hit(self, three_tuple)
 
-            cap = (eff_max // stride) * stride
-            while cap >= stride:
-                query_max = min(max_cache_hit_length, cap + eagle_pad)
-                res = orig_find(self, block_hashes, query_max, *args, **kwargs)
-                if len(res) == 3:
-                    blocks, hit_len, rest_tail = res[0], res[1], (res[2],)
-                    three_tuple = True
-                else:
-                    blocks, hit_len, rest_tail = res[0], res[1], ()
-                    three_tuple = False
-                aligned = (min(hit_len, cap) // stride) * stride
-                if aligned < stride:
-                    return _empty_hit(self, three_tuple)
-                if aligned < hit_len:
-                    # Re-query with cap=aligned so SlidingWindowManager fetches the exact
-                    # [aligned - window, aligned) blocks instead of slicing null-padded tails.
-                    cap = aligned
-                    continue
-                # Verify the anchor physical block has a live conv checkpoint.
-                anchor_blocks = blocks[tracker.anchor_gid]
-                blk_idx = (aligned // tracker.anchor_bs) - 1
-                if blk_idx < len(anchor_blocks):
-                    phys_id = anchor_blocks[blk_idx].block_id
-                    if tracker.has_and_touch(phys_id):
-                        return (blocks, aligned, *rest_tail)
-                cap = aligned - stride
+def _find_aligned_ring_apc_hit(
+    coord, orig_find, tracker: _RingAPCCoreTracker, block_hashes, max_cache_hit_length: int, args, kwargs
+):
+    three_tuple = _V035_KV_CONFIG or bool(args or kwargs)
+    stride = tracker.stride_tokens
+    if max_cache_hit_length < stride:
+        return _empty_ring_apc_hit(coord, three_tuple)
+    eagle_pad = _ring_apc_eagle_pad(coord)
+    eff_max = max_cache_hit_length - eagle_pad
+    if eff_max < stride:
+        return _empty_ring_apc_hit(coord, three_tuple)
 
-            return _empty_hit(self, three_tuple)
+    cap = (eff_max // stride) * stride
+    while cap >= stride:
+        query_max = min(max_cache_hit_length, cap + eagle_pad)
+        res = orig_find(coord, block_hashes, query_max, *args, **kwargs)
+        three_tuple = len(res) == 3
+        blocks, hit_len = res[0], res[1]
+        rest_tail = (res[2],) if three_tuple else ()
+        aligned = (min(hit_len, cap) // stride) * stride
+        if aligned < stride:
+            return _empty_ring_apc_hit(coord, three_tuple)
+        if aligned < hit_len:
+            # Re-query with cap=aligned so SlidingWindowManager fetches the exact
+            # [aligned - window, aligned) blocks instead of slicing null-padded tails.
+            cap = aligned
+            continue
+        anchor_blocks = blocks[tracker.anchor_gid]
+        blk_idx = (aligned // tracker.anchor_bs) - 1
+        if blk_idx < len(anchor_blocks) and tracker.has_and_touch(anchor_blocks[blk_idx].block_id):
+            return (blocks, aligned, *rest_tail)
+        cap = aligned - stride
+    return _empty_ring_apc_hit(coord, three_tuple)
 
-        cls.find_longest_cache_hit = _wrapped_find
 
-    _wrap_find_longest(HybridKVCacheCoordinator)
-    _wrap_find_longest(UnitaryKVCacheCoordinator)
+def _wrap_find_longest_ring_apc(cls) -> None:
+    orig_find = cls.find_longest_cache_hit
+
+    def _wrapped_find(self, block_hashes, max_cache_hit_length: int, *args, **kwargs):
+        tracker: _RingAPCCoreTracker | None = getattr(self, "_inkling_ring_apc_tracker", None)
+        if tracker is None:
+            return orig_find(self, block_hashes, max_cache_hit_length, *args, **kwargs)
+        return _find_aligned_ring_apc_hit(
+            self, orig_find, tracker, block_hashes, max_cache_hit_length, args, kwargs
+        )
+
+    cls.find_longest_cache_hit = _wrapped_find
+
+
+def _hook_scheduler_ring_apc() -> None:
     try:
         from vllm.v1.core.sched.scheduler import Scheduler
-
-        if not getattr(Scheduler.schedule, "_inkling_ring_apc", False):
-            orig_schedule = Scheduler.schedule
-
-            def _wrapped_schedule(self, *args, **kwargs):
-                tracker = _ACTIVE_CORE_TRACKER
-                if tracker is not None:
-                    tracker.begin_schedule_step()
-                try:
-                    return orig_schedule(self, *args, **kwargs)
-                finally:
-                    if tracker is not None:
-                        tracker.finish_schedule_step()
-
-            _wrapped_schedule._inkling_ring_apc = True  # type: ignore[attr-defined]
-            Scheduler.schedule = _wrapped_schedule
     except ImportError:
-        pass
+        return
+    if getattr(Scheduler.schedule, "_inkling_ring_apc", False):
+        return
+    orig_schedule = Scheduler.schedule
+
+    def _wrapped_schedule(self, *args, **kwargs):
+        tracker = _ACTIVE_CORE_TRACKER
+        if tracker is not None:
+            tracker.begin_schedule_step()
+        try:
+            return orig_schedule(self, *args, **kwargs)
+        finally:
+            if tracker is not None:
+                tracker.finish_schedule_step()
+
+    _wrapped_schedule._inkling_ring_apc = True  # type: ignore[attr-defined]
+    Scheduler.schedule = _wrapped_schedule
+
+
+def _install_ring_apc_engine_core_hooks() -> None:
+    """Hook EngineCore's KVCacheManager/Coordinator/BlockPool to align APC hits for RingAPC."""
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_coordinator import (
+        HybridKVCacheCoordinator,
+        UnitaryKVCacheCoordinator,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    if getattr(KVCacheManager.__init__, "_inkling_ring_apc", False):
+        return
+
+    orig_mgr_init = KVCacheManager.__init__
+
+    def _wrapped_mgr_init(self, *args, **kwargs):
+        orig_mgr_init(self, *args, **kwargs)
+        if not (self.enable_caching and _is_inkling_ring_apc_kv_config(self.kv_cache_config)):
+            return
+        anchor = select_ring_apc_anchor_group(self.kv_cache_config)
+        if anchor is None:
+            return
+        anchor_gid, anchor_bs = anchor
+        stride = resolve_ring_apc_stride(self.kv_cache_config)
+        _configure_ring_apc_managers(self, stride, anchor_gid, anchor_bs)
+
+    _wrapped_mgr_init._inkling_ring_apc = True  # type: ignore[attr-defined]
+    KVCacheManager.__init__ = _wrapped_mgr_init
+
+    _hook_block_pool_ring_apc(BlockPool)
+    _wrap_find_longest_ring_apc(HybridKVCacheCoordinator)
+    _wrap_find_longest_ring_apc(UnitaryKVCacheCoordinator)
+    _hook_scheduler_ring_apc()
     _install_ring_apc_offload_scheduler_hooks()
 
 

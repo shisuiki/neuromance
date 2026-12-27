@@ -8,54 +8,26 @@ CUDA-graph-safe persistent split-KV workspace).
 
 from __future__ import annotations
 
-import importlib.util
 import logging
-import os
-import pathlib
 from typing import Any
 
 import torch
+
+from ._cuda_loader import get_empty_f32 as _get_empty_f32
+from ._cuda_loader import load_ext, preallocate_split_kv_workspace
 
 log = logging.getLogger(__name__)
 
 _EXT: Any = None
 _WORKSPACES: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
 _DEFAULT_SLOTS = 32768  # 32768 * (128 + 2) * 4 B ~= 16.25 MB per device
-_EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
-
-
-def _ext_dir() -> pathlib.Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = pathlib.Path(env_dir)
-    else:
-        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
 
 
 def load_attn_rel_dec_ext(verbose: bool = False) -> Any:
     """Build (if needed) and import `inkling_attn_rel_dec` from `csrc/attn_rel_dec.cu`."""
     global _EXT
-    if _EXT is not None:
-        return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_dec.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_attn_rel_dec",
-        sources=[csrc_path],
-        build_dir=_ext_dir() / "attn_rel_dec",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
-        verbose=verbose,
-    )
+    if _EXT is None:
+        _EXT = load_ext("inkling_attn_rel_dec", "attn_rel_dec.cu", "attn_rel_dec", verbose=verbose)
     return _EXT
 
 
@@ -64,39 +36,14 @@ def preallocate_workspace(
     device: torch.device | str | int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pre-allocate persistent split-KV workspace `(o_part, ml_part)` outside CUDA graph capture."""
-    dev = torch.device("cuda") if device is None else torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
-    key = (dev.type, dev.index)
-    cur = _WORKSPACES.get(key)
-    needed_o = slots * 128
-    needed_ml = slots * 2
-    if cur is not None and cur[0].numel() >= needed_o and cur[1].numel() >= needed_ml:
-        return cur
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            f"attn_rel_dec_cuda: split-KV workspace ({slots} slots) cannot be allocated inside "
-            f"CUDA graph capture; call preallocate_workspace(slots>={slots}) before capture."
-        )
-    alloc_slots = max(slots, _DEFAULT_SLOTS)
-    o_part = torch.empty((alloc_slots * 128,), dtype=torch.float32, device=dev)
-    ml_part = torch.empty((alloc_slots * 2,), dtype=torch.float32, device=dev)
-    # Never overwrite/free a previously cached CUDA-graph workspace; return transient buffer if eager exceeds cap.
-    if cur is None:
-        _WORKSPACES[key] = (o_part, ml_part)
-    return o_part, ml_part
-
-
-def _get_empty_f32(device: torch.device) -> torch.Tensor:
-    key = (device.type, device.index)
-    t = _EMPTY_F32_BY_DEV.get(key)
-    if t is None:
-        if torch.cuda.is_current_stream_capturing():
-            # Zero-element tensor does not allocate device memory
-            return torch.empty((0,), dtype=torch.float32, device=device)
-        t = torch.empty((0,), dtype=torch.float32, device=device)
-        _EMPTY_F32_BY_DEV[key] = t
-    return t
+    return preallocate_split_kv_workspace(
+        _WORKSPACES,
+        slots=slots,
+        head_dim=128,
+        default_slots=_DEFAULT_SLOTS,
+        tag="attn_rel_dec_cuda",
+        device=device,
+    )
 
 
 def plan_rel_decode_splits(

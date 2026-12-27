@@ -118,32 +118,6 @@ k_dp_recv_gemma_rmsnorm_res(
 }
 
 // =================================================================================================
-// 2. Consumer: Bare DirectPush Receive (AllReduce fallback safety net)
-//    Grid: (M,), Block: 256.
-// =================================================================================================
-__global__ void __launch_bounds__(NV, 4)
-k_dp_recv_ar(Tp4DpArgs dp, __half* __restrict__ out, int M) {
-  __shared__ uint64_t s_ep;
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  const int col = tid * 8;
-
-  if (tid == 0) s_ep = dp_ld_epoch(dp.state);
-  __syncthreads();
-  const uint64_t ep = s_ep;
-  const int slot = (int)(ep & 1ull);
-
-  uint4 pvs[DP_NRANK];
-  dp_poll_and_reset_u4(dp, slot, (size_t)row * DP_H + col, pvs);
-  float acc[8];
-  dp_sum4_f32(pvs, acc);
-  *reinterpret_cast<uint4*>(out + (size_t)row * DP_H + col) = dp_pack8(acc);
-
-  __syncthreads();
-  if (tid == 0) dp_advance_epoch_last_cta(dp.state, ep, (uint32_t)M);
-}
-
-// =================================================================================================
 // 3. Consumer: DFly2 Stage A Receive eh_out + Gate/Residual Fuse + Mask Broadcast + LN0
 //    Grid: (B * 8,), Block: 256. Only s == 0 CTAs (B CTAs) poll/reset mailbox & advance epoch!
 //    Slot 0 = add_anchor_res * anchor_emb + eh_out * gate_w (FP16-rounded intermediate).
@@ -425,20 +399,6 @@ k_dp_recv_unpack_tok_and_e(
   if (tid == 0) dp_advance_epoch_last_cta(dp.state, ep, (uint32_t)B);
 }
 
-// =================================================================================================
-// 6. Test helper: standalone producer push (for unit/parity testing)
-// =================================================================================================
-__global__ void __launch_bounds__(NV, 4)
-k_dp_test_push(Tp4DpArgs dp, const __half* __restrict__ x) {
-  __shared__ int s_slot;
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  if (tid == 0) s_slot = (int)(dp_ld_epoch(dp.state) & 1ull);
-  __syncthreads();
-  const uint4 v = *reinterpret_cast<const uint4*>(x + (size_t)row * DP_H + (size_t)tid * 8);
-  dp_push_u4(dp, s_slot, (size_t)row * DP_H + (size_t)tid * 8, v);
-}
-
 }  // namespace
 
 // =================================================================================================
@@ -484,15 +444,6 @@ std::vector<int64_t> init(std::vector<int64_t> ptrs, int64_t rank) {
   };
 }
 
-std::vector<int64_t> handles() {
-  TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
-  return {
-      (int64_t)g_dp.peers[0], (int64_t)g_dp.peers[1],
-      (int64_t)g_dp.peers[2], (int64_t)g_dp.peers[3],
-      (int64_t)g_dp.state, (int64_t)g_dp.rank,
-  };
-}
-
 int64_t max_rows() { return DP_MAX_M; }
 int64_t buf_bytes() { return (int64_t)DP_BUF_BYTES; }
 
@@ -527,17 +478,6 @@ std::tuple<torch::Tensor, torch::Tensor> recv_gemma_rmsnorm_res(
   }
   DP_CK(cudaGetLastError());
   return {out, res_out};
-}
-
-torch::Tensor recv_ar(torch::Tensor out) {
-  TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
-  const int M = (int)out.size(0);
-  TORCH_CHECK(M >= 1 && M <= DP_MAX_M && out.size(1) == DP_H && out.dtype() == torch::kHalf && out.is_contiguous());
-  const at::cuda::CUDAGuard guard(out.device());
-  k_dp_recv_ar<<<M, NV, 0, at::cuda::getCurrentCUDAStream()>>>(
-      g_dp, reinterpret_cast<__half*>(out.data_ptr<at::Half>()), M);
-  DP_CK(cudaGetLastError());
-  return out;
 }
 
 void recv_stage_a_fuse_norm(
@@ -626,32 +566,19 @@ void recv_unpack_tok_and_e(
   DP_CK(cudaGetLastError());
 }
 
-void test_push(torch::Tensor x) {
-  TORCH_CHECK(g_init, "q4s_tp4_dp not initialized");
-  const int M = (int)x.size(0);
-  TORCH_CHECK(M >= 1 && M <= DP_MAX_M && x.size(1) == DP_H && x.dtype() == torch::kHalf && x.is_contiguous());
-  const at::cuda::CUDAGuard guard(x.device());
-  k_dp_test_push<<<M, NV, 0, at::cuda::getCurrentCUDAStream()>>>(
-      g_dp, reinterpret_cast<const __half*>(x.data_ptr<at::Half>()));
-  DP_CK(cudaGetLastError());
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_buf", &alloc_buf);
   m.def("ipc_handle", &ipc_handle);
   m.def("ipc_open", &ipc_open);
   m.def("init", &init);
-  m.def("handles", &handles);
   m.def("max_rows", &max_rows);
   m.def("buf_bytes", &buf_bytes);
   m.def("recv_gemma_rmsnorm_res", &recv_gemma_rmsnorm_res,
         py::arg("residual"), py::arg("weight"), py::arg("eps"),
         py::arg("out") = py::none(), py::arg("res_out") = py::none());
-  m.def("recv_ar", &recv_ar);
   m.def("recv_stage_a_fuse_norm", &recv_stage_a_fuse_norm);
   m.def("recv_add_slot_residual", &recv_add_slot_residual);
   m.def("recv_hc3_combine_norm", &recv_hc3_combine_norm);
   m.def("recv_add_slot_residual_norm", &recv_add_slot_residual_norm);
   m.def("recv_unpack_tok_and_e", &recv_unpack_tok_and_e);
-  m.def("test_push", &test_push);
 }

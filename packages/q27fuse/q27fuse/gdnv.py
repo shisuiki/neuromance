@@ -42,17 +42,8 @@ def ext():
         from . import ops
         defs = os.environ.get("Q27_GDNV_DEFS", "")      # bench variants only (e.g. -DGDNV_TOKEN_UNROLL=0)
         if defs:
-            from .sm70_build import load_sm70_cuda_ext
-            here = os.path.dirname(os.path.abspath(__file__))
             tag = "".join(ch for ch in defs if ch.isalnum())[-24:]
-            build = ops.default_build_dir("_gdnv_" + tag)
-            _E = load_sm70_cuda_ext(
-                name="q27fuse_gdnv_" + tag,
-                sources=[os.path.join(here, "csrc", "gdn_verify.cu")],
-                build_dir=build,
-                extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17", "--use_fast_math"]
-                + defs.split(),
-            )
+            _E = ops._load("q27fuse_gdnv_" + tag, "gdn_verify.cu", "_gdnv_" + tag, extra_flags=defs.split())
         else:
             _E = ops._load("q27fuse_gdnv", "gdn_verify.cu", "_gdnv")
     return _E
@@ -155,7 +146,7 @@ def run(mode, tm, cfg, layer, *, ssm, idx, B, T=0, n=0, qkv=None, z=None, a=None
         acc=None, rn=None, rmap=None, ckt=None, cks=None, core=None, y=None, rbuf=None, stride=None, dbg=0, ccs=None):
     """one gdn_verify launch with a layer's parameters (tensors a mode does not use may be None)"""
     dev = ssm.device
-    eh, ei = _empty(dev, torch.float16), _empty(dev, torch.int32)
+    eh = _empty(dev, torch.float16)
     cw = layer.conv1d.weight
     ext().gdnv(mode, tm, cfg, qkv if qkv is not None else eh, z if z is not None else eh, a if a is not None else eh,
                b if b is not None else eh, x if x is not None else eh,

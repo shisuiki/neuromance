@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXT_DIR="${1:-${Q4S_FUSE_EXT_DIR:-$SCRIPT_DIR/q4sfuse/_ext}}"
 
 if [ -z "${CUDA_HOME:-}" ]; then
-  for cand in /usr/local/cuda /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12; do
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12 /usr/local/cuda; do
     if [ -x "$cand/bin/nvcc" ]; then
       export CUDA_HOME="$cand"
       export PATH="$cand/bin:$PATH"
@@ -14,7 +14,9 @@ if [ -z "${CUDA_HOME:-}" ]; then
   done
 fi
 
-export Q4S_FUSE_EXT_DIR="$EXT_DIR" CUDA_VISIBLE_DEVICES="" PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export Q4S_FUSE_EXT_DIR="$EXT_DIR"
+export CUDA_VISIBLE_DEVICES=""
+export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 t0=$(date +%s)
 python3 - <<'PY'
 import time

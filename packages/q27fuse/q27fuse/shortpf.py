@@ -75,24 +75,9 @@ def _spf_build_root() -> str:
     return default_build_dir("_spf")
 
 
-def _spf_csrc(cu_name: str) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", cu_name)
-
-
 def _load_spf(name: str, cu_name: str, suffix: str, fast_math: bool = True):
-    from .sm70_build import load_sm70_cuda_ext
-    src = _spf_csrc(cu_name)
-    bdir = _spf_build_root() + suffix
-    flags = ["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17"]
-    if fast_math:
-        flags.append("--use_fast_math")
-    return load_sm70_cuda_ext(
-        name=name,
-        sources=[src],
-        build_dir=bdir,
-        extra_cuda_cflags=flags,
-        verbose=False,
-    )
+    from .ops import _load
+    return _load(name, cu_name, "", fast_math=fast_math, build_dir=_spf_build_root() + suffix)
 
 
 def mlp_short_ext():

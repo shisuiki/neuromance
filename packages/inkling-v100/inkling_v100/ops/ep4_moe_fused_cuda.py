@@ -9,14 +9,12 @@ partial EP=4 MoE sum, ready to pass directly into `all_reduce_conv_mix_cuda(x=ou
 
 from __future__ import annotations
 
-import fcntl
-import importlib.util
 import os
-import shutil
-from pathlib import Path
 from types import ModuleType
 
 import torch
+
+from ._cuda_loader import load_ext, normalize_device
 
 _EXT_NAME = "inkling_ep4_moe_fused"
 _EXT: ModuleType | None = None
@@ -41,56 +39,15 @@ def is_ep4_moe_fused_enabled() -> bool:
     return os.environ.get("INKLING_USE_CUDA_EP4_MOE_FUSED", "1") != "0"
 
 
-def _pkg_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_ext_dir() -> Path:
-    env = os.environ.get("INKLING_V100_EXT_DIR")
-    return Path(env) if env else (_pkg_dir() / "_ext")
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
-def _load_so(so_path: Path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(_EXT_NAME, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def load_ep4_moe_fused_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
     """Compile (once, without --use_fast_math) and import `ep4_moe_fused.cu`."""
     global _EXT
     if _EXT is not None and not force_rebuild:
         return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc = _pkg_dir() / "csrc" / "ep4_moe_fused.cu"
-    _EXT = load_sm70_cuda_ext(
-        name=_EXT_NAME,
-        sources=[csrc],
-        build_dir=_default_ext_dir() / f"_build_{_EXT_NAME}",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
+    _EXT = load_ext(
+        _EXT_NAME,
+        "ep4_moe_fused.cu",
+        f"_build_{_EXT_NAME}",
         force_rebuild=force_rebuild,
         verbose=verbose,
     )
@@ -98,9 +55,7 @@ def load_ep4_moe_fused_ext(verbose: bool = False, force_rebuild: bool = False) -
 
 
 def _device_index(device: torch.device | str | int | None) -> tuple[torch.device, int]:
-    dev = torch.device("cuda") if device is None else torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
+    dev = normalize_device(device)
     assert dev.type == "cuda" and dev.index is not None, f"Expected CUDA device, got {dev}"
     return dev, int(dev.index)
 

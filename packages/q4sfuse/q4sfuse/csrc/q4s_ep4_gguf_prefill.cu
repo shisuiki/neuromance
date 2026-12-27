@@ -22,66 +22,25 @@
 //   4. Optional fused combine epilogue (`+ shared_out [* sigmoid(shared_gate_logits)]`, `scale_0125`,
 //      and padded tail zeroing) for zero-copy HC sequence-parallel direct-to-RS-IPC prefill.
 
-#include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cublas_v2.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <mutex>
-#include <string>
-#include <utility>
-#include <vector>
+#include "q4s_ep4_prefill_common.cuh"
 
 namespace {
 
-constexpr int MAX_DEVS = 32;
-constexpr int MAX_E_LOCAL = 128;
-constexpr int MAX_TOPK = 32;
+using namespace q4s_ep4_prefill_common;
+
 constexpr int kQTypeQ8_0 = 8;
 constexpr int kQTypeQ6_K = 14;
 constexpr int kQTypeVQ6_G64 = 106;
 constexpr int kQTypeVQ8_G64 = 108;
 
-#define CUDA_CHECK(call)                                                                 \
-  do {                                                                                   \
-    cudaError_t _err = (call);                                                           \
-    TORCH_CHECK(_err == cudaSuccess, "CUDA error: ", cudaGetErrorString(_err));          \
-  } while (0)
-
-#define CUBLAS_CHECK(call)                                                               \
-  do {                                                                                   \
-    cublasStatus_t _st = (call);                                                         \
-    TORCH_CHECK(_st == CUBLAS_STATUS_SUCCESS, "cuBLAS error code: ", (int)_st);          \
-  } while (0)
-
 // ---------------------------------------------------------------------------
-// Low-level Volta sm_70 HMMA.884 & branchless GGUF B-fragment unpackers
+// Low-level branchless GGUF B-fragment unpackers
 // ---------------------------------------------------------------------------
-
-__device__ __forceinline__ void mma884(
-    float* d, unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
 
 __device__ __forceinline__ unsigned hsub2u(unsigned a, unsigned b) {
   const __half2 ha = *reinterpret_cast<const __half2*>(&a);
   const __half2 hb = *reinterpret_cast<const __half2*>(&b);
   const __half2 r = __hsub2(ha, hb);
-  return *reinterpret_cast<const unsigned*>(&r);
-}
-
-__device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
-  const __half2 ha = *reinterpret_cast<const __half2*>(&a);
-  const __half2 hb = *reinterpret_cast<const __half2*>(&b);
-  const __half2 r = __hmul2(ha, hb);
   return *reinterpret_cast<const unsigned*>(&r);
 }
 
@@ -111,26 +70,12 @@ __device__ __forceinline__ uint4 ldg_u4_na(const void* p) {
   return v;
 }
 
-__device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
-  uint2 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
-               : "l"(p));
-  return v;
-}
-
 __device__ __forceinline__ unsigned ldg_u32_na(const void* p) {
   unsigned v;
   asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
                : "=r"(v)
                : "l"(p));
   return v;
-}
-
-// Exact standard SwiGLU * route_weight in FP32 (sm_70-safe IEEE expf/__fdiv_rn, no softcap).
-__device__ __forceinline__ float swiglu_weighted(float g, float u, float gamma) {
-  const float sig = __fdiv_rn(1.0f, 1.0f + expf(-g));
-  return ((g * sig) * u) * gamma;
 }
 
 // Zero-RAW-stall Q8_0 k=0..7 HMMA step:
@@ -238,131 +183,6 @@ __device__ __forceinline__ void mma_vq6_k8(
     for (int rb = 0; rb < RB; ++rb) {
       mma884(acc[rb], a[rb].z, a[rb].w, b2, b3);
     }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 1. Zero-Sync Tile Builders (Single-BM, 2-Bucket, and Exact-Fit 3-Bucket)
-// ---------------------------------------------------------------------------
-
-__global__ void __launch_bounds__(256, 4)
-k_prepare_prefill_tiles_single(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tile_desc,
-    int32_t* __restrict__ tile_count,
-    int max_g,
-    int BM) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int nt = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      const int m = s1 - s0;
-      if (m <= 0) continue;
-      const int e = gids[g];
-      for (int r0 = 0; r0 < m; r0 += BM) {
-        const int rows = (m - r0 < BM) ? (m - r0) : BM;
-        tile_desc[nt] = make_int4(e, s0 + r0, rows, 0);
-        nt++;
-      }
-    }
-    tile_count[0] = nt;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_prepare_small_tiles_2b(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tiles_16,
-    int4* __restrict__ tiles_8,
-    int32_t* __restrict__ counts2,
-    int max_g) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int n16 = 0, n8 = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
-      const int e = gids[g];
-      int cur = s0;
-      while (rem > 8) {
-        const int rows = (rem < 16) ? rem : 16;
-        tiles_16[n16++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
-      }
-      if (rem > 0) {
-        tiles_8[n8++] = make_int4(e, cur, rem, 0);
-      }
-    }
-    counts2[0] = n16;
-    counts2[1] = n8;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_prepare_prefill_tiles_multi(
-    const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids,
-    const int32_t* __restrict__ goff,
-    int32_t* __restrict__ inv_perm,
-    int4* __restrict__ tiles_64,
-    int4* __restrict__ tiles_32,
-    int4* __restrict__ tiles_16,
-    int32_t* __restrict__ counts3,
-    int max_g) {
-  const int n_local = goff[max_g];
-  if (inv_perm != nullptr) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx < n_local) {
-      inv_perm[perm[idx]] = idx;
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int n64 = 0, n32 = 0, n16 = 0;
-    for (int g = 0; g < max_g; ++g) {
-      const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
-      const int e = gids[g];
-      int cur = s0;
-      while (rem > 32) {
-        const int rows = (rem < 64) ? rem : 64;
-        tiles_64[n64++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
-      }
-      if (rem > 16) {
-        tiles_32[n32++] = make_int4(e, cur, rem, 0);
-      } else if (rem > 0) {
-        tiles_16[n16++] = make_int4(e, cur, rem, 0);
-      }
-    }
-    counts3[0] = n64;
-    counts3[1] = n32;
-    counts3[2] = n16;
   }
 }
 
@@ -1460,276 +1280,8 @@ inline void launch_gguf_dequant_expert(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Routing Fallback, Gather, Stacked SwiGLU, Fused Combine (+ shared/RS-IPC), Scatter
+// 4. Templated Dispatchers
 // ---------------------------------------------------------------------------
-
-__global__ void __launch_bounds__(256, 4)
-k_route_ids_count(
-    const int32_t* __restrict__ ids,
-    int32_t* __restrict__ rank_buf,
-    int32_t* __restrict__ counts,
-    int S) {
-  const int idx = blockIdx.x * 256 + threadIdx.x;
-  if (idx >= S) return;
-  const int el = ids[idx];
-  rank_buf[idx] = (el >= 0) ? atomicAdd(&counts[el], 1) : -1;
-}
-
-__global__ void __launch_bounds__(64, 1)
-k_route_ids_scan(
-    int32_t* __restrict__ counts,
-    int32_t* __restrict__ base,
-    int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff,
-    int E_local,
-    int max_g) {
-  if (threadIdx.x != 0) return;
-  int n_active = 0;
-  int off = 0;
-  for (int e = 0; e < E_local; ++e) {
-    const int c = counts[e];
-    counts[e] = 0;
-    base[e] = off;
-    if (c > 0) {
-      gids[n_active] = e;
-      goff[n_active] = off;
-      n_active++;
-      off += c;
-    }
-  }
-  for (int g = n_active; g < max_g; ++g) gids[g] = 0;
-  for (int g = n_active; g <= max_g; ++g) goff[g] = off;
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_route_ids_scatter_perm(
-    const int32_t* __restrict__ ids,
-    const int32_t* __restrict__ rank_buf,
-    const int32_t* __restrict__ base,
-    int32_t* __restrict__ perm,
-    int S) {
-  const int idx = blockIdx.x * 256 + threadIdx.x;
-  if (idx >= S) return;
-  const int el = ids[idx];
-  if (el >= 0) {
-    perm[base[el] + rank_buf[idx]] = idx;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_gather_tokens(
-    const uint4* __restrict__ x_u4,
-    const int32_t* __restrict__ perm,
-    int32_t* __restrict__ inv_perm,
-    uint4* __restrict__ x_sorted_u4,
-    int n_local,
-    int topk,
-    int H8) {
-  const int row = blockIdx.x;
-  if (row >= n_local) return;
-  const int slot = perm[row];
-  if (threadIdx.x == 0 && inv_perm != nullptr) {
-    inv_perm[slot] = row;
-  }
-  const int tok = slot / topk;
-  const uint4* src = x_u4 + static_cast<size_t>(tok) * static_cast<size_t>(H8);
-  uint4* dst = x_sorted_u4 + static_cast<size_t>(row) * static_cast<size_t>(H8);
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    dst[c] = __ldg(src + c);
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_swiglu_stacked_sorted(
-    const uint4* __restrict__ y13_u4,
-    const float* __restrict__ weights,
-    const int32_t* __restrict__ perm,
-    uint4* __restrict__ inter_u4,
-    int n_rows,
-    int I8) {
-  const int row = blockIdx.x;
-  if (row >= n_rows) return;
-  const float gamma = __ldg(weights + perm[row]);
-  const uint4* gate_src = y13_u4 + static_cast<size_t>(row) * static_cast<size_t>(2 * I8);
-  const uint4* up_src = gate_src + static_cast<size_t>(I8);
-  uint4* dst = inter_u4 + static_cast<size_t>(row) * static_cast<size_t>(I8);
-
-  auto eval_h2 = [&](unsigned g_u, unsigned u_u) -> unsigned {
-    const float2 gf = __half22float2(*reinterpret_cast<const __half2*>(&g_u));
-    const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(&u_u));
-    const __half2 r = __floats2half2_rn(
-        swiglu_weighted(gf.x, uf.x, gamma),
-        swiglu_weighted(gf.y, uf.y, gamma));
-    return *reinterpret_cast<const unsigned*>(&r);
-  };
-
-  for (int c = threadIdx.x; c < I8; c += blockDim.x) {
-    const uint4 gv = gate_src[c];
-    const uint4 uv = up_src[c];
-    uint4 o;
-    o.x = eval_h2(gv.x, uv.x);
-    o.y = eval_h2(gv.y, uv.y);
-    o.z = eval_h2(gv.z, uv.z);
-    o.w = eval_h2(gv.w, uv.w);
-    dst[c] = o;
-  }
-}
-
-// Atomic-free slot-order token combine with optional fused `shared_out`, deferred
-// `sigmoid(shared_gate_logits)`, `scale_0125` (HC RS-IPC), and padded tail zeroing.
-__global__ void __launch_bounds__(256, 4)
-k_combine_from_sorted(
-    const uint4* __restrict__ y2_u4,
-    const int32_t* __restrict__ inv_perm,
-    const uint4* __restrict__ shared_u4,
-    const void* __restrict__ shared_gate_logits,
-    int gate_is_f32,
-    int T_shared,
-    uint4* __restrict__ out_u4,
-    int T,
-    int padded_T,
-    int topk,
-    int H8,
-    float out_scale) {
-  __shared__ int sh_row[MAX_TOPK];
-  const int tok = blockIdx.x;
-  if (tok >= padded_T) return;
-
-  if (tok >= T) {
-    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-    for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-      out_u4[static_cast<size_t>(tok) * static_cast<size_t>(H8) + c] = z;
-    }
-    return;
-  }
-
-  if (threadIdx.x < topk) {
-    sh_row[threadIdx.x] = inv_perm[tok * topk + threadIdx.x];
-  }
-  __syncthreads();
-
-  const bool has_sh_tok = (shared_u4 != nullptr && tok < T_shared);
-  float sh_gate = 1.0f;
-  if (has_sh_tok && shared_gate_logits != nullptr) {
-    const float gl = gate_is_f32
-                         ? __ldg(reinterpret_cast<const float*>(shared_gate_logits) + tok)
-                         : __half2float(__ldg(reinterpret_cast<const __half*>(shared_gate_logits) + tok));
-    sh_gate = __fdiv_rn(1.0f, 1.0f + expf(-gl));
-  }
-
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (int k = 0; k < topk; ++k) {
-      const int r = sh_row[k];
-      if (r >= 0) {
-        const uint4 v = __ldg(y2_u4 + static_cast<size_t>(r) * static_cast<size_t>(H8) + c);
-        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
-        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
-        const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
-        const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
-        a0 += f01.x; a1 += f01.y;
-        a2 += f23.x; a3 += f23.y;
-        a4 += f45.x; a5 += f45.y;
-        a6 += f67.x; a7 += f67.y;
-      }
-    }
-    if (has_sh_tok) {
-      const uint4 sv = __ldg(shared_u4 + static_cast<size_t>(tok) * static_cast<size_t>(H8) + c);
-      const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
-      const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
-      const float2 s45 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
-      const float2 s67 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
-      a0 = __fmaf_rn(s01.x, sh_gate, a0); a1 = __fmaf_rn(s01.y, sh_gate, a1);
-      a2 = __fmaf_rn(s23.x, sh_gate, a2); a3 = __fmaf_rn(s23.y, sh_gate, a3);
-      a4 = __fmaf_rn(s45.x, sh_gate, a4); a5 = __fmaf_rn(s45.y, sh_gate, a5);
-      a6 = __fmaf_rn(s67.x, sh_gate, a6); a7 = __fmaf_rn(s67.y, sh_gate, a7);
-    }
-    if (out_scale != 1.0f) {
-      a0 *= out_scale; a1 *= out_scale; a2 *= out_scale; a3 *= out_scale;
-      a4 *= out_scale; a5 *= out_scale; a6 *= out_scale; a7 *= out_scale;
-    }
-    const __half2 h01 = __floats2half2_rn(a0, a1);
-    const __half2 h23 = __floats2half2_rn(a2, a3);
-    const __half2 h45 = __floats2half2_rn(a4, a5);
-    const __half2 h67 = __floats2half2_rn(a6, a7);
-    uint4 o;
-    o.x = *reinterpret_cast<const unsigned*>(&h01);
-    o.y = *reinterpret_cast<const unsigned*>(&h23);
-    o.z = *reinterpret_cast<const unsigned*>(&h45);
-    o.w = *reinterpret_cast<const unsigned*>(&h67);
-    out_u4[static_cast<size_t>(tok) * static_cast<size_t>(H8) + c] = o;
-  }
-}
-
-__global__ void __launch_bounds__(256, 4)
-k_scatter_rows(
-    const uint4* __restrict__ y2_u4,
-    const int32_t* __restrict__ perm,
-    uint4* __restrict__ down_u4,
-    int n_local,
-    int H8) {
-  const int row = blockIdx.x;
-  if (row >= n_local) return;
-  const int dst_row = perm[row];
-  const uint4* src = y2_u4 + static_cast<size_t>(row) * static_cast<size_t>(H8);
-  uint4* dst = down_u4 + static_cast<size_t>(dst_row) * static_cast<size_t>(H8);
-  for (int c = threadIdx.x; c < H8; c += blockDim.x) {
-    dst[c] = src[c];
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 5. Helpers & Templated Dispatchers
-// ---------------------------------------------------------------------------
-
-struct DevState {
-  bool inited = false;
-  int32_t* h_meta_pinned = nullptr;
-};
-
-std::mutex g_dev_mu;
-DevState g_dev_state[MAX_DEVS];
-
-DevState& get_dev_state(int dev) {
-  TORCH_CHECK(dev >= 0 && dev < MAX_DEVS, "Device index out of range: ", dev);
-  std::lock_guard<std::mutex> lk(g_dev_mu);
-  DevState& st = g_dev_state[dev];
-  if (!st.inited) {
-    CUDA_CHECK(cudaMallocHost(&st.h_meta_pinned, (2 * MAX_E_LOCAL + 2) * sizeof(int32_t)));
-    st.inited = true;
-  }
-  return st;
-}
-
-inline int pick_row_threads(int n_vecs) {
-  if (n_vecs <= 256 && (n_vecs % 32 == 0) && n_vecs > 0) return n_vecs;
-  return 256;
-}
-
-inline void cublas_tn_gemm_f16(
-    cublasHandle_t handle,
-    const __half* a_row_mk,
-    const __half* b_row_nk,
-    __half* c_row_mn,
-    int M,
-    int N,
-    int K) {
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
-  CUBLAS_CHECK(cublasGemmEx(
-      handle,
-      CUBLAS_OP_T,
-      CUBLAS_OP_N,
-      N, M, K,
-      &alpha,
-      b_row_nk, CUDA_R_16F, K,
-      a_row_mk, CUDA_R_16F, K,
-      &beta,
-      c_row_mn, CUDA_R_16F, N,
-      CUBLAS_COMPUTE_32F,
-      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-}
 
 template <int GATED, int DIRECT_IN, int WK>
 inline void dispatch_bm8(
@@ -1836,7 +1388,7 @@ inline void launch_combine(
     cudaStream_t stream) {
   const int H8 = H / 8;
   const int comb_th = pick_row_threads(H8);
-  k_combine_from_sorted<<<epi.padded_T, comb_th, 0, stream>>>(
+  k_combine_from_sorted<true><<<epi.padded_T, comb_th, 0, stream>>>(
       reinterpret_cast<const uint4*>(y2_ptr),
       inv_perm_ptr,
       epi.shared_u4,
@@ -2159,32 +1711,6 @@ GgufWeightPtrs extract_weight_ptrs(
 // Exported Python bindings
 // ---------------------------------------------------------------------------
 
-void q4s_gguf_dequant_expert(
-    int64_t qtype,
-    torch::Tensor p0,
-    c10::optional<torch::Tensor> p1,
-    c10::optional<torch::Tensor> p2,
-    torch::Tensor d,
-    int64_t expert_idx,
-    torch::Tensor out) {
-  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == torch::kFloat16 &&
-              out.dim() == 2);
-  const int N = static_cast<int>(out.size(0));
-  const int K = static_cast<int>(out.size(1));
-  const int E = static_cast<int>(d.size(0));
-  TORCH_CHECK(expert_idx >= 0 && expert_idx < E, "expert_idx out of range");
-  TORCH_CHECK(K % (qtype == kQTypeQ6_K ? 256 : (qtype == kQTypeQ8_0 ? 32 : 64)) == 0, "K alignment mismatch");
-  const auto wp = extract_weight_ptrs(
-      static_cast<int>(qtype), p0, p1, p2, d, E, N, K, "q4s_gguf_dequant_expert");
-
-  const at::cuda::CUDAGuard guard(out.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  launch_gguf_dequant_expert(
-      wp.qtype, wp.p0, wp.p1, wp.p2, wp.d, static_cast<int>(expert_idx),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), N, K, stream);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
 void q4s_gguf_route_from_ids(
     torch::Tensor ids,
     torch::Tensor perm,
@@ -2194,76 +1720,9 @@ void q4s_gguf_route_from_ids(
     torch::Tensor scratch_base,
     torch::Tensor scratch_rank,
     int64_t E_local) {
-  TORCH_CHECK(ids.is_cuda() && ids.is_contiguous() && ids.scalar_type() == torch::kInt32);
-  const int S = static_cast<int>(ids.numel());
-  if (S == 0) return;
-  TORCH_CHECK(E_local > 0 && E_local <= MAX_E_LOCAL);
-  const int max_g = std::min(S, static_cast<int>(E_local));
-
-  const at::cuda::CUDAGuard guard(ids.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const int blocks = (S + 255) / 256;
-  k_route_ids_count<<<blocks, 256, 0, stream>>>(
-      ids.data_ptr<int32_t>(), scratch_rank.data_ptr<int32_t>(),
-      scratch_counts.data_ptr<int32_t>(), S);
-  k_route_ids_scan<<<1, 64, 0, stream>>>(
-      scratch_counts.data_ptr<int32_t>(), scratch_base.data_ptr<int32_t>(),
-      gids.data_ptr<int32_t>(), goff.data_ptr<int32_t>(), static_cast<int>(E_local), max_g);
-  k_route_ids_scatter_perm<<<blocks, 256, 0, stream>>>(
-      ids.data_ptr<int32_t>(), scratch_rank.data_ptr<int32_t>(), scratch_base.data_ptr<int32_t>(),
-      perm.data_ptr<int32_t>(), S);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-std::vector<std::tuple<std::string, int64_t, int64_t, int64_t>> q4s_ep4_gguf_prefill_kernel_info(
-    int64_t device_index) {
-  const at::cuda::CUDAGuard guard(static_cast<int>(device_index));
-  std::vector<std::tuple<std::string, int64_t, int64_t, int64_t>> out;
-  auto add = [&](const char* name, const void* fn) {
-    cudaFuncAttributes attr{};
-    CUDA_CHECK(cudaFuncGetAttributes(&attr, fn));
-    out.emplace_back(name, static_cast<int64_t>(attr.numRegs),
-                     static_cast<int64_t>(attr.sharedSizeBytes),
-                     static_cast<int64_t>(attr.localSizeBytes));
-  };
-  add("q8_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeQ8_0, 1, 0, 4>);
-  add("q8_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeQ8_0, 0, 1, 4>);
-  add("q8_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 16, 1, 0, 6>);
-  add("q8_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 16, 0, 1, 6>);
-  add("q8_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 32, 1, 0, 5>);
-  add("q8_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 32, 0, 1, 5>);
-  add("q8_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 64, 1, 0, 4>);
-  add("q8_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ8_0, 64, 0, 1, 4>);
-  add("q6_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeQ6_K, 1, 0, 4>);
-  add("q6_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeQ6_K, 0, 1, 4>);
-  add("q6_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 16, 1, 0, 6>);
-  add("q6_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 16, 0, 1, 6>);
-  add("q6_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 32, 1, 0, 5>);
-  add("q6_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 32, 0, 1, 5>);
-  add("q6_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 64, 1, 0, 4>);
-  add("q6_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeQ6_K, 64, 0, 1, 4>);
-  add("vq8_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, 1, 0, 4>);
-  add("vq8_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, 0, 1, 4>);
-  add("vq8_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 16, 1, 0, 6>);
-  add("vq8_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 16, 0, 1, 6>);
-  add("vq8_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 32, 1, 0, 5>);
-  add("vq8_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 32, 0, 1, 5>);
-  add("vq8_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 64, 1, 0, 4>);
-  add("vq8_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ8_G64, 64, 0, 1, 4>);
-  add("vq6_bm8_w13",  (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, 1, 0, 4>);
-  add("vq6_bm8_w2",   (const void*)k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, 0, 1, 4>);
-  add("vq6_bm16_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 16, 1, 0, 6>);
-  add("vq6_bm16_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 16, 0, 1, 6>);
-  add("vq6_bm32_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 32, 1, 0, 5>);
-  add("vq6_bm32_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 32, 0, 1, 5>);
-  add("vq6_bm64_w13", (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 64, 1, 0, 4>);
-  add("vq6_bm64_w2",  (const void*)k_q4s_gguf_hmma_bn64<kQTypeVQ6_G64, 64, 0, 1, 4>);
-  add("dequant_q8",  (const void*)k_dequant_q8_0_tiled);
-  add("dequant_q6",  (const void*)k_dequant_q6_k_tiled);
-  add("dequant_vq8", (const void*)k_dequant_vq8_g64_tiled);
-  add("dequant_vq6", (const void*)k_dequant_vq6_g64_tiled);
-  add("combine",     (const void*)k_combine_from_sorted);
-  return out;
+  route_from_ids_impl(
+      std::move(ids), std::move(perm), std::move(gids), std::move(goff),
+      std::move(scratch_counts), std::move(scratch_base), std::move(scratch_rank), E_local);
 }
 
 // Main Q4S EP=4 GGUF prefill/batch MoE runner.
@@ -2562,12 +2021,8 @@ void q4s_ep4_gguf_prefill_moe_forward(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("q4s_gguf_dequant_expert", &q4s_gguf_dequant_expert,
-        "Bit-exact Volta sm_70 split-plane GGUF (Q8_0 / Q6_K) -> FP16 [N, K] dequantization");
   m.def("q4s_gguf_route_from_ids", &q4s_gguf_route_from_ids,
         "Fast CUDA EP=4 routing (ids -> perm, gids, goff) for prefill MoE");
-  m.def("q4s_ep4_gguf_prefill_kernel_info", &q4s_ep4_gguf_prefill_kernel_info,
-        "Return [(name, numRegs, staticSmem, localBytes), ...] for all GGUF prefill kernels");
   m.def("q4s_ep4_gguf_prefill_moe_forward", &q4s_ep4_gguf_prefill_moe_forward,
         "Native Volta sm_70 HMMA.884 GGUF (Q8_0 / Q6_K) EP=4 prefill/batch MoE + fused combine");
 }

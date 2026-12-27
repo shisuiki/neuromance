@@ -11,7 +11,7 @@
 //       B <= 2: k_screen_pc (4-bit plane popcount, ~18 us)
 //       B >= 3: k_screen_mma (Volta HMMA.884 +-1 FP16 Tensor Cores, ~24 us for B=8!)
 //   - Merge + exact W4-g32 rerank: k_merge_rerank_w4 (top-64 exact W4 dot -> pairs [B, 2] fp32)
-//   - Also provides exact `w4_lm_head_top1`, `w4_lm_head_logits`, and GPU `prepack_lm_head_w4`.
+//   - Also provides exact `w4_lm_head_top1` and GPU `prepack_lm_head_w4`.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -716,30 +716,6 @@ k_w4_lm_head_top1_reduce(
   }
 }
 
-// Exact W4-g32 LM-Head Logits [B, V_valid] FP32 (for probabilistic T > 0 drafting)
-__global__ void __launch_bounds__(256, 4)
-k_w4_lm_head_logits(
-    const __half* __restrict__ x,          // [B, 2048] fp16
-    const uint32_t* __restrict__ packed,   // [V, 8, 32] int32
-    const __half* __restrict__ scales,     // [V, 64] fp16
-    float* __restrict__ logits,            // [B, V] fp32
-    int v_valid) {
-  __shared__ __align__(16) __half s_x[HD];
-  const int b = blockIdx.y;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-
-  reinterpret_cast<uint4*>(s_x)[tid] = reinterpret_cast<const uint4*>(x + (size_t)b * HD)[tid];
-  __syncthreads();
-
-  const int n = blockIdx.x * 8 + warp;
-  if (n >= v_valid) return;
-  const __half2 c1032 = __floats2half2_rn(1032.f, 1032.f);
-  const float acc = w4_row_dot_2048(s_x, packed, scales, n, lane, c1032);
-  if (lane == 0) logits[(size_t)b * v_valid + n] = acc;
-}
-
 // Fast GPU prepack of FP16 LM-head [N, 2048] -> packed [N, 8, 32] int32 + scales [N, 64] fp16
 __global__ void __launch_bounds__(256)
 k_prepack_lm_head_w4(
@@ -906,26 +882,6 @@ void w4_lm_head_top1(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
-void w4_lm_head_logits(
-    torch::Tensor x,         // [B, 2048] fp16
-    torch::Tensor w4_packed, // [V_valid, 8, 32] int32
-    torch::Tensor w4_scales, // [V_valid, 64] fp16
-    torch::Tensor logits) {  // [B, V_valid] fp32
-  const int B = (int)x.size(0);
-  const int v_valid = (int)w4_packed.size(0);
-  if (B <= 0 || v_valid <= 0) return;
-  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous() && x.size(1) == HD);
-  TORCH_CHECK(logits.size(0) == B && logits.size(1) == v_valid && logits.dtype() == torch::kFloat && logits.is_contiguous());
-  const at::cuda::CUDAGuard guard(x.device());
-  dim3 grid((unsigned)((v_valid + 7) / 8), (unsigned)B);
-  k_w4_lm_head_logits<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
-      reinterpret_cast<const uint32_t*>(w4_packed.data_ptr<int32_t>()),
-      reinterpret_cast<const __half*>(w4_scales.data_ptr<at::Half>()),
-      logits.data_ptr<float>(), v_valid);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prepack_lm_head_w4", &prepack_lm_head_w4,
         "GPU prepack FP16 lm_head [N, 2048] -> W4-g32 packed [N, 8, 32] + scales [N, 64]");
@@ -937,5 +893,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("w4_packed"), py::arg("w4_scales"),
         py::arg("ws_v"), py::arg("ws_i"), py::arg("pairs"),
         py::arg("v_valid"), py::arg("id_base"), py::arg("n_ctas") = 80);
-  m.def("w4_lm_head_logits", &w4_lm_head_logits);
 }

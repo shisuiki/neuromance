@@ -319,89 +319,10 @@ k_rmsnorm_res(
 }
 
 // ============================================================================
-// 4. Stage B: Fused Q/R/K L2-Clip + V Unit-RMSNorm (+ optional tau on L1)
+// 4. Stage B: Fused Q/R/K L2-Clip + V Unit-RMSNorm + r @ rel_proj (+ optional tau on L1)
 // ============================================================================
 // qrgkv row layout (stride = qrgkv_stride):
 //   [q: 0..767 | r: 768..863 | gate: 864..1631 | k: 1632..1887 | v: 1888..2143]
-__global__ void __launch_bounds__(256)
-k_stage_b_qkrv_prep(
-    const __half* __restrict__ qrgkv,
-    const int32_t* __restrict__ anchor_pos,
-    const __half* __restrict__ q_scale,   // [6, 128]
-    const __half* __restrict__ r_scale,   // [6, 16]
-    __half* __restrict__ q_out,           // [N8, 6, 128]
-    __half* __restrict__ r_out,           // [N8, 6, 16]
-    __half* __restrict__ k_blk_out,       // [B, 8, 2, 128]
-    __half* __restrict__ v_blk_out,       // [B, 8, 2, 128]
-    int qrgkv_stride,
-    bool apply_tau,
-    float eps) {
-  const int tok = blockIdx.x;
-  const int b = tok / BLK;
-  const int slot = tok - b * BLK;
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const __half* row = qrgkv + (size_t)tok * qrgkv_stride;
-  const float tau = apply_tau ? compute_tau(anchor_pos[b] + slot) : 1.0f;
-
-  if (warp < HQ_L) {
-    const int h = warp;
-    const __half* qp = row + h * HD;
-    const __half* qsp = q_scale + h * HD;
-    float qv[4];
-    float sq = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      const int d = lane * 4 + u;
-      qv[u] = __half2float(qp[d]) * __half2float(qsp[d]);
-      sq += qv[u] * qv[u];
-    }
-    const float qnorm = sqrtf(warp_sum(sq) + eps);
-    const float qfac = ((qnorm > Q_CLIP) ? (Q_CLIP / qnorm) : 1.0f) * tau;
-    __half* qd = q_out + ((size_t)tok * HQ_L + h) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) qd[lane * 4 + u] = __float2half_rn(qv[u] * qfac);
-
-    float rv = 0.f;
-    if (lane < D_REL) {
-      rv = __half2float(row[768 + h * D_REL + lane]) * __half2float(r_scale[h * D_REL + lane]);
-    }
-    const float rnorm = sqrtf(warp_sum(rv * rv) + eps);
-    const float rfac = ((rnorm > R_CLIP) ? (R_CLIP / rnorm) : 1.0f) * tau;
-    if (lane < D_REL) {
-      r_out[((size_t)tok * HQ_L + h) * D_REL + lane] = __float2half_rn(rv * rfac);
-    }
-  } else {
-    const int hkv = warp - HQ_L;
-    const __half* kp = row + 1632 + hkv * HD;
-    float kv[4];
-    float sk = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      kv[u] = __half2float(kp[lane * 4 + u]);
-      sk += kv[u] * kv[u];
-    }
-    const float knorm = sqrtf(warp_sum(sk) + eps);
-    const float kfac = (knorm > Q_CLIP) ? (Q_CLIP / knorm) : 1.0f;
-    __half* kd = k_blk_out + (((size_t)b * BLK + slot) * HKV_L + hkv) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) kd[lane * 4 + u] = __float2half_rn(kv[u] * kfac);
-
-    const __half* vp = row + 1888 + hkv * HD;
-    float vv[4];
-    float sv = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      vv[u] = __half2float(vp[lane * 4 + u]);
-      sv += vv[u] * vv[u];
-    }
-    const float vinv = rsqrtf(warp_sum(sv) * (1.0f / HD) + eps);
-    __half* vd = v_blk_out + (((size_t)b * BLK + slot) * HKV_L + hkv) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) vd[lane * 4 + u] = __float2half_rn(vv[u] * vinv);
-  }
-}
-
 // Fused Stage B Q/R/K/V prep + r @ rel_proj ([16, 1024]) in-register (kills 3 cuBLAS launches!)
 __global__ void __launch_bounds__(256)
 k_stage_b_qkrv_prep_rel(
@@ -1285,33 +1206,6 @@ k_stage_b_merge_gate_sink(
 // ============================================================================
 // 8. Stage C: AttentiveCorrection Kernels (Standard RMSNorm, L2-Clip, Combine)
 // ============================================================================
-__global__ void __launch_bounds__(256)
-k_stage_c_prep(
-    const __half* __restrict__ h_bb,         // [B*8, 2304]
-    const __half* __restrict__ e_prev,       // [B, 2304]
-    const __half* __restrict__ hidden_norm,  // [2304]
-    const __half* __restrict__ embed_norm,   // [2304]
-    __half* __restrict__ inp_c,              // [B, 4608]
-    int slot,
-    float eps) {
-  const int b = blockIdx.x;
-  const int which = blockIdx.y;  // 0 = hidden_norm, 1 = embed_norm
-  const int tid = threadIdx.x;
-  const __half* src = (which == 0) ? (h_bb + (size_t)(b * BLK + slot) * H_DIM) : (e_prev + (size_t)b * H_DIM);
-  const __half* w = (which == 0) ? hidden_norm : embed_norm;
-  __half* dst = inp_c + (size_t)b * (2 * H_DIM) + (size_t)which * H_DIM;
-
-  float ss = 0.f;
-  for (int i = tid; i < H_DIM; i += 256) {
-    const float v = __half2float(src[i]);
-    ss += v * v;
-  }
-  const float inv = rsqrtf(block_sum_256(ss) * (1.0f / H_DIM) + eps);
-  for (int i = tid; i < H_DIM; i += 256) {
-    dst[i] = __float2half_rn(__half2float(src[i]) * inv * __half2float(w[i]));
-  }
-}
-
 // Hoisted Stage C init (1 launch):
 //   blockIdx.y == 0: e0[b] -> e_norm_c[b] AND inp0_c[b, H_DIM : 2*H_DIM]
 //   blockIdx.y == 1: h_bb[b*8 + 0] -> inp0_c[b, 0 : H_DIM]
@@ -1428,94 +1322,6 @@ k_stage_c_slot0_kv(
 
 // mega_c row layout (stride = mega_stride):
 //   [gate: 0..575 | up: 576..1151 | q: 1152..1919 | r: 1920..2015 | k_blk: 2016..2271 | v_blk: 2272..2527]
-__global__ void __launch_bounds__(256)
-k_stage_c_qkrv_silu(
-    const __half* __restrict__ mega_c,
-    const __half* __restrict__ q_scale,   // [6, 128]
-    const __half* __restrict__ r_scale,   // [6, 16]
-    __half* __restrict__ mid_c,           // [B, 576]
-    __half* __restrict__ q_c,             // [B, 6, 128]
-    __half* __restrict__ r_c,             // [B, 6, 16]
-    __half* __restrict__ blk_k_c,         // [B, 8, 2, 128]
-    __half* __restrict__ blk_v_c,         // [B, 8, 2, 128]
-    int mega_stride,
-    int mid_stride,
-    int slot,
-    float eps) {
-  const int b = blockIdx.x;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const __half* row = mega_c + (size_t)b * mega_stride;
-
-  // All 256 threads compute SwiGLU for 576 elements first!
-  __half* mp = mid_c + (size_t)b * mid_stride;
-  for (int i = tid; i < 576; i += 256) {
-    const float g = __half2float(row[i]);
-    const float u = __half2float(row[576 + i]);
-    mp[i] = __float2half_rn(silu_f32(g) * u);
-  }
-
-  // Warps 0..5: Q & R clip (SWA local -> tau = 1.0)
-  if (warp < HQ_L) {
-    const int h = warp;
-    const __half* qp = row + 1152 + h * HD;
-    const __half* qsp = q_scale + h * HD;
-    float qv[4];
-    float sq = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      const int d = lane * 4 + u;
-      qv[u] = __half2float(qp[d]) * __half2float(qsp[d]);
-      sq += qv[u] * qv[u];
-    }
-    const float qnorm = sqrtf(warp_sum(sq) + eps);
-    const float qfac = (qnorm > Q_CLIP) ? (Q_CLIP / qnorm) : 1.0f;
-    __half* qd = q_c + ((size_t)b * HQ_L + h) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) qd[lane * 4 + u] = __float2half_rn(qv[u] * qfac);
-
-    float rv = 0.f;
-    if (lane < D_REL) {
-      rv = __half2float(row[1920 + h * D_REL + lane]) * __half2float(r_scale[h * D_REL + lane]);
-    }
-    const float rnorm = sqrtf(warp_sum(rv * rv) + eps);
-    const float rfac = (rnorm > R_CLIP) ? (R_CLIP / rnorm) : 1.0f;
-    if (lane < D_REL) {
-      r_c[((size_t)b * HQ_L + h) * D_REL + lane] = __float2half_rn(rv * rfac);
-    }
-  } else {
-    // Warps 6..7: K_blk & V_blk into slot
-    const int hkv = warp - HQ_L;
-    const __half* kp = row + 2016 + hkv * HD;
-    float kv[4];
-    float sk = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      kv[u] = __half2float(kp[lane * 4 + u]);
-      sk += kv[u] * kv[u];
-    }
-    const float knorm = sqrtf(warp_sum(sk) + eps);
-    const float kfac = (knorm > Q_CLIP) ? (Q_CLIP / knorm) : 1.0f;
-    __half* kd = blk_k_c + (((size_t)b * BLK + slot) * HKV_L + hkv) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) kd[lane * 4 + u] = __float2half_rn(kv[u] * kfac);
-
-    const __half* vp = row + 2272 + hkv * HD;
-    float vv[4];
-    float sv = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      vv[u] = __half2float(vp[lane * 4 + u]);
-      sv += vv[u] * vv[u];
-    }
-    const float vinv = rsqrtf(warp_sum(sv) * (1.0f / HD) + eps);
-    __half* vd = blk_v_c + (((size_t)b * BLK + slot) * HKV_L + hkv) * HD;
-#pragma unroll
-    for (int u = 0; u < 4; u++) vd[lane * 4 + u] = __float2half_rn(vv[u] * vinv);
-  }
-}
-
 // Fused Stage C SwiGLU + Q/R/K/V prep + r @ hc_rel_proj ([16, 1024]) in-register (kills 7 cuBLAS launches!)
 __global__ void __launch_bounds__(256)
 k_stage_c_qkrv_silu_rel(
@@ -2345,29 +2151,6 @@ void rmsnorm_res(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
-void stage_b_qkrv_prep(
-    torch::Tensor qrgkv, torch::Tensor anchor_pos,
-    torch::Tensor q_scale, torch::Tensor r_scale,
-    torch::Tensor q_out, torch::Tensor r_out,
-    torch::Tensor k_blk_out, torch::Tensor v_blk_out,
-    bool apply_tau, double eps) {
-  const int N8 = (int)qrgkv.size(0);
-  if (N8 <= 0) return;
-  const at::cuda::CUDAGuard guard(qrgkv.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
-  k_stage_b_qkrv_prep<<<N8, 256, 0, stream>>>(
-      reinterpret_cast<const __half*>(qrgkv.data_ptr<at::Half>()),
-      anchor_pos.data_ptr<int32_t>(),
-      reinterpret_cast<const __half*>(q_scale.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(r_scale.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(r_out.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(k_blk_out.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(v_blk_out.data_ptr<at::Half>()),
-      (int)qrgkv.stride(0), apply_tau, (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
-}
-
 void dfly2_ctx_attn_forward(
     torch::Tensor q,
     torch::Tensor key_cache,
@@ -2489,25 +2272,6 @@ void stage_b_merge_gate_sink(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
-void stage_c_prep(
-    torch::Tensor h_bb, torch::Tensor e_prev,
-    torch::Tensor hidden_norm, torch::Tensor embed_norm,
-    torch::Tensor inp_c, int64_t slot, double eps) {
-  const int B = (int)e_prev.size(0);
-  if (B <= 0) return;
-  const at::cuda::CUDAGuard guard(h_bb.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
-  dim3 grid(B, 2);
-  k_stage_c_prep<<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const __half*>(h_bb.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(e_prev.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(hidden_norm.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(embed_norm.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(inp_c.data_ptr<at::Half>()),
-      (int)slot, (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
-}
-
 void stage_c_slot0_kv(
     torch::Tensor kv0, torch::Tensor blk_k_c, torch::Tensor blk_v_c, double eps) {
   const int B = (int)kv0.size(0);
@@ -2519,27 +2283,6 @@ void stage_c_slot0_kv(
       reinterpret_cast<__half*>(blk_k_c.data_ptr<at::Half>()),
       reinterpret_cast<__half*>(blk_v_c.data_ptr<at::Half>()),
       (int)kv0.stride(0), (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
-}
-
-void stage_c_qkrv_silu(
-    torch::Tensor mega_c, torch::Tensor q_scale, torch::Tensor r_scale,
-    torch::Tensor mid_c, torch::Tensor q_c, torch::Tensor r_c,
-    torch::Tensor blk_k_c, torch::Tensor blk_v_c, int64_t slot, double eps) {
-  const int B = (int)mega_c.size(0);
-  if (B <= 0) return;
-  const at::cuda::CUDAGuard guard(mega_c.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
-  k_stage_c_qkrv_silu<<<B, 256, 0, stream>>>(
-      reinterpret_cast<const __half*>(mega_c.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(q_scale.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(r_scale.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(mid_c.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(q_c.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(r_c.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(blk_k_c.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(blk_v_c.data_ptr<at::Half>()),
-      (int)mega_c.stride(0), (int)mid_c.stride(0), (int)slot, (float)eps);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
@@ -2825,15 +2568,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_a_prep", &stage_a_prep);
   m.def("stage_a_fuse_norm", &stage_a_fuse_norm);
   m.def("rmsnorm_res", &rmsnorm_res);
-  m.def("stage_b_qkrv_prep", &stage_b_qkrv_prep);
   m.def("stage_b_qkrv_prep_rel", &stage_b_qkrv_prep_rel);
   m.def("dfly2_ctx_attn_forward", &dfly2_ctx_attn_forward);
   m.def("stage_b_merge_gate_sink", &stage_b_merge_gate_sink);
-  m.def("stage_c_prep", &stage_c_prep);
   m.def("stage_c_prep_init", &stage_c_prep_init);
   m.def("stage_c_norm_e", &stage_c_norm_e);
   m.def("stage_c_slot0_kv", &stage_c_slot0_kv);
-  m.def("stage_c_qkrv_silu", &stage_c_qkrv_silu);
   m.def("stage_c_qkrv_silu_rel", &stage_c_qkrv_silu_rel);
   m.def("stage_c_combine", &stage_c_combine);
   m.def("add_slot_residual", &add_slot_residual);

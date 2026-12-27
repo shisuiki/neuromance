@@ -8,53 +8,27 @@ KV tile, separate paged FP16 / FP8 E4M3FN KV caches, on-the-fly Tensor-Core rela
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import pathlib
 from typing import Any
 
 import torch
 
 from vllm.triton_utils import tl, triton
 
+from ._cuda_loader import load_ext
 from .norm import _l2_clip
 
 _EXT: Any = None
 _VARIANT = int(os.environ.get("INKLING_PF_WMMA_VARIANT", "0"))
 
 
-def _ext_dir() -> pathlib.Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = pathlib.Path(env_dir)
-    else:
-        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def load_attn_rel_pf_wmma_ext(verbose: bool = False) -> Any:
     """Build (if needed) and import `inkling_attn_rel_pf_wmma` from `csrc/attn_rel_pf_wmma.cu`."""
     global _EXT
-    if _EXT is not None:
-        return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_pf_wmma.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_attn_rel_pf_wmma",
-        sources=[csrc_path],
-        build_dir=_ext_dir() / "attn_rel_pf_wmma",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
-        verbose=verbose,
-    )
+    if _EXT is None:
+        _EXT = load_ext(
+            "inkling_attn_rel_pf_wmma", "attn_rel_pf_wmma.cu", "attn_rel_pf_wmma", verbose=verbose
+        )
     return _EXT
 
 

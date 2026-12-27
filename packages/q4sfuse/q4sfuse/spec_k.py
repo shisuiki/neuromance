@@ -14,15 +14,11 @@ Target verification remains 100% exact across every k.
 
 from __future__ import annotations
 
-import logging
 import os
 
-try:
-    from vllm.logger import init_logger
+from ._utils import get_logger
 
-    log = init_logger("vllm.q4sfuse.spec_k")
-except Exception:
-    log = logging.getLogger("q4sfuse.spec_k")
+log = get_logger("spec_k")
 
 
 def config() -> list[tuple[int, int]] | None:
@@ -252,6 +248,105 @@ def _patch_greedy() -> None:
     GV._q4s_spec_k = True
 
 
+def _add_1cat_full_decode_descs(mgr, CU, mode, q: int, reqs: list[int]) -> int:
+    descs = mgr._capture_descs.setdefault(mode, [])
+    have = {
+        d.num_tokens
+        for d in descs
+        if d.uniform_token_count == q and getattr(d, "attention_context_bucket", None) is None
+    }
+    new = [
+        CU.BatchExecutionDescriptor(cg_mode=mode, num_tokens=q * b, num_reqs=b, uniform_token_count=q)
+        for b in reqs
+        if q * b not in have
+    ]
+    if not new:
+        return 0
+    top = max(d.num_tokens for d in new)
+    if len(mgr._candidates) <= top:
+        mgr._candidates.extend([] for _ in range(top + 1 - len(mgr._candidates)))
+    sizes = sorted(have | {d.num_tokens for d in new})
+    for d in new:
+        lo = max([t for t in sizes if t < d.num_tokens], default=0)
+        for i in range(lo + 1, d.num_tokens + 1):
+            mgr._candidates[i] = [d] + [
+                c
+                for c in mgr._candidates[i]
+                if not (c.uniform_token_count == q and c.num_tokens > d.num_tokens)
+            ]
+    descs.extend(new)
+    descs.sort(key=lambda d: d.num_tokens, reverse=True)
+    return len(new)
+
+
+def _build_v035_tier_bounds(mgr, rng: list[tuple[int, int, int]]) -> dict[int, tuple[int, int]]:
+    tier_bounds: dict[int, tuple[int, int]] = {}
+    for k, lo, hi in rng:
+        q = k + 1
+        if 1 <= q <= mgr.decode_query_len:
+            hi_c = min(hi, mgr.max_num_reqs)
+            # Keep low-B transition graphs (down to B=1) for tiers starting at B <= 6.
+            lo_c = 1 if lo <= 6 else lo
+            prev = tier_bounds.get(q)
+            tier_bounds[q] = (min(prev[0], lo_c), max(prev[1], hi_c)) if prev is not None else (lo_c, hi_c)
+    if tier_bounds:
+        # Always preserve q=1 (draft-free / first step post-prefill) FULL graphs.
+        tier_bounds.setdefault(1, (1, min(mgr.max_num_reqs, 16)))
+    return tier_bounds
+
+
+def _prune_v035_decode_graphs(
+    mgr, rng: list[tuple[int, int, int]], tier_bounds: dict[int, tuple[int, int]]
+) -> None:
+    decode_mode = mgr.cudagraph_mode.decode_mode() if mgr.cudagraph_mode else None
+    if decode_mode is None or decode_mode not in mgr._capture_descs:
+        return
+    before_cnt = len(mgr._capture_descs[decode_mode])
+    kept_descs = []
+    surviving_groups: dict[tuple[int, int, int], list] = {}
+    dropped_groups: dict[tuple[int, int, int], list] = {}
+    q1_keep = {1, 2, 4, 8, 16, min(mgr.max_num_reqs, 16)}
+    no_zero_k = all(k != 0 for k, _, _ in rng)
+
+    for d in mgr._capture_descs[decode_mode]:
+        q = d.uniform_token_count
+        if q is not None and q in tier_bounds and d.num_reqs is not None:
+            lo, hi = tier_bounds[q]
+            gkey = (q, d.num_active_loras, d.num_ubatches)
+            keep = lo <= d.num_reqs <= hi and (q != 1 or not no_zero_k or d.num_reqs in q1_keep)
+            if keep:
+                kept_descs.append(d)
+                surviving_groups.setdefault(gkey, []).append(d)
+            else:
+                dropped_groups.setdefault(gkey, []).append(d)
+        else:
+            kept_descs.append(d)
+
+    for gkey, dlist in dropped_groups.items():
+        if gkey not in surviving_groups and dlist:
+            best = max(dlist, key=lambda d: d.num_reqs or 0)
+            kept_descs.append(best)
+            surviving_groups[gkey] = [best]
+
+    kept_descs.sort(key=lambda d: d.num_tokens, reverse=True)
+    mgr._capture_descs[decode_mode] = kept_descs
+    if hasattr(mgr, "_decode_descs"):
+        for gkey, group in surviving_groups.items():
+            table = []
+            for desc in sorted(group, key=lambda d: d.num_tokens):
+                assert desc.num_reqs is not None
+                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+            mgr._decode_descs[gkey] = table
+    log.info(
+        "q4sfuse.spec_k: %s pruned v0.35 %s decode graphs %d -> %d (tiers=%s)",
+        type(mgr).__name__,
+        decode_mode.name,
+        before_cnt,
+        len(kept_descs),
+        {q: f"{lo}..{hi}" for q, (lo, hi) in sorted(tier_bounds.items())},
+    )
+
+
 def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu import cudagraph_utils as CU
@@ -260,123 +355,21 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
         return
     orig = CU.CudaGraphManager._init_candidates
 
-    def add(self, mode, q: int, reqs: list[int]) -> int:
-        descs = self._capture_descs.setdefault(mode, [])
-        have = {
-            d.num_tokens
-            for d in descs
-            if d.uniform_token_count == q and getattr(d, "attention_context_bucket", None) is None
-        }
-        new = [
-            CU.BatchExecutionDescriptor(
-                cg_mode=mode,
-                num_tokens=q * b,
-                num_reqs=b,
-                uniform_token_count=q,
-            )
-            for b in reqs
-            if q * b not in have
-        ]
-        if not new:
-            return 0
-        top = max(d.num_tokens for d in new)
-        if len(self._candidates) <= top:
-            self._candidates.extend([] for _ in range(top + 1 - len(self._candidates)))
-        sizes = sorted(have | {d.num_tokens for d in new})
-        for d in new:
-            lo = max([t for t in sizes if t < d.num_tokens], default=0)
-            for i in range(lo + 1, d.num_tokens + 1):
-                self._candidates[i] = [d] + [
-                    c
-                    for c in self._candidates[i]
-                    if not (c.uniform_token_count == q and c.num_tokens > d.num_tokens)
-                ]
-        descs.extend(new)
-        descs.sort(key=lambda d: d.num_tokens, reverse=True)
-        return len(new)
-
     def _init_candidates(self) -> None:
         sc = self.vllm_config.speculative_config
         is_spec = sc is not None and sc.method == "mtp"
         K = int(sc.num_speculative_tokens) if is_spec else 0
         rng = ranges(cfg, K, self.max_num_reqs) if is_spec else []
-        verifier = (
-            is_spec
-            and isinstance(self, CU.ModelCudaGraphManager)
-            and self.decode_query_len == K + 1
-        )
-        # Vendored vLLM 0.35+ uses decode_max_reqs: dict[int, int] (query_len -> max_reqs),
-        # natively generating uniform decode CUDA graphs for every query_len in the dict.
+        verifier = is_spec and isinstance(self, CU.ModelCudaGraphManager) and self.decode_query_len == K + 1
+
+        # Vendored vLLM 0.35+ uses decode_max_reqs: dict[int, int] (query_len -> max_reqs).
         if hasattr(self, "decode_max_reqs"):
-            tier_bounds: dict[int, tuple[int, int]] = {}
-            if verifier:
-                for k, lo, hi in rng:
-                    q = k + 1
-                    if 1 <= q <= self.decode_query_len:
-                        hi_c = min(hi, self.max_num_reqs)
-                        # Keep low-B transition graphs (down to B=1) for tiers starting at
-                        # B <= 6 so draining batches carrying prior-step drafts never miss
-                        # FULL CUDA graphs or over-pad.
-                        lo_c = 1 if lo <= 6 else lo
-                        if q in tier_bounds:
-                            prev_lo, prev_hi = tier_bounds[q]
-                            tier_bounds[q] = (min(prev_lo, lo_c), max(prev_hi, hi_c))
-                        else:
-                            tier_bounds[q] = (lo_c, hi_c)
-                if tier_bounds:
-                    # Always preserve q=1 (draft-free / first step post-prefill) FULL graphs.
-                    tier_bounds.setdefault(1, (1, min(self.max_num_reqs, 16)))
-                    self.decode_max_reqs = {
-                        q: hi for q, (_, hi) in sorted(tier_bounds.items())
-                    }
+            tier_bounds = _build_v035_tier_bounds(self, rng) if verifier else {}
+            if tier_bounds:
+                self.decode_max_reqs = {q: hi for q, (_, hi) in sorted(tier_bounds.items())}
             orig(self)
             if verifier and tier_bounds:
-                decode_mode = self.cudagraph_mode.decode_mode() if self.cudagraph_mode else None
-                if decode_mode is not None and decode_mode in self._capture_descs:
-                    before_cnt = len(self._capture_descs[decode_mode])
-                    kept_descs = []
-                    # Track surviving uniform decode descs per (q, loras, ubatches)
-                    surviving_groups: dict[tuple[int, int, int], list] = {}
-                    dropped_groups: dict[tuple[int, int, int], list] = {}
-                    q1_keep = {1, 2, 4, 8, 16, min(self.max_num_reqs, 16)}
-                    for d in self._capture_descs[decode_mode]:
-                        q = d.uniform_token_count
-                        if q is not None and q in tier_bounds and d.num_reqs is not None:
-                            lo, hi = tier_bounds[q]
-                            gkey = (q, d.num_active_loras, d.num_ubatches)
-                            keep = lo <= d.num_reqs <= hi
-                            if q == 1 and all(k != 0 for k, _, _ in rng):
-                                keep = keep and d.num_reqs in q1_keep
-                            if keep:
-                                kept_descs.append(d)
-                                surviving_groups.setdefault(gkey, []).append(d)
-                            else:
-                                dropped_groups.setdefault(gkey, []).append(d)
-                        else:
-                            kept_descs.append(d)
-                    # Guarantee every tier group keeps at least one descriptor.
-                    for gkey, dlist in dropped_groups.items():
-                        if gkey not in surviving_groups and dlist:
-                            best = max(dlist, key=lambda d: d.num_reqs or 0)
-                            kept_descs.append(best)
-                            surviving_groups[gkey] = [best]
-                    kept_descs.sort(key=lambda d: d.num_tokens, reverse=True)
-                    self._capture_descs[decode_mode] = kept_descs
-                    if hasattr(self, "_decode_descs"):
-                        for gkey, group in surviving_groups.items():
-                            table = []
-                            for desc in sorted(group, key=lambda d: d.num_tokens):
-                                assert desc.num_reqs is not None
-                                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
-                            self._decode_descs[gkey] = table
-                    log.info(
-                        "q4sfuse.spec_k: %s pruned v0.35 %s decode graphs %d -> %d (tiers=%s)",
-                        type(self).__name__,
-                        decode_mode.name,
-                        before_cnt,
-                        len(kept_descs),
-                        {q: f"{lo}..{hi}" for q, (lo, hi) in sorted(tier_bounds.items())},
-                    )
+                _prune_v035_decode_graphs(self, rng, tier_bounds)
             return
 
         if verifier and hasattr(self, "decode_query_lens"):
@@ -393,16 +386,12 @@ def _patch_graphs(cfg: list[tuple[int, int]]) -> None:
         ):
             return
         for k, lo, hi in rng:
-            n = add(self, mode, k + 1, capture_counts(lo, hi))
+            counts = capture_counts(lo, hi)
+            n = _add_1cat_full_decode_descs(self, CU, mode, k + 1, counts)
             if n:
                 log.info(
                     "q4sfuse.spec_k: %s adds %d FULL %d-token decode graphs (%d..%d reqs, buckets=%s)",
-                    type(self).__name__,
-                    n,
-                    k + 1,
-                    lo,
-                    hi,
-                    capture_counts(lo, hi),
+                    type(self).__name__, n, k + 1, lo, hi, counts,
                 )
 
     CU.CudaGraphManager._init_candidates = _init_candidates

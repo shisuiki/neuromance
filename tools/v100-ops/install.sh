@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Honeycomb V100 hardware tuning, warm-VRAM idle governor, and 2-tier
+# Install NEUROMANCE V100/RTX-4090 hardware tuning, warm-VRAM idle governor, and 2-tier
 # ECC-off health canary + multi-day VRAM scrub systemd units.
 #
 # Usage:
@@ -29,6 +29,7 @@ echo "== Installing helper scripts to /usr/local/sbin =="
 install -o root -g root -m 0755 "$SCRIPT_DIR/v100_power_balance.py" /usr/local/sbin/v100_power_balance.py
 install -o root -g root -m 0755 "$SCRIPT_DIR/v100_mem_scrub.py" /usr/local/sbin/v100_mem_scrub.py
 install -o root -g root -m 0755 "$SCRIPT_DIR/v100_health_guard.py" /usr/local/sbin/v100_health_guard.py
+install -o root -g root -m 0755 "$SCRIPT_DIR/gpu-tune-4090.py" /usr/local/sbin/gpu-tune-4090.py
 
 echo "== Building & installing v100-idle-governor =="
 mkdir -p /usr/local/src
@@ -50,7 +51,8 @@ for unit in \
   v100-health-canary.service \
   v100-health-canary.timer \
   v100-mem-scrub.service \
-  v100-mem-scrub.timer; do
+  v100-mem-scrub.timer \
+  rtx4090-tune.service; do
   install -o root -g root -m 0644 "$SCRIPT_DIR/systemd/$unit" "/etc/systemd/system/$unit"
 done
 
@@ -68,6 +70,10 @@ if [[ $ENABLE -eq 1 ]]; then
   systemctl enable --now v100-mem-scrub.timer
   if [[ -f /etc/systemd/system/v100-unlock.service ]]; then
     systemctl enable v100-unlock.service
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1 \
+     && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qi "RTX 4090"; then
+    systemctl enable --now rtx4090-tune.service
   fi
 fi
 

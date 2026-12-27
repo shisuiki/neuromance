@@ -64,23 +64,27 @@ from .ops.attn_rel_ts_qjl2_cuda import (
     get_ts_stage_ws,
     load_attn_rel_ts_qjl2_ext,
 )
-from .ops.dfly2_ops_cuda import (
+from .ops.dfly2_cuda import (
+    build_screen_codes,
+    dp_handles,
+    dp_ready,
     empty_f32,
+    init_tp4_dp,
     load_dfly2_ops_ext,
+    load_dfly2_screen_ext,
+    load_dfly2_w4_ext,
+    load_tp4_dp_ext,
     plan_dfly2_splits,
     preallocate_dfly2_workspace,
 )
-from .ops.dfly2_screen_cuda import build_screen_codes, load_dfly2_screen_ext
-from .ops.dfly2_w4_cuda import load_dfly2_w4_ext
-from .ops.tp4_dp_cuda import dp_handles, dp_ready, init_tp4_dp, load_tp4_dp_ext
 from .ops.dspark_markov import (
     pick_pack,
     shard_argmax,
     shard_argmax_parts,
     shard_sample_slot_parts,
+    silu_and_mul,
     unpack_tokens,
 )
-from .ops.dspark_sm70 import silu_and_mul
 from .ops.dspark_verify import greedy_verify_tokens, shard_rejection_sample
 from .ops.fp8_dense_cuda import (
     fp8_qpn8_linear,

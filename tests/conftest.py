@@ -41,7 +41,11 @@ def _is_sm70() -> bool:
         if not torch.cuda.is_available():
             return False
         major, minor = torch.cuda.get_device_capability(0)
-        return (major, minor) == (7, 0)
+        if (major, minor) == (7, 0):
+            return True
+        # Under volta-forever, V100/GV100 GPUs may report a spoofed compute capability.
+        name = torch.cuda.get_device_name(0).upper()
+        return "V100" in name or "GV100" in name
     except Exception:
         return False
 
@@ -57,7 +61,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     skip_gpu = pytest.mark.skip(reason="Requires a CUDA GPU (skipped on CPU-only host)")
     skip_sm70 = pytest.mark.skip(reason="Requires NVIDIA Volta (sm_70 / Tesla V100) GPU")
-    skip_vllm = pytest.mark.skip(reason="Requires 1Cat-vLLM installed in the active environment")
+    skip_vllm = pytest.mark.skip(reason="Requires vLLM/1Cat-vLLM installed in the active environment")
 
     for item in items:
         path_str = str(item.fspath)

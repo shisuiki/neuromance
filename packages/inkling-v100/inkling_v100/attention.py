@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inkling2 relative-bias GQA attention & 1Cat-vLLM v1.5.4 backend for Volta sm_70."""
+"""Inkling2 relative-bias GQA attention & Honeycomb / vLLM sm_70 backend for Volta sm_70."""
 
 from __future__ import annotations
 
@@ -55,7 +55,6 @@ except ImportError:
     )
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
-        KVCacheLayerConfig,
         KVQuantMode,
     )
     FullAttentionSpec = None  # type: ignore[assignment,misc]
@@ -518,6 +517,42 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         cache_dtype = vllm_config.cache_config.cache_dtype
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
 
+        self._init_global_kv_opts(is_local)
+        self.conv_state = conv_state
+        self.conv_states = (conv_state, *pass_conv_states)
+        share_kv = config.loop_share_cache or self.elr_global_kv
+        self.pass_caches = nn.ModuleList(
+            Inkling2AttentionPassCache(
+                f"{prefix}.pass{p}",
+                self.num_heads,
+                self.kv_cache_num_heads,
+                self.kv_cache_head_dim,
+                self.sliding_window if is_local else None,
+            )
+            for p in range(1, 1 if share_kv else len(self.conv_states))
+        )
+        self.num_passes = 1 + len(self.pass_caches)
+        self._register_compressed_kv_owner()
+        self.k_sconv, self.v_sconv = (
+            Inkling2ShortConv(
+                kv_size,
+                config.sconv_kernel_size,
+                conv_state,
+                stream,
+                dynamic_input_size=None if is_local else config.hidden_size,
+                num_heads=self.num_kv_heads,
+            )
+            for stream in (K_STREAM, V_STREAM)
+        )
+        self._init_cuda_attn_flags(is_local)
+        self.rel_proj_t: torch.Tensor | None = None
+        self.kv_cache = torch.tensor([])
+        forward_context = vllm_config.compilation_config.static_forward_context
+        if prefix in forward_context:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        forward_context[prefix] = self
+
+    def _init_global_kv_opts(self, is_local: bool) -> None:
         # Optional composable global-KV optimizations:
         #   - INKLING_ELR_GLOBAL_KV=1: ELR Last-Loop KV sharing on looped global layers (L11, L17)
         #   - INKLING_K8V4=1: Global K8V4 paged KV (400 B/tok, 1.28x vs FP8; optional H32 + ExactVPool)
@@ -529,35 +564,32 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self.use_k8v4 = (not is_local) and k8v4_global_enabled()
         self.use_k6v4 = (not is_local) and k6v4_global_enabled()
         self.use_ts_qjl2 = (not is_local) and ts_qjl2_global_enabled()
-        if int(self.use_k8v4) + int(self.use_k6v4) + int(self.use_ts_qjl2) > 1:
+        active_modes = [
+            name
+            for name, flag in (
+                ("INKLING_K8V4", self.use_k8v4),
+                ("INKLING_K6V4", self.use_k6v4),
+                ("INKLING_TS_QJL2", self.use_ts_qjl2),
+            )
+            if flag
+        ]
+        if len(active_modes) > 1:
             raise ValueError("INKLING_K8V4=1, INKLING_K6V4=1, and INKLING_TS_QJL2=1 are mutually exclusive")
-        if self.use_k8v4:
+        if active_modes:
+            mode_env = active_modes[0]
             if not self.fp8_kv:
-                raise ValueError("INKLING_K8V4=1 requires --kv-cache-dtype fp8")
-            if not (self.num_heads == 6 and self.num_kv_heads == 2 and self.head_dim == 128):
+                raise ValueError(f"{mode_env}=1 requires --kv-cache-dtype fp8")
+            if (self.num_heads, self.num_kv_heads, self.head_dim) != (6, 2, 128):
                 raise ValueError(
-                    f"INKLING_K8V4=1 requires TP4 Inkling2 global shape "
+                    f"{mode_env}=1 requires TP4 Inkling2 global shape "
                     f"(num_heads=6, num_kv_heads=2, head_dim=128), got "
                     f"({self.num_heads}, {self.num_kv_heads}, {self.head_dim})"
                 )
-        if self.use_k6v4:
-            if not self.fp8_kv:
-                raise ValueError("INKLING_K6V4=1 requires --kv-cache-dtype fp8")
-            if not (self.num_heads == 6 and self.num_kv_heads == 2 and self.head_dim == 128):
-                raise ValueError(
-                    f"INKLING_K6V4=1 requires TP4 Inkling2 global shape "
-                    f"(num_heads=6, num_kv_heads=2, head_dim=128), got "
-                    f"({self.num_heads}, {self.num_kv_heads}, {self.head_dim})"
-                )
-        if self.use_ts_qjl2:
-            if not self.fp8_kv:
-                raise ValueError("INKLING_TS_QJL2=1 requires --kv-cache-dtype fp8")
-            if not (self.num_heads == 6 and self.num_kv_heads == 2 and self.head_dim == 128):
-                raise ValueError(
-                    f"INKLING_TS_QJL2=1 requires TP4 Inkling2 global shape "
-                    f"(num_heads=6, num_kv_heads=2, head_dim=128), got "
-                    f"({self.num_heads}, {self.num_kv_heads}, {self.head_dim})"
-                )
+        self._compressed_kv_mode: str | None = (
+            "ts_qjl2"
+            if self.use_ts_qjl2
+            else ("k6v4" if self.use_k6v4 else ("k8v4" if self.use_k8v4 else None))
+        )
         self._k8v4_h32 = k8v4_h32_enabled() if self.use_k8v4 else False
         self._k8v4_sinks = k8v4_sinks_cfg() if self.use_k8v4 else 0
         self._k8v4_recent = k8v4_recent_cfg() if self.use_k8v4 else 0
@@ -583,83 +615,58 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self._ts_pools: dict[int, tuple] = {}
         self._ts_seeds: dict[int, tuple[int, int, int]] = {}
         self.kv_cache_num_heads = self.num_kv_heads
-        self.kv_cache_head_dim = (
-            TS_QJL2_HALF_B
-            if self.use_ts_qjl2
-            else (
-                K6V4_HALF_B
-                if self.use_k6v4
-                else (K8V4_HALF_B if self.use_k8v4 else self.head_dim)
-            )
-        )
+        self.kv_cache_head_dim = {
+            "ts_qjl2": TS_QJL2_HALF_B,
+            "k6v4": K6V4_HALF_B,
+            "k8v4": K8V4_HALF_B,
+        }.get(self._compressed_kv_mode or "", self.head_dim)
+        self._log_global_kv_opts()
 
+    def _log_global_kv_opts(self) -> None:
         global _GLOBAL_OPT_LOGGED
-        if (self.elr_global_kv or self.use_k8v4 or self.use_k6v4 or self.use_ts_qjl2) and not _GLOBAL_OPT_LOGGED:
-            _GLOBAL_OPT_LOGGED = True
-            log.info(
-                "Inkling2 global KV opts: ELR=%s | K8V4=%s (h32=%s, S=%d, W=%d) | K6V4=%s (S=%d, W=%d) | "
-                "TS_QJL2=%s (tf=%.3f, S=%d, W=%d, host=%s/%s, refine=%s, eps=%.4g, max_k=%d)",
-                self.elr_global_kv,
-                self.use_k8v4,
-                self._k8v4_h32,
-                self._k8v4_sinks,
-                self._k8v4_recent,
-                self.use_k6v4,
-                self._k6v4_sinks,
-                self._k6v4_recent,
-                self.use_ts_qjl2,
-                self._ts_top_frac,
-                self._ts_sinks,
-                self._ts_recent,
-                ts_qjl2_prec_name(self._ts_host_k_prec),
-                ts_qjl2_prec_name(self._ts_host_v_prec),
-                self._ts_refine_mode,
-                self._ts_refine_eps,
-                self._ts_refine_max_k,
-            )
-
-        self.conv_state = conv_state
-        self.conv_states = (conv_state, *pass_conv_states)
-        share_kv = config.loop_share_cache or self.elr_global_kv
-        self.pass_caches = nn.ModuleList(
-            Inkling2AttentionPassCache(
-                f"{prefix}.pass{p}",
-                self.num_heads,
-                self.kv_cache_num_heads,
-                self.kv_cache_head_dim,
-                self.sliding_window if is_local else None,
-            )
-            for p in range(1, 1 if share_kv else len(self.conv_states))
+        if not (self.elr_global_kv or self._compressed_kv_mode) or _GLOBAL_OPT_LOGGED:
+            return
+        _GLOBAL_OPT_LOGGED = True
+        log.info(
+            "Inkling2 global KV opts: ELR=%s | K8V4=%s (h32=%s, S=%d, W=%d) | K6V4=%s (S=%d, W=%d) | "
+            "TS_QJL2=%s (tf=%.3f, S=%d, W=%d, host=%s/%s, refine=%s, eps=%.4g, max_k=%d)",
+            self.elr_global_kv,
+            self.use_k8v4,
+            self._k8v4_h32,
+            self._k8v4_sinks,
+            self._k8v4_recent,
+            self.use_k6v4,
+            self._k6v4_sinks,
+            self._k6v4_recent,
+            self.use_ts_qjl2,
+            self._ts_top_frac,
+            self._ts_sinks,
+            self._ts_recent,
+            ts_qjl2_prec_name(self._ts_host_k_prec),
+            ts_qjl2_prec_name(self._ts_host_v_prec),
+            self._ts_refine_mode,
+            self._ts_refine_eps,
+            self._ts_refine_max_k,
         )
-        self.num_passes = 1 + len(self.pass_caches)
+
+    def _register_compressed_kv_owner(self) -> None:
         if self.use_k8v4:
             register_k8v4_owner(self)
             install_cow_copy_blocks_hook()
-        if self.use_k6v4:
+        elif self.use_k6v4:
             register_k6v4_owner(self)
             install_cow_copy_blocks_hook()
-        if self.use_ts_qjl2:
+        elif self.use_ts_qjl2:
             register_ts_owner(self)
-        self.k_sconv, self.v_sconv = (
-            Inkling2ShortConv(
-                kv_size,
-                config.sconv_kernel_size,
-                conv_state,
-                stream,
-                dynamic_input_size=None if is_local else config.hidden_size,
-                num_heads=self.num_kv_heads,
-            )
-            for stream in (K_STREAM, V_STREAM)
-        )
 
+    def _init_cuda_attn_flags(self, is_local: bool) -> None:
+        compressed = self._compressed_kv_mode is not None
         self._use_cuda_attn = (
             self.head_dim == 128 and os.environ.get("INKLING_USE_CUDA_ATTN", "1") != "0"
         )
         self._use_cuda_attn_dec2 = (
             self._use_cuda_attn
-            and not self.use_k8v4
-            and not self.use_k6v4
-            and not self.use_ts_qjl2
+            and not compressed
             and supports_dec2(
                 self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
             )
@@ -678,20 +685,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
         self._use_cuda_attn_pf_wmma = (
             self._use_cuda_attn_pf
-            and not self.use_k8v4
-            and not self.use_k6v4
-            and not self.use_ts_qjl2
+            and not compressed
             and os.environ.get("INKLING_USE_CUDA_ATTN_PF_WMMA", "1") != "0"
             and supports_prefill_wmma(
                 self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
             )
         )
-        self.rel_proj_t: torch.Tensor | None = None
-        self.kv_cache = torch.tensor([])
-        forward_context = vllm_config.compilation_config.static_forward_context
-        if prefix in forward_context:
-            raise ValueError(f"Duplicate layer name: {prefix}")
-        forward_context[prefix] = self
 
     def process_weights_after_loading(self) -> None:
         dev = self.qkvr.weight.device
@@ -1104,6 +1103,448 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
         return True
 
+    def _profile_attention_workspace(
+        self, q: torch.Tensor, r: torch.Tensor, num_tokens: int, pass_idx: int
+    ) -> None:
+        """Reserve transient attention workspace peak during pre-KV profiling."""
+        if self._use_cuda_attn_pf_wmma or self._compressed_kv_mode is not None:
+            _q_tmp = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            _r_tmp = torch.empty(r.shape, dtype=r.dtype, device=r.device)
+            if self.use_ts_qjl2 and pass_idx == 0:
+                _n_total_pools = max(
+                    1,
+                    sum(
+                        1 if (o.elr_global_kv or not o.pass_caches) else max(1, len(o.conv_states))
+                        for o in _TS_ACTIVE_OWNERS
+                    ),
+                )
+                _hot_floor_mb = (_n_total_pools * 512 * TS_QJL2_SUB_BYTES) / (1 << 20)
+                _extra_mb = 48.0 if self._ts_refine_mode != "off" else 0.0
+                _res_bytes = int(
+                    (max(ts_qjl2_hot_mb_cfg(), _hot_floor_mb) + 96.0 + _extra_mb) * (1 << 20)
+                )
+                _ts_res = torch.empty((_res_bytes,), dtype=torch.uint8, device=q.device)
+                del _ts_res
+            del _q_tmp, _r_tmp
+            return
+        _rel_tmp = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
+        _pf_tmp = q.new_empty((num_tokens, self.num_heads, self.head_dim), dtype=torch.float32)
+        del _rel_tmp, _pf_tmp
+
+    def _call_attention_prologue(
+        self, positions, q, r, k, v, k_dynamic, v_dynamic, tau,
+        conv_state, conv_md, md, dst_k, dst_v, dst_slots, clipped_q, rel_logits,
+    ) -> None:
+        attention_prologue(
+            q, r, k, v,
+            self.q_scale, self.r_scale, tau, self.rel_proj_shifted,
+            self.k_sconv.conv_weight, self.v_sconv.conv_weight,
+            k_dynamic, v_dynamic, conv_state.kv_cache,
+            positions, conv_md.block_table, conv_md.seq_idx,
+            conv_md.slot_mapping, conv_md.query_start,
+            dst_k, dst_v, dst_slots,
+            clipped_q, rel_logits, md.query_start_loc, md.seq_lens,
+            clip_threshold=self.qk_clip, rel_threshold=self.rel_clip, norm_eps=self.eps,
+            tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
+            num_tail_writes=conv_md.num_tail_writes,
+            ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
+            ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
+            ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
+            num_ckpt_writes=conv_md.num_ckpt_writes,
+        )
+
+    def _call_kv_conv_prologue(
+        self, positions, k, v, k_dynamic, v_dynamic,
+        conv_state, conv_md, dst_k, dst_v, dst_slots,
+    ) -> None:
+        kv_conv_prologue(
+            k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight,
+            k_dynamic, v_dynamic, conv_state.kv_cache,
+            positions, conv_md.block_table, conv_md.seq_idx,
+            conv_md.slot_mapping, conv_md.query_start,
+            dst_k, dst_v, dst_slots,
+            clip_threshold=self.qk_clip, norm_eps=self.eps,
+            tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
+            num_tail_writes=conv_md.num_tail_writes,
+            ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
+            ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
+            ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
+            num_ckpt_writes=conv_md.num_ckpt_writes,
+        )
+
+    def _run_mixed_decode_qr(
+        self, q, r, tau, conv_md, md, num_decodes: int, num_decode_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        dec_q = torch.empty((num_decode_tokens, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
+        dec_rel = q.new_empty((num_decode_tokens + 128, self.num_heads, self.rel_extent + 256))
+        qr_clip_rel_only(
+            q[:num_decode_tokens], r[:num_decode_tokens],
+            self.q_scale, self.r_scale,
+            None if tau is None else tau[:num_decode_tokens],
+            self.rel_proj_shifted, dec_q, dec_rel,
+            conv_md.seq_idx[:num_decode_tokens],
+            md.query_start_loc[: num_decodes + 1], md.seq_lens[:num_decodes],
+            clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
+        )
+        dec_actual = md.num_decode_tokens
+        max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
+        return dec_q, dec_rel, dec_actual, max_q
+
+    def _prep_prefill_qr_bounds(
+        self, q, r, tau, md, num_decodes: int, num_decode_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+        pf_q, pf_r = clip_qr(
+            q[num_decode_tokens:], r[num_decode_tokens:],
+            self.q_scale, self.r_scale,
+            None if tau is None else tau[num_decode_tokens:],
+            clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
+        )
+        nt = max(md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0), 0)
+        cu_q = md.query_start_loc[num_decodes:]
+        if num_decodes:
+            cu_q = cu_q - md.num_decode_tokens
+        return pf_q, pf_r, nt, cu_q
+
+    def _try_dec2_fastpath(
+        self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+        conv_state, conv_md, md, key_cache, value_cache,
+    ) -> bool:
+        """Fast path 1: 1-launch short-SASS fused kv_conv_prologue + decode_attention2 (C<=max_reqs, Q<=8)."""
+        if not (
+            self._use_cuda_attn_dec2
+            and self.rel_proj_t is not None
+            and conv_md.num_tail_writes == 0
+            and conv_md.num_ckpt_writes == 0
+            and md.max_query_len <= 8
+            and int(md.seq_lens.shape[0]) <= self._dec2_max_reqs
+        ):
+            return False
+        dec2_splits = plan_dec2_splits(
+            num_reqs=int(md.seq_lens.shape[0]),
+            num_kv_heads=self.num_kv_heads,
+            max_query_len=md.max_query_len,
+            is_local=self.is_local,
+        )
+        if dec2_splits <= 0 or not usable_dec2(
+            q, k, v,
+            self.k_sconv.conv_weight, self.v_sconv.conv_weight,
+            k_dynamic, v_dynamic, key_cache, value_cache, conv_state.kv_cache,
+            positions, conv_md.slot_mapping, md.slot_mapping,
+            r=r, gate=gate, sinks=sinks, rel_t=self.rel_proj_t, out=output,
+        ):
+            return False
+        rel_decode_attention2_cuda(
+            q, r, self.q_scale, self.r_scale, tau, self.rel_proj_t,
+            key_cache, value_cache, gate, sinks, output,
+            k=k, v=v,
+            k_weight=self.k_sconv.conv_weight, v_weight=self.v_sconv.conv_weight,
+            k_dynamic=k_dynamic, v_dynamic=v_dynamic,
+            conv_cache=conv_state.kv_cache, positions=positions,
+            conv_block_table=conv_md.block_table, seq_idx=conv_md.seq_idx,
+            conv_slot_mapping=conv_md.slot_mapping, query_start=conv_md.query_start,
+            kv_slot_mapping=md.slot_mapping, block_table=md.block_table,
+            seq_lens=md.seq_lens, cu_seqlens_q=md.query_start_loc,
+            max_query_len=md.max_query_len, num_actual_tokens=md.num_actual_tokens,
+            softmax_scale=self.scaling,
+            window=self.sliding_window if self.is_local else 0,
+            num_splits=dec2_splits, qk_clip=self.qk_clip,
+            rel_clip=self.rel_clip, norm_eps=self.eps,
+        )
+        return True
+
+    def _prepare_compressed_kv_mode(
+        self, mode: str, pass_idx: int, num_tokens: int, key_cache: torch.Tensor, device: torch.device
+    ) -> tuple[torch.Tensor, tuple | None, tuple[int, ...], bool]:
+        if mode == "ts_qjl2":
+            return (
+                get_ts_linear_slots(num_tokens, device),
+                ensure_ts_pool(self, pass_idx, key_cache),
+                get_ts_pass_seeds(self, pass_idx),
+                self._ts_recent > 0,
+            )
+        if mode == "k6v4":
+            pool = ensure_k6v4_exact_pool(self, pass_idx, key_cache)
+            return (
+                get_k6v4_linear_slots(num_tokens, device),
+                pool,
+                get_k6v4_pass_seeds(self, pass_idx),
+                self._k6v4_recent > 0 and pool is not None,
+            )
+        pool = ensure_k8v4_exact_pool(self, pass_idx, key_cache)
+        return (
+            get_k8v4_linear_slots(num_tokens, device),
+            pool,
+            (),
+            self._k8v4_recent > 0 and pool is not None,
+        )
+
+    def _compressed_scatter_write(
+        self, mode: str, k_scratch, v_scratch, key_cache, value_cache,
+        slot_mapping, pos64, tok_seq_lens, pool, seeds: tuple[int, ...],
+    ) -> None:
+        if mode == "ts_qjl2":
+            seed_k, seed_qjl, seed_v = seeds
+            ts_qjl2_scatter_write_cuda(
+                k_scratch[0], v_scratch[0], key_cache, value_cache, slot_mapping,
+                pool=pool, seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
+                positions=pos64, token_seq_lens=tok_seq_lens,
+                sinks=self._ts_sinks, recent=self._ts_recent,
+            )
+        elif mode == "k6v4":
+            seed_k, seed_v = seeds
+            k6v4_scatter_write_cuda(
+                k_scratch[0], v_scratch[0], key_cache, value_cache, slot_mapping,
+                seed_k=seed_k, seed_v=seed_v, positions=pos64, token_seq_lens=tok_seq_lens,
+                pool=pool, sinks=self._k6v4_sinks, recent=self._k6v4_recent,
+            )
+        else:
+            k8v4_scatter_write_cuda(
+                k_scratch[0], v_scratch[0], key_cache, value_cache, slot_mapping,
+                positions=pos64, token_seq_lens=tok_seq_lens, pool=pool,
+                sinks=self._k8v4_sinks, recent=self._k8v4_recent, use_h32=self._k8v4_h32,
+            )
+
+    def _compressed_decode_attn(
+        self, mode: str, dec_q, key_cache, value_cache, dec_rel, dec_gate, dec_sinks, dec_out,
+        block_table, cache_seqlens, cu_seqlens_q, max_query_len: int, num_actual_tokens: int,
+        decode_splits: int, pool, seeds: tuple[int, ...],
+    ) -> None:
+        common = dict(
+            block_table=block_table, cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q,
+            max_query_len=max_query_len, num_actual_tokens=num_actual_tokens,
+            softmax_scale=self.scaling, num_splits=decode_splits, pool=pool,
+        )
+        if mode == "ts_qjl2":
+            seed_k, seed_qjl, seed_v = seeds
+            rel_ts_qjl2_decode_attention_cuda(
+                dec_q, key_cache, value_cache, dec_rel, dec_gate, dec_sinks, dec_out, **common,
+                seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
+                ts_sinks=self._ts_sinks, ts_recent=self._ts_recent, top_frac=self._ts_top_frac,
+                refine_mode=self._ts_refine_mode, refine_eps=self._ts_refine_eps,
+                refine_max_k=self._ts_refine_max_k,
+            )
+        elif mode == "k6v4":
+            seed_k, seed_v = seeds
+            rel_k6v4_decode_attention_cuda(
+                dec_q, key_cache, value_cache, dec_rel, dec_gate, dec_sinks, dec_out, **common,
+                seed_k=seed_k, seed_v=seed_v,
+            )
+        else:
+            rel_k8v4_decode_attention_cuda(
+                dec_q, key_cache, value_cache, dec_rel, dec_gate, dec_sinks, dec_out, **common,
+                use_h32=self._k8v4_h32,
+            )
+
+    def _compressed_prefill_attn(
+        self, mode: str, pf_q, pf_r, k_scratch, v_scratch, key_cache, value_cache,
+        pf_gate, pf_sinks, pf_out, md, cu_q, num_decodes: int, num_decode_tokens: int,
+        num_tokens: int, nt: int, pool, seeds: tuple[int, ...],
+    ) -> None:
+        common = dict(
+            block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
+            cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+            num_actual_tokens=nt, softmax_scale=self.scaling, pool=pool,
+        )
+        if mode != "k8v4":
+            pf_qlens_cpu = md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
+            pf_slens_cpu = md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
+            if self._try_cold_fp16_prefill_wmma(
+                pf_q, pf_r, k_scratch, v_scratch, pf_gate, pf_sinks, pf_out,
+                cu_q, md.seq_lens[num_decodes:],
+                num_decode_tokens, num_tokens, nt, md.max_query_len,
+                pf_qlens_cpu=pf_qlens_cpu, pf_slens_cpu=pf_slens_cpu,
+            ):
+                return
+            if mode == "ts_qjl2":
+                seed_k, _, seed_v = seeds
+                rel_ts_qjl2_prefill_wmma_cuda(
+                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+                    pf_gate, pf_sinks, pf_out, **common,
+                    seed_k=seed_k, seed_v=seed_v, seq_lens_cpu=pf_slens_cpu,
+                )
+            else:
+                seed_k, seed_v = seeds
+                rel_k6v4_prefill_wmma_cuda(
+                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+                    pf_gate, pf_sinks, pf_out, **common, seed_k=seed_k, seed_v=seed_v,
+                )
+            return
+        rel_k8v4_prefill_wmma_cuda(
+            pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+            pf_gate, pf_sinks, pf_out, **common, use_h32=self._k8v4_h32,
+        )
+
+    def _run_compressed_global_attn(
+        self, mode: str, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+        pass_idx: int, conv_state, conv_md, md, key_cache, value_cache,
+        num_tokens: int, num_decodes: int, num_decode_tokens: int, decode_splits: int,
+    ) -> None:
+        """Unified global compressed-KV path for TS-QJL2, K6V4, and K8V4."""
+        kv_post = q.new_empty((2, 1, num_tokens, 2, 128))
+        k_scratch, v_scratch = kv_post[0], kv_post[1]
+        lin_slots, pool, seeds, needs_tok_seq_lens = self._prepare_compressed_kv_mode(
+            mode, pass_idx, num_tokens, key_cache, q.device
+        )
+        pos64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
+
+        if decode_splits and num_decode_tokens == num_tokens:
+            clipped_q = q.new_empty(q.shape)
+            rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
+            self._call_attention_prologue(
+                positions, q, r, k, v, k_dynamic, v_dynamic, tau,
+                conv_state, conv_md, md, k_scratch, v_scratch, lin_slots, clipped_q, rel_logits,
+            )
+            self._compressed_scatter_write(
+                mode, k_scratch, v_scratch, key_cache, value_cache, md.slot_mapping,
+                pos64, None, pool, seeds,
+            )
+            self._compressed_decode_attn(
+                mode, clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output,
+                md.block_table, md.seq_lens, md.query_start_loc,
+                md.max_query_len, md.num_actual_tokens, decode_splits, pool, seeds,
+            )
+            return
+
+        self._call_kv_conv_prologue(
+            positions, k, v, k_dynamic, v_dynamic,
+            conv_state, conv_md, k_scratch, v_scratch, lin_slots,
+        )
+        tok_seq_lens = self._token_seq_lens(md, conv_md, num_tokens) if needs_tok_seq_lens else None
+        self._compressed_scatter_write(
+            mode, k_scratch, v_scratch, key_cache, value_cache, md.slot_mapping,
+            pos64, tok_seq_lens, pool, seeds,
+        )
+        if decode_splits:
+            dec_q, dec_rel, dec_actual, max_q = self._run_mixed_decode_qr(
+                q, r, tau, conv_md, md, num_decodes, num_decode_tokens
+            )
+            self._compressed_decode_attn(
+                mode, dec_q, key_cache, value_cache, dec_rel,
+                gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
+                md.block_table[:num_decodes], md.seq_lens[:num_decodes],
+                md.query_start_loc[: num_decodes + 1], max_q, dec_actual,
+                decode_splits, pool, seeds,
+            )
+        pf_q, pf_r, nt, cu_q = self._prep_prefill_qr_bounds(
+            q, r, tau, md, num_decodes, num_decode_tokens
+        )
+        self._compressed_prefill_attn(
+            mode, pf_q, pf_r, k_scratch, v_scratch, key_cache, value_cache,
+            gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+            md, cu_q, num_decodes, num_decode_tokens, num_tokens, nt, pool, seeds,
+        )
+
+    def _run_pf_wmma_path(
+        self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+        conv_state, conv_md, md, key_cache, value_cache,
+        num_decodes: int, num_decode_tokens: int, decode_splits: int,
+    ) -> None:
+        """Fast path 2: On-the-fly Tensor-Core R @ rel_proj WMMA prefill (eliminates global rel_logits)."""
+        self._call_kv_conv_prologue(
+            positions, k, v, k_dynamic, v_dynamic,
+            conv_state, conv_md, key_cache, value_cache, md.slot_mapping,
+        )
+        if decode_splits:
+            dec_q, dec_rel, dec_actual, max_q = self._run_mixed_decode_qr(
+                q, r, tau, conv_md, md, num_decodes, num_decode_tokens
+            )
+            dec_fn = rel_decode_attention_cuda if self._use_cuda_attn else rel_decode_attention
+            dec_fn(
+                dec_q, key_cache, value_cache, dec_rel,
+                gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
+                block_table=md.block_table[:num_decodes],
+                cache_seqlens=md.seq_lens[:num_decodes],
+                cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
+                max_query_len=max_q, num_actual_tokens=dec_actual,
+                softmax_scale=self.scaling, is_local=self.is_local,
+                num_splits=decode_splits,
+            )
+        pf_q, pf_r, nt, cu_q = self._prep_prefill_qr_bounds(
+            q, r, tau, md, num_decodes, num_decode_tokens
+        )
+        rel_prefill_attention_wmma_cuda(
+            pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+            gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+            block_table=md.block_table[num_decodes:],
+            cache_seqlens=md.seq_lens[num_decodes:],
+            cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+            softmax_scale=self.scaling,
+            window=self.sliding_window if self.is_local else 0,
+            num_actual_tokens=nt,
+        )
+
+    def _run_default_attn_path(
+        self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+        conv_state, conv_md, md, key_cache, value_cache,
+        num_tokens: int, num_decodes: int, num_decode_tokens: int, decode_splits: int,
+    ) -> None:
+        clipped_q = q.new_empty(q.shape)
+        rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
+        self._call_attention_prologue(
+            positions, q, r, k, v, k_dynamic, v_dynamic, tau,
+            conv_state, conv_md, md, key_cache, value_cache, md.slot_mapping,
+            clipped_q, rel_logits,
+        )
+        if decode_splits:
+            mixed = num_decodes < md.seq_lens.shape[0]
+            dec_actual = md.num_decode_tokens if mixed else md.num_actual_tokens
+            max_q = (
+                min(self.max_decode_query_len, dec_actual - num_decodes + 1)
+                if mixed
+                else md.max_query_len
+            )
+            dec_fn = rel_decode_attention_cuda if self._use_cuda_attn else rel_decode_attention
+            dec_fn(
+                clipped_q[:num_decode_tokens], key_cache, value_cache, rel_logits,
+                gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
+                block_table=md.block_table[:num_decodes],
+                cache_seqlens=md.seq_lens[:num_decodes],
+                cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
+                max_query_len=max_q, num_actual_tokens=dec_actual,
+                softmax_scale=self.scaling, is_local=self.is_local,
+                num_splits=decode_splits,
+            )
+        if num_decode_tokens >= num_tokens:
+            return
+        nt = max(md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0), 0)
+        cu_q = md.query_start_loc[num_decodes:]
+        if num_decodes:
+            cu_q = cu_q - md.num_decode_tokens
+        window = self.sliding_window if self.is_local else 0
+        if self._use_cuda_attn_pf:
+            rel_prefill_attention_cuda(
+                clipped_q[num_decode_tokens:], key_cache, value_cache,
+                rel_logits[num_decode_tokens:],
+                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+                block_table=md.block_table[num_decodes:],
+                cache_seqlens=md.seq_lens[num_decodes:],
+                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+                softmax_scale=self.scaling, window=window, num_actual_tokens=nt,
+            )
+            return
+        pf_out = q.new_empty(
+            (num_tokens - num_decode_tokens, self.num_heads, self.head_dim), dtype=torch.float32
+        )
+        lse = q.new_empty((self.num_heads, pf_out.shape[0]), dtype=torch.float32)
+        if nt > 0:
+            rel_attention(
+                clipped_q[num_decode_tokens : num_decode_tokens + nt],
+                key_cache, value_cache, pf_out[:nt], lse[:, :nt],
+                rel_logits[num_decode_tokens:],
+                block_table=md.block_table[num_decodes:],
+                cache_seqlens=md.seq_lens[num_decodes:],
+                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+                softmax_scale=self.scaling, window=window,
+                num_splits=1, mode=MODE_OUT_LSE,
+            )
+        if nt < pf_out.shape[0]:
+            pf_out[nt:].zero_()
+            lse[:, nt:].zero_()
+        gate_sink(
+            pf_out, gate[num_decode_tokens:], lse.t(),
+            sinks[num_decode_tokens:], output[num_decode_tokens:],
+        )
+
     @eager_break_during_capture
     def _attention(
         self,
@@ -1124,38 +1565,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         attn_metadata = get_forward_context().attn_metadata
         layer_name, kv_cache = self._pass_cache(pass_idx)
         conv_state = self.conv_states[pass_idx]
-        md = None
-        if isinstance(attn_metadata, dict) and kv_cache.numel() > 0:
-            md = cast(Inkling2AttentionMetadata | None, attn_metadata.get(layer_name))
+        md = (
+            cast(Inkling2AttentionMetadata | None, attn_metadata.get(layer_name))
+            if isinstance(attn_metadata, dict) and kv_cache.numel() > 0
+            else None
+        )
         if md is None:
-            # Profile run before KV allocation: reserve transient attention workspace peak.
-            if self._use_cuda_attn_pf_wmma or self.use_k8v4 or self.use_k6v4 or self.use_ts_qjl2:
-                _q_tmp = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-                _r_tmp = torch.empty(r.shape, dtype=r.dtype, device=r.device)
-                if self.use_ts_qjl2 and pass_idx == 0:
-                    _n_total_pools = max(
-                        1,
-                        sum(
-                            1
-                            if (o.elr_global_kv or not o.pass_caches)
-                            else max(1, len(o.conv_states))
-                            for o in _TS_ACTIVE_OWNERS
-                        ),
-                    )
-                    _hot_floor_mb = (_n_total_pools * 512 * TS_QJL2_SUB_BYTES) / (1 << 20)
-                    _extra_mb = 48.0 if self._ts_refine_mode != "off" else 0.0
-                    _res_bytes = int(
-                        (max(ts_qjl2_hot_mb_cfg(), _hot_floor_mb) + 96.0 + _extra_mb) * (1 << 20)
-                    )
-                    _ts_res = torch.empty((_res_bytes,), dtype=torch.uint8, device=q.device)
-                    del _ts_res
-                del _q_tmp, _r_tmp
-            else:
-                _rel_tmp = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
-                _pf_tmp = q.new_empty(
-                    (num_tokens, self.num_heads, self.head_dim), dtype=torch.float32
-                )
-                del _rel_tmp, _pf_tmp
+            self._profile_attention_workspace(q, r, num_tokens, pass_idx)
             output.zero_()
             return
 
@@ -1163,686 +1579,33 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         assert conv_md is not None
         key_cache, value_cache = self._split_kv_cache(kv_cache)
 
-        # Fast path 1: 1-launch short-SASS fused kv_conv_prologue + decode_attention2 (C<=max_reqs, Q<=8).
-        if (
-            self._use_cuda_attn_dec2
-            and self.rel_proj_t is not None
-            and conv_md.num_tail_writes == 0
-            and conv_md.num_ckpt_writes == 0
-            and md.max_query_len <= 8
-            and int(md.seq_lens.shape[0]) <= self._dec2_max_reqs
+        if self._try_dec2_fastpath(
+            positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+            conv_state, conv_md, md, key_cache, value_cache,
         ):
-            dec2_splits = plan_dec2_splits(
-                num_reqs=int(md.seq_lens.shape[0]),
-                num_kv_heads=self.num_kv_heads,
-                max_query_len=md.max_query_len,
-                is_local=self.is_local,
-            )
-            if dec2_splits > 0 and usable_dec2(
-                q,
-                k,
-                v,
-                self.k_sconv.conv_weight,
-                self.v_sconv.conv_weight,
-                k_dynamic,
-                v_dynamic,
-                key_cache,
-                value_cache,
-                conv_state.kv_cache,
-                positions,
-                conv_md.slot_mapping,
-                md.slot_mapping,
-                r=r,
-                gate=gate,
-                sinks=sinks,
-                rel_t=self.rel_proj_t,
-                out=output,
-            ):
-                rel_decode_attention2_cuda(
-                    q,
-                    r,
-                    self.q_scale,
-                    self.r_scale,
-                    tau,
-                    self.rel_proj_t,
-                    key_cache,
-                    value_cache,
-                    gate,
-                    sinks,
-                    output,
-                    k=k,
-                    v=v,
-                    k_weight=self.k_sconv.conv_weight,
-                    v_weight=self.v_sconv.conv_weight,
-                    k_dynamic=k_dynamic,
-                    v_dynamic=v_dynamic,
-                    conv_cache=conv_state.kv_cache,
-                    positions=positions,
-                    conv_block_table=conv_md.block_table,
-                    seq_idx=conv_md.seq_idx,
-                    conv_slot_mapping=conv_md.slot_mapping,
-                    query_start=conv_md.query_start,
-                    kv_slot_mapping=md.slot_mapping,
-                    block_table=md.block_table,
-                    seq_lens=md.seq_lens,
-                    cu_seqlens_q=md.query_start_loc,
-                    max_query_len=md.max_query_len,
-                    num_actual_tokens=md.num_actual_tokens,
-                    softmax_scale=self.scaling,
-                    window=self.sliding_window if self.is_local else 0,
-                    num_splits=dec2_splits,
-                    qk_clip=self.qk_clip,
-                    rel_clip=self.rel_clip,
-                    norm_eps=self.eps,
-                )
-                return
+            return
 
         num_decodes, num_decode_tokens, decode_splits = self._plan_decode(md, num_tokens)
 
-        # Global Tiered TS-QJL2(K6V4) path (160 B/tok VRAM, 3.20x vs FP8, exact 3.00x 64/192; composable with ELR & RingAPC).
-        if self.use_ts_qjl2:
-            kv_post = q.new_empty((2, 1, num_tokens, 2, 128))
-            k_scratch = kv_post[0]
-            v_scratch = kv_post[1]
-            lin_slots = get_ts_linear_slots(num_tokens, q.device)
-            pool = ensure_ts_pool(self, pass_idx, key_cache)
-            seed_k, seed_qjl, seed_v = get_ts_pass_seeds(self, pass_idx)
-            pos64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
-
-            if decode_splits and num_decode_tokens == num_tokens:
-                clipped_q = q.new_empty(q.shape)
-                rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
-                attention_prologue(
-                    q, r, k, v,
-                    self.q_scale, self.r_scale, tau, self.rel_proj_shifted,
-                    self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                    k_dynamic, v_dynamic, conv_state.kv_cache,
-                    positions, conv_md.block_table, conv_md.seq_idx,
-                    conv_md.slot_mapping, conv_md.query_start,
-                    k_scratch, v_scratch, lin_slots,
-                    clipped_q, rel_logits, md.query_start_loc, md.seq_lens,
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip, norm_eps=self.eps,
-                    tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                    num_tail_writes=conv_md.num_tail_writes,
-                    ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                    ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                    ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                    num_ckpt_writes=conv_md.num_ckpt_writes,
-                )
-                ts_qjl2_scatter_write_cuda(
-                    k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                    pool=pool, seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
-                    positions=pos64, token_seq_lens=None,
-                    sinks=self._ts_sinks, recent=self._ts_recent,
-                )
-                rel_ts_qjl2_decode_attention_cuda(
-                    clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output,
-                    block_table=md.block_table, cache_seqlens=md.seq_lens,
-                    cu_seqlens_q=md.query_start_loc, max_query_len=md.max_query_len,
-                    num_actual_tokens=md.num_actual_tokens, softmax_scale=self.scaling,
-                    pool=pool, seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
-                    ts_sinks=self._ts_sinks, ts_recent=self._ts_recent,
-                    top_frac=self._ts_top_frac, num_splits=decode_splits,
-                    refine_mode=self._ts_refine_mode,
-                    refine_eps=self._ts_refine_eps,
-                    refine_max_k=self._ts_refine_max_k,
-                )
-                return
-
-            kv_conv_prologue(
-                k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                k_dynamic, v_dynamic, conv_state.kv_cache,
-                positions, conv_md.block_table, conv_md.seq_idx,
-                conv_md.slot_mapping, conv_md.query_start,
-                k_scratch, v_scratch, lin_slots,
-                clip_threshold=self.qk_clip, norm_eps=self.eps,
-                tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                num_tail_writes=conv_md.num_tail_writes,
-                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                num_ckpt_writes=conv_md.num_ckpt_writes,
-            )
-            tok_seq_lens = self._token_seq_lens(md, conv_md, num_tokens) if self._ts_recent > 0 else None
-            ts_qjl2_scatter_write_cuda(
-                k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                pool=pool, seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
-                positions=pos64, token_seq_lens=tok_seq_lens,
-                sinks=self._ts_sinks, recent=self._ts_recent,
-            )
-            if decode_splits:
-                dec_q = torch.empty((num_decode_tokens, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
-                dec_rel = q.new_empty((num_decode_tokens + 128, self.num_heads, self.rel_extent + 256))
-                qr_clip_rel_only(
-                    q[:num_decode_tokens], r[:num_decode_tokens],
-                    self.q_scale, self.r_scale,
-                    None if tau is None else tau[:num_decode_tokens],
-                    self.rel_proj_shifted, dec_q, dec_rel,
-                    conv_md.seq_idx[:num_decode_tokens],
-                    md.query_start_loc[: num_decodes + 1], md.seq_lens[:num_decodes],
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-                )
-                dec_actual = md.num_decode_tokens
-                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
-                rel_ts_qjl2_decode_attention_cuda(
-                    dec_q, key_cache, value_cache, dec_rel,
-                    gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
-                    block_table=md.block_table[:num_decodes], cache_seqlens=md.seq_lens[:num_decodes],
-                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
-                    max_query_len=max_q, num_actual_tokens=dec_actual,
-                    softmax_scale=self.scaling, pool=pool,
-                    seed_k=seed_k, seed_qjl=seed_qjl, seed_v=seed_v,
-                    ts_sinks=self._ts_sinks, ts_recent=self._ts_recent,
-                    top_frac=self._ts_top_frac, num_splits=decode_splits,
-                    refine_mode=self._ts_refine_mode,
-                    refine_eps=self._ts_refine_eps,
-                    refine_max_k=self._ts_refine_max_k,
-                )
-            pf_q, pf_r = clip_qr(
-                q[num_decode_tokens:], r[num_decode_tokens:],
-                self.q_scale, self.r_scale,
-                None if tau is None else tau[num_decode_tokens:],
-                clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-            )
-            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
-            cu_q = md.query_start_loc[num_decodes:]
-            if num_decodes:
-                cu_q = cu_q - md.num_decode_tokens
-            pf_qlens_cpu = (
-                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
-            )
-            pf_slens_cpu = (
-                md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
-            )
-            if not self._try_cold_fp16_prefill_wmma(
-                pf_q, pf_r, k_scratch, v_scratch,
-                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                cu_q, md.seq_lens[num_decodes:],
-                num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
-                pf_qlens_cpu=pf_qlens_cpu,
-                pf_slens_cpu=pf_slens_cpu,
-            ):
-                rel_ts_qjl2_prefill_wmma_cuda(
-                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
-                    gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                    block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
-                    cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
-                    num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
-                    pool=pool, seed_k=seed_k, seed_v=seed_v,
-                    seq_lens_cpu=pf_slens_cpu,
-                )
-            return
-
-        # Global TurboQuant K6V4 path (336 B/tok, 1.524x over FP8, exact 1.50x 64/96; composable with ELR, RingAPC & ExactVPool).
-        if self.use_k6v4:
-            kv_post = q.new_empty((2, 1, num_tokens, 2, 128))
-            k_scratch = kv_post[0]
-            v_scratch = kv_post[1]
-            lin_slots = get_k6v4_linear_slots(num_tokens, q.device)
-            pool = ensure_k6v4_exact_pool(self, pass_idx, key_cache)
-            seed_k, seed_v = get_k6v4_pass_seeds(self, pass_idx)
-            pos64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
-
-            if decode_splits and num_decode_tokens == num_tokens:
-                clipped_q = q.new_empty(q.shape)
-                rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
-                attention_prologue(
-                    q, r, k, v,
-                    self.q_scale, self.r_scale, tau, self.rel_proj_shifted,
-                    self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                    k_dynamic, v_dynamic, conv_state.kv_cache,
-                    positions, conv_md.block_table, conv_md.seq_idx,
-                    conv_md.slot_mapping, conv_md.query_start,
-                    k_scratch, v_scratch, lin_slots,
-                    clipped_q, rel_logits, md.query_start_loc, md.seq_lens,
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip, norm_eps=self.eps,
-                    tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                    num_tail_writes=conv_md.num_tail_writes,
-                    ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                    ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                    ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                    num_ckpt_writes=conv_md.num_ckpt_writes,
-                )
-                k6v4_scatter_write_cuda(
-                    k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                    seed_k=seed_k, seed_v=seed_v,
-                    positions=pos64, token_seq_lens=None, pool=pool,
-                    sinks=self._k6v4_sinks, recent=self._k6v4_recent,
-                )
-                rel_k6v4_decode_attention_cuda(
-                    clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output,
-                    block_table=md.block_table, cache_seqlens=md.seq_lens,
-                    cu_seqlens_q=md.query_start_loc, max_query_len=md.max_query_len,
-                    num_actual_tokens=md.num_actual_tokens, softmax_scale=self.scaling,
-                    seed_k=seed_k, seed_v=seed_v,
-                    num_splits=decode_splits, pool=pool,
-                )
-                return
-
-            kv_conv_prologue(
-                k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                k_dynamic, v_dynamic, conv_state.kv_cache,
-                positions, conv_md.block_table, conv_md.seq_idx,
-                conv_md.slot_mapping, conv_md.query_start,
-                k_scratch, v_scratch, lin_slots,
-                clip_threshold=self.qk_clip, norm_eps=self.eps,
-                tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                num_tail_writes=conv_md.num_tail_writes,
-                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                num_ckpt_writes=conv_md.num_ckpt_writes,
-            )
-            tok_seq_lens = (
-                self._token_seq_lens(md, conv_md, num_tokens)
-                if (self._k6v4_recent > 0 and pool is not None)
-                else None
-            )
-            k6v4_scatter_write_cuda(
-                k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                seed_k=seed_k, seed_v=seed_v,
-                positions=pos64, token_seq_lens=tok_seq_lens, pool=pool,
-                sinks=self._k6v4_sinks, recent=self._k6v4_recent,
-            )
-            if decode_splits:
-                dec_q = torch.empty((num_decode_tokens, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
-                dec_rel = q.new_empty((num_decode_tokens + 128, self.num_heads, self.rel_extent + 256))
-                qr_clip_rel_only(
-                    q[:num_decode_tokens], r[:num_decode_tokens],
-                    self.q_scale, self.r_scale,
-                    None if tau is None else tau[:num_decode_tokens],
-                    self.rel_proj_shifted, dec_q, dec_rel,
-                    conv_md.seq_idx[:num_decode_tokens],
-                    md.query_start_loc[: num_decodes + 1], md.seq_lens[:num_decodes],
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-                )
-                dec_actual = md.num_decode_tokens
-                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
-                rel_k6v4_decode_attention_cuda(
-                    dec_q, key_cache, value_cache, dec_rel,
-                    gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
-                    block_table=md.block_table[:num_decodes], cache_seqlens=md.seq_lens[:num_decodes],
-                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
-                    max_query_len=max_q, num_actual_tokens=dec_actual,
-                    softmax_scale=self.scaling, seed_k=seed_k, seed_v=seed_v,
-                    num_splits=decode_splits, pool=pool,
-                )
-            pf_q, pf_r = clip_qr(
-                q[num_decode_tokens:], r[num_decode_tokens:],
-                self.q_scale, self.r_scale,
-                None if tau is None else tau[num_decode_tokens:],
-                clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-            )
-            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
-            cu_q = md.query_start_loc[num_decodes:]
-            if num_decodes:
-                cu_q = cu_q - md.num_decode_tokens
-            pf_qlens_cpu = (
-                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
-            )
-            pf_slens_cpu = (
-                md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
-            )
-            if not self._try_cold_fp16_prefill_wmma(
-                pf_q, pf_r, k_scratch, v_scratch,
-                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                cu_q, md.seq_lens[num_decodes:],
-                num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
-                pf_qlens_cpu=pf_qlens_cpu,
-                pf_slens_cpu=pf_slens_cpu,
-            ):
-                rel_k6v4_prefill_wmma_cuda(
-                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
-                    gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                    block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
-                    cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
-                    num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
-                    seed_k=seed_k, seed_v=seed_v, pool=pool,
-                )
-            return
-
-        # Global K8V4 path (400 B/tok, 1.28x over FP8; composable with ELR, RingAPC, H32 & ExactVPool).
-        if self.use_k8v4:
-            kv_post = q.new_empty((2, 1, num_tokens, 2, 128))
-            k_scratch = kv_post[0]
-            v_scratch = kv_post[1]
-            lin_slots = get_k8v4_linear_slots(num_tokens, q.device)
-            pool = ensure_k8v4_exact_pool(self, pass_idx, key_cache)
-            pos64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
-
-            if decode_splits and num_decode_tokens == num_tokens:
-                # Pure decode / verify path (100% CUDA-graph safe, zero CPU syncs).
-                clipped_q = q.new_empty(q.shape)
-                rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
-                attention_prologue(
-                    q, r, k, v,
-                    self.q_scale, self.r_scale, tau, self.rel_proj_shifted,
-                    self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                    k_dynamic, v_dynamic, conv_state.kv_cache,
-                    positions, conv_md.block_table, conv_md.seq_idx,
-                    conv_md.slot_mapping, conv_md.query_start,
-                    k_scratch, v_scratch, lin_slots,
-                    clipped_q, rel_logits, md.query_start_loc, md.seq_lens,
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip, norm_eps=self.eps,
-                    tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                    num_tail_writes=conv_md.num_tail_writes,
-                    ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                    ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                    ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                    num_ckpt_writes=conv_md.num_ckpt_writes,
-                )
-                k8v4_scatter_write_cuda(
-                    k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                    positions=pos64, token_seq_lens=None, pool=pool,
-                    sinks=self._k8v4_sinks, recent=self._k8v4_recent, use_h32=self._k8v4_h32,
-                )
-                rel_k8v4_decode_attention_cuda(
-                    clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output,
-                    block_table=md.block_table, cache_seqlens=md.seq_lens,
-                    cu_seqlens_q=md.query_start_loc, max_query_len=md.max_query_len,
-                    num_actual_tokens=md.num_actual_tokens, softmax_scale=self.scaling,
-                    num_splits=decode_splits, use_h32=self._k8v4_h32, pool=pool,
-                )
-                return
-
-            # Prefill or mixed batch: run kv_conv_prologue + K8V4 scatter + WMMA on-the-fly prefill!
-            kv_conv_prologue(
-                k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight,
-                k_dynamic, v_dynamic, conv_state.kv_cache,
-                positions, conv_md.block_table, conv_md.seq_idx,
-                conv_md.slot_mapping, conv_md.query_start,
-                k_scratch, v_scratch, lin_slots,
-                clip_threshold=self.qk_clip, norm_eps=self.eps,
-                tail_src_toks=conv_md.tail_src_toks, tail_req_slots=conv_md.tail_req_slots,
-                num_tail_writes=conv_md.num_tail_writes,
-                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                ckpt_b_pos=conv_md.ckpt_b_pos, ckpt_qstart=conv_md.ckpt_qstart,
-                ckpt_start_pos=conv_md.ckpt_start_pos, ckpt_req_slots=conv_md.ckpt_req_slots,
-                num_ckpt_writes=conv_md.num_ckpt_writes,
-            )
-            tok_seq_lens = (
-                self._token_seq_lens(md, conv_md, num_tokens)
-                if (self._k8v4_recent > 0 and pool is not None)
-                else None
-            )
-            k8v4_scatter_write_cuda(
-                k_scratch[0], v_scratch[0], key_cache, value_cache, md.slot_mapping,
-                positions=pos64, token_seq_lens=tok_seq_lens, pool=pool,
-                sinks=self._k8v4_sinks, recent=self._k8v4_recent, use_h32=self._k8v4_h32,
-            )
-            if decode_splits:
-                dec_q = torch.empty((num_decode_tokens, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device)
-                dec_rel = q.new_empty((num_decode_tokens + 128, self.num_heads, self.rel_extent + 256))
-                qr_clip_rel_only(
-                    q[:num_decode_tokens], r[:num_decode_tokens],
-                    self.q_scale, self.r_scale,
-                    None if tau is None else tau[:num_decode_tokens],
-                    self.rel_proj_shifted, dec_q, dec_rel,
-                    conv_md.seq_idx[:num_decode_tokens],
-                    md.query_start_loc[: num_decodes + 1], md.seq_lens[:num_decodes],
-                    clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-                )
-                dec_actual = md.num_decode_tokens
-                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
-                rel_k8v4_decode_attention_cuda(
-                    dec_q, key_cache, value_cache, dec_rel,
-                    gate[:num_decode_tokens], sinks[:num_decode_tokens], output[:num_decode_tokens],
-                    block_table=md.block_table[:num_decodes], cache_seqlens=md.seq_lens[:num_decodes],
-                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
-                    max_query_len=max_q, num_actual_tokens=dec_actual,
-                    softmax_scale=self.scaling, num_splits=decode_splits,
-                    use_h32=self._k8v4_h32, pool=pool,
-                )
-            pf_q, pf_r = clip_qr(
-                q[num_decode_tokens:], r[num_decode_tokens:],
-                self.q_scale, self.r_scale,
-                None if tau is None else tau[num_decode_tokens:],
-                clip_threshold=self.qk_clip, rel_threshold=self.rel_clip,
-            )
-            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
-            cu_q = md.query_start_loc[num_decodes:]
-            if num_decodes:
-                cu_q = cu_q - md.num_decode_tokens
-            rel_k8v4_prefill_wmma_cuda(
-                pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
-                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
-                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
-                num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
-                use_h32=self._k8v4_h32, pool=pool,
+        if self._compressed_kv_mode is not None:
+            self._run_compressed_global_attn(
+                self._compressed_kv_mode,
+                positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+                pass_idx, conv_state, conv_md, md, key_cache, value_cache,
+                num_tokens, num_decodes, num_decode_tokens, decode_splits,
             )
             return
 
-        # Fast path 2: On-the-fly Tensor-Core R @ rel_proj WMMA prefill (eliminates global rel_logits!).
-        if (
-            self._use_cuda_attn_pf_wmma
-            and num_decode_tokens < num_tokens
-        ):
-            kv_conv_prologue(
-                k,
-                v,
-                self.k_sconv.conv_weight,
-                self.v_sconv.conv_weight,
-                k_dynamic,
-                v_dynamic,
-                conv_state.kv_cache,
-                positions,
-                conv_md.block_table,
-                conv_md.seq_idx,
-                conv_md.slot_mapping,
-                conv_md.query_start,
-                key_cache,
-                value_cache,
-                md.slot_mapping,
-                clip_threshold=self.qk_clip,
-                norm_eps=self.eps,
-                tail_src_toks=conv_md.tail_src_toks,
-                tail_req_slots=conv_md.tail_req_slots,
-                num_tail_writes=conv_md.num_tail_writes,
-                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-                ckpt_b_pos=conv_md.ckpt_b_pos,
-                ckpt_qstart=conv_md.ckpt_qstart,
-                ckpt_start_pos=conv_md.ckpt_start_pos,
-                ckpt_req_slots=conv_md.ckpt_req_slots,
-                num_ckpt_writes=conv_md.num_ckpt_writes,
-            )
-            if decode_splits:
-                # Mixed batch: materialize tiny sheared rel_logits ONLY for the decode prefix.
-                dec_q = torch.empty(
-                    (num_decode_tokens, self.num_heads, self.head_dim),
-                    dtype=q.dtype,
-                    device=q.device,
-                )
-                dec_rel = q.new_empty(
-                    (num_decode_tokens + 128, self.num_heads, self.rel_extent + 256)
-                )
-                qr_clip_rel_only(
-                    q[:num_decode_tokens],
-                    r[:num_decode_tokens],
-                    self.q_scale,
-                    self.r_scale,
-                    None if tau is None else tau[:num_decode_tokens],
-                    self.rel_proj_shifted,
-                    dec_q,
-                    dec_rel,
-                    conv_md.seq_idx[:num_decode_tokens],
-                    md.query_start_loc[: num_decodes + 1],
-                    md.seq_lens[:num_decodes],
-                    clip_threshold=self.qk_clip,
-                    rel_threshold=self.rel_clip,
-                )
-                dec_actual = md.num_decode_tokens
-                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
-                dec_fn = rel_decode_attention_cuda if self._use_cuda_attn else rel_decode_attention
-                dec_fn(
-                    dec_q,
-                    key_cache,
-                    value_cache,
-                    dec_rel,
-                    gate[:num_decode_tokens],
-                    sinks[:num_decode_tokens],
-                    output[:num_decode_tokens],
-                    block_table=md.block_table[:num_decodes],
-                    cache_seqlens=md.seq_lens[:num_decodes],
-                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
-                    max_query_len=max_q,
-                    num_actual_tokens=dec_actual,
-                    softmax_scale=self.scaling,
-                    is_local=self.is_local,
-                    num_splits=decode_splits,
-                )
-            pf_q, pf_r = clip_qr(
-                q[num_decode_tokens:],
-                r[num_decode_tokens:],
-                self.q_scale,
-                self.r_scale,
-                None if tau is None else tau[num_decode_tokens:],
-                clip_threshold=self.qk_clip,
-                rel_threshold=self.rel_clip,
-            )
-            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
-            cu_q = md.query_start_loc[num_decodes:]
-            if num_decodes:
-                cu_q = cu_q - md.num_decode_tokens
-            rel_prefill_attention_wmma_cuda(
-                pf_q,
-                pf_r,
-                self.rel_logits_proj,
-                key_cache,
-                value_cache,
-                gate[num_decode_tokens:],
-                sinks[num_decode_tokens:],
-                output[num_decode_tokens:],
-                block_table=md.block_table[num_decodes:],
-                cache_seqlens=md.seq_lens[num_decodes:],
-                cu_seqlens_q=cu_q,
-                max_query_len=md.max_query_len,
-                softmax_scale=self.scaling,
-                window=self.sliding_window if self.is_local else 0,
-                num_actual_tokens=max(nt, 0),
+        if self._use_cuda_attn_pf_wmma and num_decode_tokens < num_tokens:
+            self._run_pf_wmma_path(
+                positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+                conv_state, conv_md, md, key_cache, value_cache,
+                num_decodes, num_decode_tokens, decode_splits,
             )
             return
 
-        clipped_q = q.new_empty(q.shape)
-        rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
-
-        attention_prologue(
-            q,
-            r,
-            k,
-            v,
-            self.q_scale,
-            self.r_scale,
-            tau,
-            self.rel_proj_shifted,
-            self.k_sconv.conv_weight,
-            self.v_sconv.conv_weight,
-            k_dynamic,
-            v_dynamic,
-            conv_state.kv_cache,
-            positions,
-            conv_md.block_table,
-            conv_md.seq_idx,
-            conv_md.slot_mapping,
-            conv_md.query_start,
-            key_cache,
-            value_cache,
-            md.slot_mapping,
-            clipped_q,
-            rel_logits,
-            md.query_start_loc,
-            md.seq_lens,
-            clip_threshold=self.qk_clip,
-            rel_threshold=self.rel_clip,
-            norm_eps=self.eps,
-            tail_src_toks=conv_md.tail_src_toks,
-            tail_req_slots=conv_md.tail_req_slots,
-            num_tail_writes=conv_md.num_tail_writes,
-            ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
-            ckpt_b_pos=conv_md.ckpt_b_pos,
-            ckpt_qstart=conv_md.ckpt_qstart,
-            ckpt_start_pos=conv_md.ckpt_start_pos,
-            ckpt_req_slots=conv_md.ckpt_req_slots,
-            num_ckpt_writes=conv_md.num_ckpt_writes,
+        self._run_default_attn_path(
+            positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output,
+            conv_state, conv_md, md, key_cache, value_cache,
+            num_tokens, num_decodes, num_decode_tokens, decode_splits,
         )
-        if decode_splits:
-            mixed = num_decodes < md.seq_lens.shape[0]
-            dec_actual = md.num_decode_tokens if mixed else md.num_actual_tokens
-            max_q = (
-                min(self.max_decode_query_len, dec_actual - num_decodes + 1)
-                if mixed
-                else md.max_query_len
-            )
-            dec_fn = rel_decode_attention_cuda if self._use_cuda_attn else rel_decode_attention
-            dec_fn(
-                clipped_q[:num_decode_tokens],
-                key_cache,
-                value_cache,
-                rel_logits,
-                gate[:num_decode_tokens],
-                sinks[:num_decode_tokens],
-                output[:num_decode_tokens],
-                block_table=md.block_table[:num_decodes],
-                cache_seqlens=md.seq_lens[:num_decodes],
-                cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
-                max_query_len=max_q,
-                num_actual_tokens=dec_actual,
-                softmax_scale=self.scaling,
-                is_local=self.is_local,
-                num_splits=decode_splits,
-            )
-        if num_decode_tokens < num_tokens:
-            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
-            cu_q = md.query_start_loc[num_decodes:]
-            if num_decodes:
-                cu_q = cu_q - md.num_decode_tokens
-            if self._use_cuda_attn_pf:
-                rel_prefill_attention_cuda(
-                    clipped_q[num_decode_tokens:],
-                    key_cache,
-                    value_cache,
-                    rel_logits[num_decode_tokens:],
-                    gate[num_decode_tokens:],
-                    sinks[num_decode_tokens:],
-                    output[num_decode_tokens:],
-                    block_table=md.block_table[num_decodes:],
-                    cache_seqlens=md.seq_lens[num_decodes:],
-                    cu_seqlens_q=cu_q,
-                    max_query_len=md.max_query_len,
-                    softmax_scale=self.scaling,
-                    window=self.sliding_window if self.is_local else 0,
-                    num_actual_tokens=max(nt, 0),
-                )
-            else:
-                pf_out = q.new_empty(
-                    (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
-                    dtype=torch.float32,
-                )
-                lse = q.new_empty((self.num_heads, pf_out.shape[0]), dtype=torch.float32)
-                if nt > 0:
-                    rel_attention(
-                        clipped_q[num_decode_tokens : num_decode_tokens + nt],
-                        key_cache,
-                        value_cache,
-                        pf_out[:nt],
-                        lse[:, :nt],
-                        rel_logits[num_decode_tokens:],
-                        block_table=md.block_table[num_decodes:],
-                        cache_seqlens=md.seq_lens[num_decodes:],
-                        cu_seqlens_q=cu_q,
-                        max_query_len=md.max_query_len,
-                        softmax_scale=self.scaling,
-                        window=self.sliding_window if self.is_local else 0,
-                        num_splits=1,
-                        mode=MODE_OUT_LSE,
-                    )
-                if nt < pf_out.shape[0]:
-                    pf_out[nt:].zero_()
-                    lse[:, nt:].zero_()
-                gate_sink(
-                    pf_out,
-                    gate[num_decode_tokens:],
-                    lse.t(),
-                    sinks[num_decode_tokens:],
-                    output[num_decode_tokens:],
-                )

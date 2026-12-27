@@ -1,6 +1,6 @@
 """Volta (sm_70) Q8_0 dense linear & lm_head engine for Qwen4-35B-A3B-GGUF (Q4S).
 
-Replaces 1Cat-vLLM v1.6.0's uncalibrated K=2048 GGUF Q8_0 fallback paths on Q4S
+Replaces uncalibrated K=2048 GGUF Q8_0 fallback paths on Q4S
 (`Q8_0`, `UD-Q6_K_XL`, `UD-Q8_K_XL`) with lossless 16-byte aligned split-plane storage
 (`q_i8 [N, K]` int8 + `d_f16 [N, K/32]` fp16 = exact 34 B / 32 weights, 0 extra VRAM)
 and zero-register-spill Volta CUDA kernels (`csrc/q4s_q8_0_dense.cu`):
@@ -32,26 +32,21 @@ Safety invariants:
     leaving Flash-Next (`H=2560`), Q27, Inkling-2-Mini, and all non-Q4S models untouched.
   - Never modifies `GGUFEmbeddingMethod` (`embed_tokens`); handles `ParallelLMHead`
     (`GGUFLMHeadMethod`) cleanly while exposing `lm_head._q4s_q8_0_q` / `lm_head._q4s_q8_0_d`
-    and `dequant_q8_0_rows_fp16` / `dequant_q8_0_raw_to_fp16` helpers for `dfly2.py`.
+    for `dfly2.py`.
 """
 
 from __future__ import annotations
 
-import importlib.util
-import logging
 import os
-from pathlib import Path
 from typing import Any
 
 import torch
 from torch.nn.parameter import Parameter
 
-try:
-    from vllm.logger import init_logger
+from ._utils import env_bool, get_logger, is_q4s_config, wait_hc_ag_peers_if_needed
+from .sm70_build import load_pkg_sm70_ext
 
-    log = init_logger("vllm.q4sfuse.gguf_dense")
-except Exception:
-    log = logging.getLogger("q4sfuse.gguf_dense")
+log = get_logger("gguf_dense")
 
 _Q8_0_TYPE = 8
 _Q8_0_BLOCK_ELEMS = 32
@@ -77,33 +72,7 @@ _SCRATCH_WS: dict[torch.device, torch.Tensor] = {}
 
 
 def gguf_dense_enabled() -> bool:
-    return (os.environ.get("Q4S_GGUF_DENSE", "1") or "1").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
-def _ext_dir() -> Path:
-    env_dir = os.environ.get("Q4S_GGUF_DENSE_EXT_DIR")
-    p = Path(env_dir) if env_dir else Path(__file__).resolve().parent / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    return env_bool("Q4S_GGUF_DENSE", True)
 
 
 def load_q4s_q8_0_ext(
@@ -117,10 +86,6 @@ def load_q4s_q8_0_ext(
     if _EXT is not None and not force_rebuild:
         return _EXT
 
-    pkg_dir = Path(__file__).resolve().parent
-    src = pkg_dir / "csrc" / "q4s_q8_0_dense.cu"
-    ext_name = "q4s_q8_0_dense_sm70"
-    rebuild = force_rebuild or os.environ.get("Q4S_GGUF_DENSE_REBUILD") == "1"
     cflags = [
         "-O3",
         "-std=c++17",
@@ -129,14 +94,14 @@ def load_q4s_q8_0_ext(
     ]
     if extra_cuda_cflags:
         cflags.extend(extra_cuda_cflags)
-    from .sm70_build import load_sm70_cuda_ext
-
-    _EXT = load_sm70_cuda_ext(
-        name=ext_name,
-        sources=[src],
-        build_dir=_ext_dir() / "q4s_q8_0_dense",
+    _EXT = load_pkg_sm70_ext(
+        "q4s_q8_0_dense_sm70",
+        "q4s_q8_0_dense.cu",
+        dir_env=("Q4S_GGUF_DENSE_EXT_DIR", "Q4S_FUSE_EXT_DIR"),
+        rebuild_env=("Q4S_GGUF_DENSE_REBUILD", "Q4S_REBUILD_EXT"),
+        default_subdir="q4s_q8_0_dense",
         extra_cuda_cflags=cflags,
-        force_rebuild=rebuild,
+        force_rebuild=force_rebuild,
         verbose=verbose,
     )
     return _EXT
@@ -163,81 +128,6 @@ def _get_scratch_ws(device: torch.device, min_elems: int = _DEFAULT_SCRATCH_ELEM
             _SCRATCH_WS[device] = new_ws
         return new_ws
     return ws
-
-
-# ---------------------------------------------------------------------------
-# Public Repack & Dequantization Helpers (also usable by dfly2.py)
-# ---------------------------------------------------------------------------
-@torch.inference_mode()
-def repack_q8_0_raw_to_split(
-    raw_u8: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Losslessly repack raw Q8_0 `[N, (K/32)*34]` uint8 -> `(q_i8 [N, K], d_f16 [N, K/32])`."""
-    if not raw_u8.is_contiguous():
-        raw_u8 = raw_u8.contiguous()
-    assert raw_u8.is_cuda and raw_u8.dtype == torch.uint8 and raw_u8.ndim == 2
-    n, raw_cols = int(raw_u8.shape[0]), int(raw_u8.shape[1])
-    assert raw_cols % _Q8_0_BLOCK_BYTES == 0, f"Invalid Q8_0 row bytes: {raw_cols}"
-    nb = raw_cols // _Q8_0_BLOCK_BYTES
-    k = nb * _Q8_0_BLOCK_ELEMS
-    q_i8 = torch.empty((n, k), dtype=torch.int8, device=raw_u8.device)
-    d_f16 = torch.empty((n, nb), dtype=torch.float16, device=raw_u8.device)
-    ext = load_q4s_q8_0_ext()
-    ext.repack_q8_0_raw_to_split(raw_u8, q_i8, d_f16)
-    return q_i8, d_f16
-
-
-def dequant_q8_0_to_fp16(
-    q_i8: torch.Tensor,
-    d_f16: torch.Tensor,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Dequantize split-plane `(q_i8 [N, K], d_f16 [N, K/32])` -> FP16 `[N, K]`."""
-    if not q_i8.is_contiguous():
-        q_i8 = q_i8.contiguous()
-    if not d_f16.is_contiguous():
-        d_f16 = d_f16.contiguous()
-    n, k = int(q_i8.shape[0]), int(q_i8.shape[1])
-    if out is None:
-        out = torch.empty((n, k), dtype=torch.float16, device=q_i8.device)
-    ext = load_q4s_q8_0_ext()
-    ext.q8_0_dequant_to_fp16(q_i8, d_f16, out)
-    return out
-
-
-def dequant_q8_0_rows_fp16(
-    q_i8: torch.Tensor,
-    d_f16: torch.Tensor,
-    row_start: int = 0,
-    row_end: int | None = None,
-) -> torch.Tensor:
-    """Dequantize row slice `[row_start:row_end]` of split-plane Q8_0 -> FP16 `[rows, K]`."""
-    n = int(q_i8.shape[0])
-    r0 = max(0, int(row_start))
-    r1 = n if row_end is None else min(n, int(row_end))
-    return dequant_q8_0_to_fp16(q_i8[r0:r1], d_f16[r0:r1])
-
-
-def dequant_q8_0_raw_to_fp16(
-    raw_u8: torch.Tensor,
-    row_start: int = 0,
-    row_end: int | None = None,
-) -> torch.Tensor:
-    """Dequantize raw Q8_0 `[N, (K/32)*34]` uint8 (or row slice) -> FP16 `[rows, K]`."""
-    n = int(raw_u8.shape[0])
-    r0 = max(0, int(row_start))
-    r1 = n if row_end is None else min(n, int(row_end))
-    sub = raw_u8[r0:r1]
-    if not sub.is_contiguous():
-        sub = sub.contiguous()
-    assert sub.is_cuda and sub.dtype == torch.uint8 and sub.ndim == 2
-    raw_cols = int(sub.shape[1])
-    assert raw_cols % _Q8_0_BLOCK_BYTES == 0, f"Invalid Q8_0 row bytes: {raw_cols}"
-    k = (raw_cols // _Q8_0_BLOCK_BYTES) * _Q8_0_BLOCK_ELEMS
-    out = torch.empty((int(sub.shape[0]), k), dtype=torch.float16, device=sub.device)
-    ext = load_q4s_q8_0_ext()
-    ext.dequant_q8_0_raw_to_fp16(sub, out)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -285,22 +175,6 @@ def _pick_hmma_cfg(m: int, n: int, k: int) -> int:
     return 4 if n >= 3072 else 5
 
 
-def _wait_hc_ag_if_needed(x: torch.Tensor) -> None:
-    """Ensure any async TP4 HC prefill AllGather pull into `x` has completed before reading `x`.
-
-    Under `torch.compile`, upstream GDN/QSA fallback paths elide `if not torch.compiler.is_compiling():
-    wait_hc_ag_peers_if_needed(hidden_states)`. Because `torch.ops.vllm.q4s_q8_0_linear` is a
-    Dynamo-opaque custom op, syncing here runs unconditionally at runtime (and in Regime C we
-    overlap the `q8_0_dequant_to_fp16` weight unpack with the async NVLink pull first).
-    """
-    try:
-        from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
-
-        wait_hc_ag_peers_if_needed(x)
-    except Exception:
-        pass
-
-
 def _dequant_cublas_forward(
     x2: torch.Tensor,
     q_i8: torch.Tensor,
@@ -315,7 +189,7 @@ def _dequant_cublas_forward(
         w_fp16 = ws[: n * k].view(n, k)
         ext.q8_0_dequant_to_fp16(q_i8, d_f16, w_fp16)
         if not torch.cuda.is_current_stream_capturing():
-            _wait_hc_ag_if_needed(x2)
+            wait_hc_ag_peers_if_needed(x2)
         torch.mm(x2, w_fp16.t(), out=out)
         return
 
@@ -329,7 +203,7 @@ def _dequant_cublas_forward(
         ext.q8_0_dequant_to_fp16(q_i8[r0:r1], d_f16[r0:r1], w_chunk)
         if not waited:
             if not torch.cuda.is_current_stream_capturing():
-                _wait_hc_ag_if_needed(x2)
+                wait_hc_ag_peers_if_needed(x2)
             waited = True
         torch.mm(x2, w_chunk.t(), out=out[:, r0:r1])
 
@@ -346,7 +220,7 @@ def q4s_q8_0_linear_forward(
     x2 = x.reshape(-1, k) if x.ndim != 2 else x
     if not x2.is_contiguous():
         if not torch.cuda.is_current_stream_capturing() and int(x2.shape[0]) >= 160:
-            _wait_hc_ag_if_needed(x2)
+            wait_hc_ag_peers_if_needed(x2)
         x2 = x2.contiguous()
     m = int(x2.shape[0])
     out = x2.new_empty((m, n))
@@ -383,7 +257,7 @@ def q4s_q8_0_linear_forward(
 
     if m <= hmma_max_m:
         if m >= 160 and not torch.cuda.is_current_stream_capturing():
-            _wait_hc_ag_if_needed(x2)
+            wait_hc_ag_peers_if_needed(x2)
         cfg = _pick_hmma_cfg(m, n, k)
         ext.q8_0_hmma_gemm(x2, q_i8, d_f16, out, cfg)
         return out.reshape(*batch_shape, n)
@@ -449,11 +323,7 @@ def _is_q4s_vllm_config(vllm_config: Any) -> bool:
     if hf_cfg is None:
         return False
     tc = getattr(model_cfg, "hf_text_config", None) or getattr(hf_cfg, "text_config", hf_cfg)
-    if int(getattr(tc, "hidden_size", 0) or 0) != 2048:
-        return False
-    from .profile import is_q4s_config
-
-    return bool(is_q4s_config(hf_cfg))
+    return int(getattr(tc, "hidden_size", 0) or 0) == 2048 and bool(is_q4s_config(hf_cfg))
 
 
 def _is_q4s_method_active(method: Any) -> bool:
@@ -690,6 +560,70 @@ def prepare_q8_0_layer(
 # ---------------------------------------------------------------------------
 # Runtime Hook Installation (Zero Site-Packages Edits)
 # ---------------------------------------------------------------------------
+def _wrap_gguf_method_cls(
+    cls: Any,
+    *,
+    lm_head_cls: type,
+    emb_cls: type,
+    is_offload_process: Any,
+    repack_count: list[int],
+    own_only: bool = False,
+    apply_layout: bool = True,
+) -> None:
+    if (
+        (not own_only or "process_weights_after_loading" in cls.__dict__)
+        and not getattr(cls.process_weights_after_loading, "_q4s_q8_0_wrapped", False)
+    ):
+        orig_proc = cls.process_weights_after_loading
+
+        def _wrapped_proc(self: Any, layer: torch.nn.Module) -> None:
+            is_lm = isinstance(self, lm_head_cls)
+            is_plain_emb = isinstance(self, emb_cls) and not is_lm
+            if (
+                not is_plain_emb
+                and gguf_dense_enabled()
+                and not is_offload_process()
+                and _is_q4s_method_active(self)
+                and prepare_q8_0_layer(self, layer, is_lm_head=is_lm)
+            ):
+                if is_lm:
+                    log.info(
+                        "q4sfuse.gguf_dense: ParallelLMHead repacked to lossless split-plane Q8_0 "
+                        "(shape=%s, 0 extra VRAM; dense_layers_repacked=%d)",
+                        tuple(layer._q4s_q8_0_q.shape),
+                        repack_count[0],
+                    )
+                else:
+                    repack_count[0] += 1
+                return
+            orig_proc(self, layer)
+
+        _wrapped_proc._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
+        cls.process_weights_after_loading = _wrapped_proc
+
+    if (
+        (not own_only or "apply" in cls.__dict__)
+        and not getattr(cls.apply, "_q4s_q8_0_wrapped", False)
+    ):
+        orig_apply = cls.apply
+
+        def _wrapped_apply(
+            self: Any,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if getattr(layer, "_q4s_q8_0_ready", False) and x.is_cuda and x.dtype == torch.float16:
+                if apply_layout and getattr(self, "layout", None) is not None:
+                    x = self.layout.input_to_gguf(x)
+                out = torch.ops.vllm.q4s_q8_0_linear(x, layer._q4s_q8_0_q, layer._q4s_q8_0_d)
+                return out if bias is None else out + bias
+            return orig_apply(self, layer, x, bias)
+
+        _wrapped_apply._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
+        cls.apply = _wrapped_apply
+
+
 def install() -> None:
     """Install Q4S Volta Q8_0 hooks on `GGUFLinearMethod` and `GGUFLMHeadMethod`."""
     global _INSTALLED
@@ -714,7 +648,6 @@ def install() -> None:
 
     _ensure_custom_ops()
 
-    # 1. Capture Q4S model eligibility during `GGUFLinearMethod.__init__` (when vllm_config is active).
     if not getattr(GGUFLinearMethod.__init__, "_q4s_q8_0_wrapped", False):
         orig_init = GGUFLinearMethod.__init__
 
@@ -728,106 +661,15 @@ def install() -> None:
         _wrapped_init._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
         GGUFLinearMethod.__init__ = _wrapped_init  # type: ignore[method-assign]
 
-    # 2. Hook `GGUFLinearMethod.process_weights_after_loading`.
-    #    NOTE: On vLLM 0.35+, `GGUFLMHeadMethod(GGUFEmbeddingMethod)` inherits
-    #    `process_weights_after_loading` and `apply` directly from `GGUFLinearMethod`
-    #    without defining overrides, so `_wrapped_lin_proc` must handle `GGUFLMHeadMethod`
-    #    (while still excluding plain `GGUFEmbeddingMethod`!).
-    _repack_linear_count = [0]
-    if not getattr(GGUFLinearMethod.process_weights_after_loading, "_q4s_q8_0_wrapped", False):
-        orig_lin_proc = GGUFLinearMethod.process_weights_after_loading
-
-        def _wrapped_lin_proc(self: Any, layer: torch.nn.Module) -> None:
-            is_lm = isinstance(self, GGUFLMHeadMethod)
-            is_plain_emb = isinstance(self, GGUFEmbeddingMethod) and not is_lm
-            if (
-                not is_plain_emb
-                and gguf_dense_enabled()
-                and not is_offload_process()
-                and _is_q4s_method_active(self)
-                and prepare_q8_0_layer(self, layer, is_lm_head=is_lm)
-            ):
-                if is_lm:
-                    log.info(
-                        "q4sfuse.gguf_dense: ParallelLMHead repacked to lossless split-plane Q8_0 "
-                        "(shape=%s, 0 extra VRAM; dense_layers_repacked=%d)",
-                        tuple(layer._q4s_q8_0_q.shape),
-                        _repack_linear_count[0],
-                    )
-                else:
-                    _repack_linear_count[0] += 1
-                return
-            orig_lin_proc(self, layer)
-
-        _wrapped_lin_proc._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
-        GGUFLinearMethod.process_weights_after_loading = _wrapped_lin_proc  # type: ignore[method-assign]
-
-    # 3. Hook `GGUFLinearMethod.apply` (also inherited by `GGUFLMHeadMethod.apply`).
-    if not getattr(GGUFLinearMethod.apply, "_q4s_q8_0_wrapped", False):
-        orig_lin_apply = GGUFLinearMethod.apply
-
-        def _wrapped_lin_apply(
-            self: Any,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if getattr(layer, "_q4s_q8_0_ready", False) and x.is_cuda and x.dtype == torch.float16:
-                if self.layout is not None:
-                    x = self.layout.input_to_gguf(x)
-                out = torch.ops.vllm.q4s_q8_0_linear(x, layer._q4s_q8_0_q, layer._q4s_q8_0_d)
-                return out if bias is None else out + bias
-            return orig_lin_apply(self, layer, x, bias)
-
-        _wrapped_lin_apply._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
-        GGUFLinearMethod.apply = _wrapped_lin_apply  # type: ignore[method-assign]
-
-    # 4. Also hook `GGUFLMHeadMethod.process_weights_after_loading` & `.apply` when
-    #    `GGUFLMHeadMethod` defines its own overrides (e.g. 1Cat-vLLM v1.6.1).
-    if (
-        "process_weights_after_loading" in GGUFLMHeadMethod.__dict__
-        and not getattr(GGUFLMHeadMethod.process_weights_after_loading, "_q4s_q8_0_wrapped", False)
-    ):
-        orig_lm_proc = GGUFLMHeadMethod.process_weights_after_loading
-
-        def _wrapped_lm_proc(self: Any, layer: torch.nn.Module) -> None:
-            if (
-                gguf_dense_enabled()
-                and not is_offload_process()
-                and _is_q4s_method_active(self)
-                and prepare_q8_0_layer(self, layer, is_lm_head=True)
-            ):
-                log.info(
-                    "q4sfuse.gguf_dense: ParallelLMHead repacked to lossless split-plane Q8_0 "
-                    "(shape=%s, 0 extra VRAM; dense_layers_repacked=%d)",
-                    tuple(layer._q4s_q8_0_q.shape),
-                    _repack_linear_count[0],
-                )
-                return
-            orig_lm_proc(self, layer)
-
-        _wrapped_lm_proc._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
-        GGUFLMHeadMethod.process_weights_after_loading = _wrapped_lm_proc  # type: ignore[method-assign]
-
-    if (
-        "apply" in GGUFLMHeadMethod.__dict__
-        and not getattr(GGUFLMHeadMethod.apply, "_q4s_q8_0_wrapped", False)
-    ):
-        orig_lm_apply = GGUFLMHeadMethod.apply
-
-        def _wrapped_lm_apply(
-            self: Any,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if getattr(layer, "_q4s_q8_0_ready", False) and x.is_cuda and x.dtype == torch.float16:
-                out = torch.ops.vllm.q4s_q8_0_linear(x, layer._q4s_q8_0_q, layer._q4s_q8_0_d)
-                return out if bias is None else out + bias
-            return orig_lm_apply(self, layer, x, bias)
-
-        _wrapped_lm_apply._q4s_q8_0_wrapped = True  # type: ignore[attr-defined]
-        GGUFLMHeadMethod.apply = _wrapped_lm_apply  # type: ignore[method-assign]
+    repack_count = [0]
+    _wrap_gguf_method_cls(
+        GGUFLinearMethod, lm_head_cls=GGUFLMHeadMethod, emb_cls=GGUFEmbeddingMethod,
+        is_offload_process=is_offload_process, repack_count=repack_count, own_only=False, apply_layout=True,
+    )
+    _wrap_gguf_method_cls(
+        GGUFLMHeadMethod, lm_head_cls=GGUFLMHeadMethod, emb_cls=GGUFEmbeddingMethod,
+        is_offload_process=is_offload_process, repack_count=repack_count, own_only=True, apply_layout=False,
+    )
 
     log.info(
         "q4sfuse.gguf_dense: installed Q4S Volta Q8_0 dense & lm_head hooks "

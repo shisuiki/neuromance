@@ -2525,109 +2525,6 @@ k_pick_pack_direct_push(
   q4sdp::dp_push_u4(dp, sl, (size_t)b * PACK_EMB_STRIDE + 8 + (size_t)tid * 8, q4sdp::dp_pack8(f));
 }
 
-// Non-DirectPush fallback: Single-AR Token + Normalized Embedding Pack/Unpack
-__global__ void __launch_bounds__(256)
-k_pick_pack_with_embed(
-    const float* __restrict__ pairs,
-    const __half* __restrict__ emb_w,
-    const int64_t* __restrict__ uva_ptr_gpu,
-    const __half* __restrict__ hc_enorm_w,
-    __half* __restrict__ packed_out,
-    int emb_vstart,
-    int emb_vsize,
-    int rank,
-    int B,
-    float eps) {
-  __shared__ float sm[8];
-  __shared__ int s_lid;
-  const int r = blockIdx.x;
-  const int b = blockIdx.y;
-  const int tid = threadIdx.x;
-  __half* dst = packed_out + ((int64_t)r * B + b) * PACK_EMB_STRIDE;
-
-  if (r != rank) {
-    uint4* dst4 = reinterpret_cast<uint4*>(dst);
-    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-    for (int i = tid; i < PACK_EMB_STRIDE / 8; i += 256) dst4[i] = z;
-    return;
-  }
-
-  if (tid == 0) {
-    const float val = pairs[(int64_t)b * 2];
-    const int gid = (int)lrintf(pairs[(int64_t)b * 2 + 1]);
-    const uint32_t vb = __float_as_uint(val);
-    const uint32_t tb = (uint32_t)(gid >= 0 ? gid : 0);
-    dst[0] = __float2half_rn((float)(vb & 2047u));
-    dst[1] = __float2half_rn((float)((vb >> 11) & 2047u));
-    dst[2] = __float2half_rn((float)((vb >> 22) & 1023u));
-    dst[3] = __float2half_rn((float)(tb & 2047u));
-    dst[4] = __float2half_rn((float)((tb >> 11) & 2047u));
-    dst[5] = __float2half_rn(0.f);
-    dst[6] = __float2half_rn(0.f);
-    dst[7] = __float2half_rn(0.f);
-    int lid = gid - emb_vstart;
-    if (lid < 0) lid = 0;
-    if (lid >= emb_vsize) lid = emb_vsize - 1;
-    s_lid = lid;
-  }
-  __syncthreads();
-
-  const __half* emb_base = uva_ptr_gpu
-      ? reinterpret_cast<const __half*>((uintptr_t)(*uva_ptr_gpu))
-      : emb_w;
-  const uint4 ev = reinterpret_cast<const uint4*>(emb_base + (int64_t)s_lid * H_DIM)[tid];
-  float f[8];
-  q4sdp::dp_unpack8(ev, f);
-  float ss = 0.f;
-#pragma unroll
-  for (int e = 0; e < 8; e++) ss = fmaf(f[e], f[e], ss);
-  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
-  float wf[8];
-  q4sdp::dp_unpack8(__ldg(reinterpret_cast<const uint4*>(hc_enorm_w) + tid), wf);
-#pragma unroll
-  for (int e = 0; e < 8; e++) f[e] = f[e] * inv * (1.0f + wf[e]);
-  reinterpret_cast<uint4*>(dst + 8)[tid] = q4sdp::dp_pack8(f);
-}
-
-__global__ void __launch_bounds__(256)
-k_unpack_tok_and_e(
-    const __half* __restrict__ packed_in,
-    int64_t* __restrict__ draft_tokens,
-    __half* __restrict__ e_norm_out,
-    int draft_stride,
-    int step,
-    int B,
-    int world) {
-  __shared__ int s_best_r;
-  const int b = blockIdx.x;
-  const int tid = threadIdx.x;
-
-  if (tid == 0) {
-    float best_v = -INFINITY;
-    int64_t best_t = 0;
-    int best_r = 0;
-    for (int r = 0; r < world; r++) {
-      const __half* p = packed_in + ((int64_t)r * B + b) * PACK_EMB_STRIDE;
-      const uint32_t vb = ((uint32_t)__half2int_rn(p[0]))
-                        | ((uint32_t)__half2int_rn(p[1]) << 11)
-                        | ((uint32_t)__half2int_rn(p[2]) << 22);
-      const float v = __uint_as_float(vb);
-      const int64_t t = ((int64_t)__half2int_rn(p[3])) | ((int64_t)__half2int_rn(p[4]) << 11);
-      if (r == 0 || v > best_v || (v == best_v && t < best_t)) {
-        best_v = v;
-        best_t = t;
-        best_r = r;
-      }
-    }
-    draft_tokens[(int64_t)b * draft_stride + step] = best_t;
-    s_best_r = best_r;
-  }
-  __syncthreads();
-  const uint4* src = reinterpret_cast<const uint4*>(
-      packed_in + ((int64_t)s_best_r * B + b) * PACK_EMB_STRIDE + 8);
-  reinterpret_cast<uint4*>(e_norm_out + (int64_t)b * H_DIM)[tid] = src[tid];
-}
-
 // =================================================================================================
 // 10. NVFP4 KV quantize helper (for unit tests / standalone verification)
 //     Quantizes dense FP16 K/V [N, 256] into NVFP4 [N, 144] uint8 + gscale [N] fp32!
@@ -3643,44 +3540,6 @@ void q4s_dfly2_pick_pack_direct_push(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_pick_pack_direct_push failed");
 }
 
-void q4s_dfly2_pick_pack_with_embed(
-    torch::Tensor pairs, torch::Tensor emb_w, c10::optional<torch::Tensor> uva_ptr_gpu,
-    int64_t emb_vsize, torch::Tensor hc_enorm_w, torch::Tensor packed_out,
-    int64_t emb_vstart, int64_t rank, int64_t world, double eps) {
-  const int B = (int)pairs.size(0);
-  if (B <= 0) return;
-  const bool use_uva = uva_ptr_gpu.has_value() && uva_ptr_gpu->numel() > 0;
-  TORCH_CHECK(pairs.is_contiguous() && pairs.dtype() == torch::kFloat && pairs.size(1) == 2);
-  TORCH_CHECK(emb_vsize > 0);
-  TORCH_CHECK(packed_out.is_contiguous() && packed_out.dtype() == torch::kHalf
-              && packed_out.numel() == world * B * PACK_EMB_STRIDE);
-  const at::cuda::CUDAGuard guard(pairs.device());
-  k_pick_pack_with_embed<<<dim3((unsigned)world, (unsigned)B), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      pairs.data_ptr<float>(),
-      use_uva ? nullptr : reinterpret_cast<const __half*>(emb_w.data_ptr<at::Half>()),
-      use_uva ? uva_ptr_gpu->data_ptr<int64_t>() : nullptr,
-      reinterpret_cast<const __half*>(hc_enorm_w.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(packed_out.data_ptr<at::Half>()),
-      (int)emb_vstart, (int)emb_vsize, (int)rank, B, (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_pick_pack_with_embed failed");
-}
-
-void q4s_dfly2_unpack_tok_and_e(
-    torch::Tensor packed_in, torch::Tensor draft_tokens, torch::Tensor e_norm_out,
-    int64_t step, int64_t world) {
-  const int B = (int)e_norm_out.size(0);
-  if (B <= 0) return;
-  TORCH_CHECK(packed_in.is_contiguous() && packed_in.dtype() == torch::kHalf
-              && packed_in.numel() == world * B * PACK_EMB_STRIDE);
-  const at::cuda::CUDAGuard guard(e_norm_out.device());
-  k_unpack_tok_and_e<<<(unsigned)B, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __half*>(packed_in.data_ptr<at::Half>()),
-      draft_tokens.data_ptr<int64_t>(),
-      reinterpret_cast<__half*>(e_norm_out.data_ptr<at::Half>()),
-      (int)draft_tokens.stride(0), (int)step, B, (int)world);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "q4s_dfly2_unpack_tok_and_e failed");
-}
-
 std::tuple<torch::Tensor, torch::Tensor> q4s_nvfp4_quantize_rows(torch::Tensor x) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.dim() == 2 && x.size(1) == HD && x.is_contiguous());
   const int N = (int)x.size(0);
@@ -3754,7 +3613,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_c_r2_prep_init", &q4s_dfly2_stage_c_r2_prep_init);
   m.def("gemma_rmsnorm_res", &q4s_dfly2_gemma_rmsnorm_res);
   m.def("pick_pack_direct_push", &q4s_dfly2_pick_pack_direct_push);
-  m.def("pick_pack_with_embed", &q4s_dfly2_pick_pack_with_embed);
-  m.def("unpack_tok_and_e", &q4s_dfly2_unpack_tok_and_e);
   m.def("nvfp4_quantize_rows", &q4s_nvfp4_quantize_rows);
 }

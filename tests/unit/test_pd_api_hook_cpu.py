@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.machinery
-import os
 import sys
 import types
 from dataclasses import dataclass

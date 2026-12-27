@@ -1,6 +1,6 @@
-"""HoneycombTieredOffloadingSpec: 3-tier hybrid KV offloading with atomic Host-UVA refine.
+"""NEUROMANCE 3-tier hybrid KV offloading (`NeuromanceTieredOffloadingSpec`) with atomic Host-UVA refine.
 
-Extends 1Cat-vLLM's ``TieringOffloadingSpec`` without modifying site-packages:
+Extends vLLM / 1Cat-vLLM's ``TieringOffloadingSpec`` without modifying site-packages:
   1. Reserves deterministic tail space in the attention KV group's
      ``SharedOffloadRegion`` for Honeycomb's Host-UVA refinement slab (Q4S
      ``host_kv16``, Q27 ``_ts_host_slab``, Inkling ``pool[0]``).
@@ -174,7 +174,93 @@ def _compute_dp_invariant_layout_hash(
     return hashlib.sha256(raw).hexdigest()
 
 
-class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
+class _RefineStreamMixin:
+    """Shared Host-UVA refine group resolution, dedicated-stream dispatch, and shutdown."""
+
+    _refine_plan: RefinePlan
+    _refine_views_map: dict[int, list[Any]]
+    _resolved_groups: dict[int, ResolvedRefineGroup]
+    _refine_stream: torch.cuda.Stream | None
+
+    def _init_refine_stream(
+        self, refine_plan: RefinePlan, refine_views_map: dict[int, list[Any]]
+    ) -> None:
+        self._refine_plan = refine_plan
+        self._refine_views_map = refine_views_map
+        self._resolved_groups = {}
+        # Dedicated stream so Host-RAM H2H refine copies overlap 100% with GPU PCIe DMA
+        self._refine_stream = None
+
+    def _refine_group_context(
+        self, group_idx: int
+    ) -> tuple[int, torch.Tensor | None, str]:
+        raise NotImplementedError
+
+    def _get_resolved(self, group_idx: int) -> ResolvedRefineGroup:
+        res = self._resolved_groups.get(group_idx)
+        if res is not None:
+            return res
+        num_gpu_blocks, sample_gpu, log_tag = self._refine_group_context(group_idx)
+        res = resolve_refine_group(
+            self._refine_plan,
+            group_idx,
+            num_gpu_blocks,
+            gpu_group_sample_tensor=sample_gpu,
+        )
+        expected = len(self._refine_views_map[group_idx])
+        assert len(res.slab_views) == expected, (
+            f"{log_tag}: resolved slab count {len(res.slab_views)} != "
+            f"CPU refine views {expected}"
+        )
+        self._resolved_groups[group_idx] = res
+        return res
+
+    def _dispatch_refine_stream(
+        self,
+        ref_src: np.ndarray,
+        ref_dst: np.ndarray,
+        ref_sizes: np.ndarray,
+        *,
+        compute_stream: torch.cuda.Stream,
+        prev_end_event: Any,
+        is_src_access_order_any: bool,
+        join_stream: torch.cuda.Stream,
+    ) -> None:
+        if self._refine_stream is None:
+            self._refine_stream = torch.cuda.Stream()
+        rstream = self._refine_stream
+        rstream.wait_stream(compute_stream)
+        if prev_end_event is not None:
+            rstream.wait_event(prev_end_event)
+        with torch.cuda.stream(rstream):
+            dispatch_refine_copies(
+                ref_src,
+                ref_dst,
+                ref_sizes,
+                rstream,
+                is_src_access_order_any=is_src_access_order_any,
+            )
+        join_stream.wait_stream(rstream)
+
+    @staticmethod
+    def _invalidate_hot_maps(
+        hot_map_invalidations: list[tuple[list[torch.Tensor], np.ndarray]],
+    ) -> None:
+        for hot_maps, dst_gpu_ids in hot_map_invalidations:
+            if len(dst_gpu_ids) == 0:
+                continue
+            idx_t = torch.from_numpy(dst_gpu_ids).to(device=hot_maps[0].device)
+            for hm in hot_maps:
+                hm.index_fill_(0, idx_t, -1)
+
+    def shutdown(self) -> None:
+        self._resolved_groups.clear()
+        self._refine_views_map.clear()
+        super().shutdown()  # type: ignore[misc]
+        self._refine_stream = None
+
+
+class HoneycombOffloadingHandler(_RefineStreamMixin, SingleDirectionOffloadingHandler):
     """GPU<->CPU handler transferring GPU KV AND Host-UVA refinement slabs atomically."""
 
     def __init__(
@@ -199,18 +285,14 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
             mmap_region=mmap_region,
             group_mmap_regions=group_mmap_regions,
         )
-        self._refine_plan = refine_plan
         # group_idx -> list[int8 CPU tensor view (num_cpu_blocks, per_layer_cpu_bytes)]
         self._refine_cpu_layer_views = refine_cpu_layer_views
         self._num_gpu_blocks = int(num_gpu_blocks)
-        self._resolved_groups: dict[int, ResolvedRefineGroup] = {}
-        # Dedicated stream so Host-RAM H2H refine copies overlap 100% with GPU PCIe DMA
-        self._refine_stream: torch.cuda.Stream | None = None
+        self._init_refine_stream(refine_plan, refine_cpu_layer_views)
 
-    def _get_resolved(self, group_idx: int) -> ResolvedRefineGroup:
-        res = self._resolved_groups.get(group_idx)
-        if res is not None:
-            return res
+    def _refine_group_context(
+        self, group_idx: int
+    ) -> tuple[int, torch.Tensor | None, str]:
         sample_gpu: torch.Tensor | None = None
         refs = self.kv_cache_groups_data_refs[group_idx]
         if refs:
@@ -218,18 +300,130 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
             sample_gpu = (
                 self.src_tensors[t_idx] if self.gpu_to_cpu else self.dst_tensors[t_idx]
             )
-        res = resolve_refine_group(
-            self._refine_plan,
-            group_idx,
-            self._num_gpu_blocks,
-            gpu_group_sample_tensor=sample_gpu,
+        return self._num_gpu_blocks, sample_gpu, "honeycomb_kv"
+
+    def _fill_ptr_pair(
+        self,
+        group_src: np.ndarray,
+        group_dst: np.ndarray,
+        src_skip: int,
+        dst_skip: int,
+        s_tensor: torch.Tensor,
+        d_tensor: torch.Tensor,
+        src_out: np.ndarray,
+        dst_out: np.ndarray,
+        sizes_out: np.ndarray,
+        nbytes: int,
+    ) -> None:
+        compute_sub_block_ptrs(group_src, self.src_block_size_factor, src_out, s_tensor, skip_count=src_skip)
+        compute_sub_block_ptrs(group_dst, self.dst_block_size_factor, dst_out, d_tensor, skip_count=dst_skip)
+        sizes_out[:] = nbytes
+
+    def _append_group_refine_ops(
+        self,
+        gid: int,
+        group_src: np.ndarray,
+        group_dst: np.ndarray,
+        src_skip: int,
+        dst_skip: int,
+        group_size: int,
+        ref_src: np.ndarray,
+        ref_dst: np.ndarray,
+        ref_sizes: np.ndarray,
+        ref_op_idx: int,
+        hot_map_invalidations: list[tuple[list[torch.Tensor], np.ndarray]],
+    ) -> tuple[int, int]:
+        resolved = self._get_resolved(gid)
+        layer_bytes = resolved.per_layer_gpu_block_bytes
+        added_bytes = 0
+        for slab_view, cpu_view in zip(resolved.slab_views, self._refine_cpu_layer_views[gid]):
+            end_idx = ref_op_idx + group_size
+            s_t, d_t = (slab_view, cpu_view) if self.gpu_to_cpu else (cpu_view, slab_view)
+            self._fill_ptr_pair(
+                group_src, group_dst, src_skip, dst_skip, s_t, d_t,
+                ref_src[ref_op_idx:end_idx], ref_dst[ref_op_idx:end_idx],
+                ref_sizes[ref_op_idx:end_idx], layer_bytes,
+            )
+            added_bytes += group_size * layer_bytes
+            ref_op_idx = end_idx
+        if (not self.gpu_to_cpu) and resolved.hot_map_views:
+            hot_map_invalidations.append(
+                (resolved.hot_map_views, np.asarray(group_dst, dtype=np.int64))
+            )
+        return ref_op_idx, added_bytes
+
+    def _collect_transfer_ops(
+        self,
+        src_blocks: np.ndarray,
+        dst_blocks: np.ndarray,
+        group_sizes: list[int],
+        block_indices: list[int],
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        list[tuple[list[torch.Tensor], np.ndarray]],
+        int,
+    ]:
+        num_src_blocks, num_dst_blocks = len(src_blocks), len(dst_blocks)
+        num_gpu_ops = sum(
+            gs * len(refs) for gs, refs in zip(group_sizes, self.kv_cache_groups_data_refs) if gs
         )
-        assert len(res.slab_views) == len(self._refine_cpu_layer_views[group_idx]), (
-            f"honeycomb_kv: resolved slab count {len(res.slab_views)} != "
-            f"CPU refine views {len(self._refine_cpu_layer_views[group_idx])}"
+        num_ref_ops = sum(
+            gs * len(self._refine_cpu_layer_views[gid])
+            for gid, gs in enumerate(group_sizes)
+            if gs and gid in self._refine_cpu_layer_views
         )
-        self._resolved_groups[group_idx] = res
-        return res
+
+        all_src = np.empty(num_gpu_ops, dtype=np.int64)
+        all_dst = np.empty(num_gpu_ops, dtype=np.int64)
+        all_sizes = np.empty(num_gpu_ops, dtype=np.int64)
+        ref_src = np.empty(num_ref_ops, dtype=np.int64)
+        ref_dst = np.empty(num_ref_ops, dtype=np.int64)
+        ref_sizes = np.empty(num_ref_ops, dtype=np.int64)
+        hot_map_invalidations: list[tuple[list[torch.Tensor], np.ndarray]] = []
+        src_offset = dst_offset = gpu_op_idx = ref_op_idx = num_transfer_bytes = 0
+
+        for gid, (group_size, block_idx, group_data_refs) in enumerate(
+            zip(group_sizes, block_indices, self.kv_cache_groups_data_refs)
+        ):
+            if group_size == 0:
+                continue
+            src_skip = block_idx % self.src_block_size_factor
+            dst_skip = block_idx % self.dst_block_size_factor
+            src_end = src_offset + cdiv(group_size + src_skip, self.src_block_size_factor)
+            dst_end = dst_offset + cdiv(group_size + dst_skip, self.dst_block_size_factor)
+            assert src_end <= num_src_blocks and dst_end <= num_dst_blocks
+            group_src, group_dst = src_blocks[src_offset:src_end], dst_blocks[dst_offset:dst_end]
+
+            # 1. Standard GPU KV canonical tensors
+            for data_ref in group_data_refs:
+                end_idx = gpu_op_idx + group_size
+                self._fill_ptr_pair(
+                    group_src, group_dst, src_skip, dst_skip,
+                    self.src_tensors[data_ref.tensor_idx], self.dst_tensors[data_ref.tensor_idx],
+                    all_src[gpu_op_idx:end_idx], all_dst[gpu_op_idx:end_idx],
+                    all_sizes[gpu_op_idx:end_idx], data_ref.page_size_bytes,
+                )
+                num_transfer_bytes += group_size * data_ref.page_size_bytes
+                gpu_op_idx = end_idx
+
+            # 2. NEUROMANCE Host-UVA refinement slabs for this group
+            if gid in self._refine_cpu_layer_views:
+                ref_op_idx, added_bytes = self._append_group_refine_ops(
+                    gid, group_src, group_dst, src_skip, dst_skip, group_size,
+                    ref_src, ref_dst, ref_sizes, ref_op_idx, hot_map_invalidations,
+                )
+                num_transfer_bytes += added_bytes
+
+            src_offset, dst_offset = src_end, dst_end
+
+        assert src_offset == num_src_blocks and dst_offset == num_dst_blocks
+        assert gpu_op_idx == num_gpu_ops and ref_op_idx == num_ref_ops
+        return all_src, all_dst, all_sizes, ref_src, ref_dst, ref_sizes, hot_map_invalidations, num_transfer_bytes
 
     @override
     def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
@@ -237,147 +431,25 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
 
-        src_blocks = src_spec.block_ids
-        dst_blocks = dst_spec.block_ids
-        assert src_blocks.ndim == 1
-        assert dst_blocks.ndim == 1
-
-        num_src_blocks = len(src_blocks)
-        num_dst_blocks = len(dst_blocks)
+        src_blocks, dst_blocks = src_spec.block_ids, dst_spec.block_ids
+        assert src_blocks.ndim == 1 and dst_blocks.ndim == 1
 
         gpu_spec = src_spec if self.gpu_to_cpu else dst_spec
         assert isinstance(gpu_spec, GPULoadStoreSpec)
-        group_sizes = gpu_spec.group_sizes
-        block_indices = gpu_spec.block_indices
+        group_sizes, block_indices = gpu_spec.group_sizes, gpu_spec.block_indices
         assert len(group_sizes) == len(self.kv_cache_groups_data_refs)
         assert len(block_indices) == len(self.kv_cache_groups_data_refs)
 
-        # Count GPU KV copy ops and Host-UVA refine copy ops
-        num_gpu_ops = 0
-        num_ref_ops = 0
-        for gid, (group_size, group_data_refs) in enumerate(
-            zip(group_sizes, self.kv_cache_groups_data_refs)
-        ):
-            if group_size == 0:
-                continue
-            num_gpu_ops += group_size * len(group_data_refs)
-            if gid in self._refine_cpu_layer_views:
-                num_ref_ops += group_size * len(self._refine_cpu_layer_views[gid])
-
-        all_src = np.empty(num_gpu_ops, dtype=np.int64)
-        all_dst = np.empty(num_gpu_ops, dtype=np.int64)
-        all_sizes = np.empty(num_gpu_ops, dtype=np.int64)
-
-        ref_src = np.empty(num_ref_ops, dtype=np.int64)
-        ref_dst = np.empty(num_ref_ops, dtype=np.int64)
-        ref_sizes = np.empty(num_ref_ops, dtype=np.int64)
-
-        hot_map_invalidations: list[tuple[list[torch.Tensor], np.ndarray]] = []
-
-        src_offset = 0
-        dst_offset = 0
-        gpu_op_idx = 0
-        ref_op_idx = 0
-        num_transfer_bytes = 0
-
-        for gid, (group_size, block_idx, group_data_refs) in enumerate(
-            zip(group_sizes, block_indices, self.kv_cache_groups_data_refs)
-        ):
-            if group_size == 0:
-                continue
-
-            src_skip = block_idx % self.src_block_size_factor
-            dst_skip = block_idx % self.dst_block_size_factor
-            src_cnt = cdiv(group_size + src_skip, self.src_block_size_factor)
-            dst_cnt = cdiv(group_size + dst_skip, self.dst_block_size_factor)
-
-            src_end = src_offset + src_cnt
-            dst_end = dst_offset + dst_cnt
-            assert src_end <= num_src_blocks
-            assert dst_end <= num_dst_blocks
-
-            group_src = src_blocks[src_offset:src_end]
-            group_dst = dst_blocks[dst_offset:dst_end]
-
-            # 1. Standard GPU KV canonical tensors
-            for data_ref in group_data_refs:
-                t_idx = data_ref.tensor_idx
-                end_idx = gpu_op_idx + group_size
-                compute_sub_block_ptrs(
-                    group_src,
-                    self.src_block_size_factor,
-                    all_src[gpu_op_idx:end_idx],
-                    self.src_tensors[t_idx],
-                    skip_count=src_skip,
-                )
-                compute_sub_block_ptrs(
-                    group_dst,
-                    self.dst_block_size_factor,
-                    all_dst[gpu_op_idx:end_idx],
-                    self.dst_tensors[t_idx],
-                    skip_count=dst_skip,
-                )
-                all_sizes[gpu_op_idx:end_idx] = data_ref.page_size_bytes
-                num_transfer_bytes += group_size * data_ref.page_size_bytes
-                gpu_op_idx = end_idx
-
-            # 2. Honeycomb Host-UVA refinement slabs for this group
-            if gid in self._refine_cpu_layer_views:
-                resolved = self._get_resolved(gid)
-                cpu_views = self._refine_cpu_layer_views[gid]
-                layer_bytes = resolved.per_layer_gpu_block_bytes
-
-                for slab_view, cpu_view in zip(resolved.slab_views, cpu_views):
-                    end_idx = ref_op_idx + group_size
-                    s_tensor = slab_view if self.gpu_to_cpu else cpu_view
-                    d_tensor = cpu_view if self.gpu_to_cpu else slab_view
-                    compute_sub_block_ptrs(
-                        group_src,
-                        self.src_block_size_factor,
-                        ref_src[ref_op_idx:end_idx],
-                        s_tensor,
-                        skip_count=src_skip,
-                    )
-                    compute_sub_block_ptrs(
-                        group_dst,
-                        self.dst_block_size_factor,
-                        ref_dst[ref_op_idx:end_idx],
-                        d_tensor,
-                        skip_count=dst_skip,
-                    )
-                    ref_sizes[ref_op_idx:end_idx] = layer_bytes
-                    num_transfer_bytes += group_size * layer_bytes
-                    ref_op_idx = end_idx
-
-                # On CPU->GPU reload, invalidate TS-QJL2 GPU hot_map entries for dst GPU blocks
-                if (not self.gpu_to_cpu) and resolved.hot_map_views:
-                    hot_map_invalidations.append(
-                        (resolved.hot_map_views, np.asarray(group_dst, dtype=np.int64))
-                    )
-
-            src_offset = src_end
-            dst_offset = dst_end
-
-        assert src_offset == num_src_blocks
-        assert dst_offset == num_dst_blocks
-        assert gpu_op_idx == num_gpu_ops
-        assert ref_op_idx == num_ref_ops
-
-        batch_src = torch.from_numpy(all_src)
-        batch_dst = torch.from_numpy(all_dst)
-        batch_sizes = torch.from_numpy(all_sizes)
+        (
+            all_src, all_dst, all_sizes,
+            ref_src, ref_dst, ref_sizes,
+            hot_map_invalidations, num_transfer_bytes,
+        ) = self._collect_transfer_ops(src_blocks, dst_blocks, group_sizes, block_indices)
+        num_gpu_ops, num_ref_ops = len(all_src), len(ref_src)
 
         stream = self._stream_pool.pop() if self._stream_pool else torch.cuda.Stream()
-        start_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
-        end_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
+        start_event = self._event_pool.pop() if self._event_pool else torch.Event(enable_timing=True)
+        end_event = self._event_pool.pop() if self._event_pool else torch.Event(enable_timing=True)
 
         # Wait for compute stream (D2H waits for KV+Host-UVA writes; H2D waits for zeroing)
         compute_stream = torch.cuda.current_stream()
@@ -391,37 +463,23 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
             start_event.record(stream)
             if num_gpu_ops > 0:
                 ops.swap_blocks_batch(
-                    batch_src,
-                    batch_dst,
-                    batch_sizes,
+                    torch.from_numpy(all_src),
+                    torch.from_numpy(all_dst),
+                    torch.from_numpy(all_sizes),
                     is_src_access_order_any=is_src_access_order_any,
                 )
 
         if num_ref_ops > 0:
-            if self._refine_stream is None:
-                self._refine_stream = torch.cuda.Stream()
-            rstream = self._refine_stream
-            rstream.wait_stream(compute_stream)
-            if last_event is not None:
-                rstream.wait_event(last_event)
-            with torch.cuda.stream(rstream):
-                dispatch_refine_copies(
-                    ref_src,
-                    ref_dst,
-                    ref_sizes,
-                    rstream,
-                    is_src_access_order_any=is_src_access_order_any,
-                )
-            stream.wait_stream(rstream)
+            self._dispatch_refine_stream(
+                ref_src, ref_dst, ref_sizes,
+                compute_stream=compute_stream,
+                prev_end_event=last_event,
+                is_src_access_order_any=is_src_access_order_any,
+                join_stream=stream,
+            )
 
         with torch.cuda.stream(stream):
-            for hot_maps, dst_gpu_ids in hot_map_invalidations:
-                if len(dst_gpu_ids) == 0:
-                    continue
-                dev = hot_maps[0].device
-                idx_t = torch.from_numpy(dst_gpu_ids).to(device=dev)
-                for hm in hot_maps:
-                    hm.index_fill_(0, idx_t, -1)
+            self._invalidate_hot_maps(hot_map_invalidations)
             end_event.record(stream)
 
         self._transfer_events[job_id] = end_event
@@ -435,13 +493,6 @@ class HoneycombOffloadingHandler(SingleDirectionOffloadingHandler):
             )
         )
         return True
-
-    @override
-    def shutdown(self) -> None:
-        self._resolved_groups.clear()
-        self._refine_cpu_layer_views.clear()
-        super().shutdown()
-        self._refine_stream = None
 
 
 if not _LEGACY_HANDLERS_API:
@@ -467,7 +518,9 @@ if not _LEGACY_HANDLERS_API:
         iter_pointer_groups as _v035_iter_pointer_groups,
     )
 
-    class _NeuromanceV035SingleDirectionHandler(_V035SingleDirectionHandler):
+    class _NeuromanceV035SingleDirectionHandler(
+        _RefineStreamMixin, _V035SingleDirectionHandler
+    ):
         """vLLM 0.35+ GPU<->CPU handler carrying Host-UVA refine slabs atomically."""
 
         def __init__(
@@ -479,41 +532,28 @@ if not _LEGACY_HANDLERS_API:
             **kwargs: Any,
         ) -> None:
             super().__init__(**kwargs)
-            self._refine_plan = refine_plan
             self._refine_cpu_rows = refine_cpu_rows
             # pos -> (base_ptr_u64, row_stride_bytes, num_gpu_blocks, sample_gpu_tensor)
             self._group_gpu_geom = group_gpu_geom
-            self._resolved_groups: dict[int, ResolvedRefineGroup] = {}
-            self._refine_stream: torch.cuda.Stream | None = None
+            self._init_refine_stream(refine_plan, refine_cpu_rows)
 
-        def _get_resolved(self, group_idx: int) -> ResolvedRefineGroup:
-            res = self._resolved_groups.get(group_idx)
-            if res is not None:
-                return res
+        def _refine_group_context(
+            self, group_idx: int
+        ) -> tuple[int, torch.Tensor | None, str]:
             _, _, num_gpu_blocks, sample_gpu = self._group_gpu_geom[group_idx]
-            res = resolve_refine_group(
-                self._refine_plan,
-                group_idx,
-                num_gpu_blocks,
-                gpu_group_sample_tensor=sample_gpu,
-            )
-            assert len(res.slab_views) == len(self._refine_cpu_rows[group_idx]), (
-                f"neuromance_kv: resolved slab count {len(res.slab_views)} != "
-                f"CPU refine views {len(self._refine_cpu_rows[group_idx])}"
-            )
-            self._resolved_groups[group_idx] = res
-            return res
+            return num_gpu_blocks, sample_gpu, "neuromance_kv"
 
-        def transfer_async(
+        def _plan_refine_copies(
             self,
-            job_id: int,
             device_ptrs: _V035DevicePointers,
             cpu_spec: _V035BlockIDsLoadStoreSpec,
-        ) -> bool:
-            if self._fatal is not None:
-                return False
-
-            # Plan Host-UVA refinement slab copies for every refine group present in this transfer.
+        ) -> tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            list[tuple[list[torch.Tensor], np.ndarray]],
+            int,
+        ] | None:
             cpu_blocks = cpu_spec.block_ids
             num_ref_ops = 0
             group_entries: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []
@@ -534,64 +574,56 @@ if not _LEGACY_HANDLERS_API:
                         f"neuromance_kv: gpu block id out of range [0, {num_gpu_blocks})"
                     )
                     group_entries.append(
-                        (
-                            g.group_idx,
-                            gpu_ids,
-                            cpu_blocks[cpu_offset:cpu_end],
-                            g.group_size,
-                            g.skip,
-                        )
+                        (g.group_idx, gpu_ids, cpu_blocks[cpu_offset:cpu_end], g.group_size, g.skip)
                     )
                     num_ref_ops += g.group_size * len(self._refine_cpu_rows[g.group_idx])
                 cpu_offset = cpu_end
 
             if num_ref_ops == 0:
-                return super().transfer_async(job_id, device_ptrs, cpu_spec)
+                return None
 
             ref_src = np.empty(num_ref_ops, dtype=np.uint64)
             ref_dst = np.empty(num_ref_ops, dtype=np.uint64)
             ref_sizes = np.empty(num_ref_ops, dtype=np.int64)
             hot_map_invalidations: list[tuple[list[torch.Tensor], np.ndarray]] = []
-            ref_op_idx = 0
-            ref_bytes = 0
-
+            ref_op_idx = ref_bytes = 0
+            slab_arr, cpu_arr = (
+                (ref_src, ref_dst) if self.device_to_cpu else (ref_dst, ref_src)
+            )
             for gid, gpu_ids, grp_cpu_blocks, group_size, cpu_skip in group_entries:
                 resolved = self._get_resolved(gid)
-                cpu_rows_list = self._refine_cpu_rows[gid]
                 layer_bytes = resolved.per_layer_gpu_block_bytes
                 gpu_ids_u64 = gpu_ids.astype(np.uint64)
-
-                for slab_view, cpu_row in zip(resolved.slab_views, cpu_rows_list):
+                for slab_view, cpu_row in zip(resolved.slab_views, self._refine_cpu_rows[gid]):
                     end_idx = ref_op_idx + group_size
-                    slab_base = np.uint64(slab_view.data_ptr())
-                    slab_stride = np.uint64(slab_view.stride(0) * slab_view.element_size())
-                    slab_ptrs = slab_base + gpu_ids_u64 * slab_stride
-                    if self.device_to_cpu:
-                        ref_src[ref_op_idx:end_idx] = slab_ptrs
-                        _v035_compute_sub_block_ptrs(
-                            grp_cpu_blocks,
-                            self.blocks_per_chunk,
-                            ref_dst[ref_op_idx:end_idx],
-                            cpu_row,
-                            skip_count=cpu_skip,
-                        )
-                    else:
-                        _v035_compute_sub_block_ptrs(
-                            grp_cpu_blocks,
-                            self.blocks_per_chunk,
-                            ref_src[ref_op_idx:end_idx],
-                            cpu_row,
-                            skip_count=cpu_skip,
-                        )
-                        ref_dst[ref_op_idx:end_idx] = slab_ptrs
+                    slab_arr[ref_op_idx:end_idx] = np.uint64(slab_view.data_ptr()) + gpu_ids_u64 * np.uint64(
+                        slab_view.stride(0) * slab_view.element_size()
+                    )
+                    _v035_compute_sub_block_ptrs(
+                        grp_cpu_blocks, self.blocks_per_chunk, cpu_arr[ref_op_idx:end_idx],
+                        cpu_row, skip_count=cpu_skip,
+                    )
                     ref_sizes[ref_op_idx:end_idx] = layer_bytes
                     ref_bytes += group_size * layer_bytes
                     ref_op_idx = end_idx
-
                 if (not self.device_to_cpu) and resolved.hot_map_views:
                     hot_map_invalidations.append((resolved.hot_map_views, gpu_ids))
-
             assert ref_op_idx == num_ref_ops
+            return ref_src, ref_dst, ref_sizes, hot_map_invalidations, ref_bytes
+
+        def transfer_async(
+            self,
+            job_id: int,
+            device_ptrs: _V035DevicePointers,
+            cpu_spec: _V035BlockIDsLoadStoreSpec,
+        ) -> bool:
+            if self._fatal is not None:
+                return False
+
+            planned = self._plan_refine_copies(device_ptrs, cpu_spec)
+            if planned is None:
+                return super().transfer_async(job_id, device_ptrs, cpu_spec)
+            ref_src, ref_dst, ref_sizes, hot_map_invalidations, ref_bytes = planned
 
             compute_stream = torch.cuda.current_stream()
             prev_end_event = (
@@ -615,43 +647,22 @@ if not _LEGACY_HANDLERS_API:
                     "neuromance_kv: expected TorchCopyStream with _stream/_end for atomic refine"
                 )
 
-            if self._refine_stream is None:
-                self._refine_stream = torch.cuda.Stream()
-            rstream = self._refine_stream
-            rstream.wait_stream(compute_stream)
-            if prev_end_event is not None:
-                rstream.wait_event(prev_end_event)
-
-            is_src_access_order_any = not self.device_to_cpu
-            with torch.cuda.stream(rstream):
-                dispatch_refine_copies(
-                    ref_src,
-                    ref_dst,
-                    ref_sizes,
-                    rstream,
-                    is_src_access_order_any=is_src_access_order_any,
-                )
-
             # Join refine stream onto transfer stream and re-record end event so
             # done() / synchronize() / make_compute_wait() cover BOTH GPU KV & Host-UVA!
-            t_stream.wait_stream(rstream)
+            self._dispatch_refine_stream(
+                ref_src,
+                ref_dst,
+                ref_sizes,
+                compute_stream=compute_stream,
+                prev_end_event=prev_end_event,
+                is_src_access_order_any=not self.device_to_cpu,
+                join_stream=t_stream,
+            )
             with torch.cuda.stream(t_stream):
-                for hot_maps, dst_gpu_ids in hot_map_invalidations:
-                    if len(dst_gpu_ids) == 0:
-                        continue
-                    dev = hot_maps[0].device
-                    idx_t = torch.from_numpy(dst_gpu_ids).to(device=dev)
-                    for hm in hot_maps:
-                        hm.index_fill_(0, idx_t, -1)
+                self._invalidate_hot_maps(hot_map_invalidations)
                 t_end.record(t_stream)
             transfer.num_bytes += ref_bytes
             return True
-
-        def shutdown(self) -> None:
-            self._resolved_groups.clear()
-            self._refine_cpu_rows.clear()
-            super().shutdown()
-            self._refine_stream = None
 
     class _NeuromanceV035CPUOffloadingWorker(_V035CPUOffloadingWorker):
         """CPUOffloadingWorker using _NeuromanceV035SingleDirectionHandler."""
@@ -705,98 +716,93 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
 
     def __init__(self, vllm_config: Any, kv_cache_config: Any = None) -> None:
         if kv_cache_config is None:
-            # Vendored vLLM 0.35+ API: TieringOffloadingSpec(config: OffloadingConfig)
-            super().__init__(vllm_config)
-            self.page_align_bytes: int = int(
-                self.extra_config.get("page_align_bytes", 4096)
-            )
-            include_refine = bool(self.extra_config.get("include_host_refine", True))
-            cfg = vllm_config
-            self.refine_plan = discover_refine_plan_v035(
-                cfg, include_host_refine=include_refine
-            )
-            if self.refine_plan.has_refine and self.cpu_page_size_per_worker > 0:
-                total_extra = sum(self.refine_plan.group_extra_bytes.values())
-                cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
-                world_size = int(cfg.parallel.world_size)
-                region_copies = (
-                    world_size // int(cfg.parallel.local_world_size)
-                    if self.replicated_layout
-                    else 1
-                )
-                region_budget = cpu_bytes_to_use // max(1, region_copies)
-                num_copies = self._num_kv_copies()
-                self.cpu_page_size_per_worker = _align_up(
-                    self.cpu_page_size_per_worker + total_extra,
-                    self.page_align_bytes,
-                )
-                aligned_chunk = _align_up(
-                    self.cpu_page_size_per_worker * num_copies,
-                    self.BLOCK_SIZE_ALIGNMENT,
-                )
-                if (
-                    self.SHARED_REGION_PER_RANK
-                    and self._uses_shared_region()
-                    and not self.replicated_layout
-                ):
-                    aligned_chunk = world_size * _align_up(
-                        self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
-                    )
-                self.kv_bytes_per_chunk = aligned_chunk
-                if cpu_bytes_to_use > 0:
-                    self.num_chunks = region_budget // aligned_chunk
-                if self.num_chunks < 1:
-                    raise ValueError(
-                        f"NeuromanceTieredOffloadingSpec: cpu_bytes_to_use={cpu_bytes_to_use} "
-                        f"too small for 1 chunk with Host-UVA refine ({aligned_chunk} B)"
-                    )
-                if not _LEGACY_HANDLERS_API:
-                    self.cpu_info = _V035CPUOffloadingInfo.from_config(
-                        cfg, self.num_chunks, self.kv_bytes_per_chunk * region_copies
-                    )
-
-            payload = {
-                "schema": "neuromance-kv-v2",
-                "model": str(getattr(cfg.model, "name", "")),
-                "dtype": str(getattr(cfg.model, "dtype", "")),
-                "tp": int(getattr(cfg.parallel, "tp_size", 1)),
-                "pp": int(getattr(cfg.parallel, "pp_size", 1)),
-                "dcp": int(getattr(cfg.parallel, "dcp_size", 1)),
-                "pcp": int(getattr(cfg.parallel, "pcp_size", 1)),
-                "tokens_per_hash": int(getattr(cfg.cache, "tokens_per_hash", 0)),
-                "blocks_per_chunk": int(getattr(cfg.cache, "blocks_per_chunk", 1)),
-                "worker_kv_bytes_per_block": int(
-                    getattr(cfg, "worker_kv_bytes_per_block", 0)
-                ),
-                "cpu_page_size_per_worker": int(
-                    getattr(self, "cpu_page_size_per_worker", 0)
-                ),
-                "replicated_layout": bool(getattr(cfg, "replicated_layout", False)),
-                "canonical_layout": bool(getattr(cfg, "canonical_layout", False)),
-                "groups": [
-                    {
-                        "gid": int(g.group_id),
-                        "tokens_per_block": int(g.tokens_per_block),
-                        "layers": list(g.layer_names),
-                    }
-                    for g in getattr(cfg, "groups", ())
-                ],
-                "refine": self.refine_plan.signature,
-            }
-            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-                "utf-8"
-            )
-            self.layout_hash = hashlib.sha256(raw).hexdigest()
-            logger.info(
-                "NeuromanceTieredOffloadingSpec (vLLM 0.35+): num_chunks=%d, "
-                "cpu_page_per_worker=%.2f MiB, refine=%s, layout_hash=%s",
-                int(getattr(self, "num_chunks", 0)),
-                int(getattr(self, "cpu_page_size_per_worker", 0)) / (1 << 20),
-                self.refine_plan.signature,
-                self.layout_hash[:12],
-            )
+            self._init_v035(vllm_config)
             return
+        self._init_legacy(vllm_config, kv_cache_config)
 
+    def _init_v035(self, cfg: Any) -> None:
+        """Initialize under vendored vLLM 0.35+ 1-arg ``TieringOffloadingSpec(config)`` API."""
+        super().__init__(cfg)
+        self.page_align_bytes: int = int(self.extra_config.get("page_align_bytes", 4096))
+        include_refine = bool(self.extra_config.get("include_host_refine", True))
+        self.refine_plan = discover_refine_plan_v035(
+            cfg, include_host_refine=include_refine
+        )
+        if self.refine_plan.has_refine and self.cpu_page_size_per_worker > 0:
+            total_extra = sum(self.refine_plan.group_extra_bytes.values())
+            cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+            world_size = int(cfg.parallel.world_size)
+            region_copies = (
+                world_size // int(cfg.parallel.local_world_size)
+                if self.replicated_layout
+                else 1
+            )
+            region_budget = cpu_bytes_to_use // max(1, region_copies)
+            self.cpu_page_size_per_worker = _align_up(
+                self.cpu_page_size_per_worker + total_extra, self.page_align_bytes
+            )
+            aligned_chunk = _align_up(
+                self.cpu_page_size_per_worker * self._num_kv_copies(),
+                self.BLOCK_SIZE_ALIGNMENT,
+            )
+            if (
+                self.SHARED_REGION_PER_RANK
+                and self._uses_shared_region()
+                and not self.replicated_layout
+            ):
+                aligned_chunk = world_size * _align_up(
+                    self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
+                )
+            self.kv_bytes_per_chunk = aligned_chunk
+            if cpu_bytes_to_use > 0:
+                self.num_chunks = region_budget // aligned_chunk
+            if self.num_chunks < 1:
+                raise ValueError(
+                    f"NeuromanceTieredOffloadingSpec: cpu_bytes_to_use={cpu_bytes_to_use} "
+                    f"too small for 1 chunk with Host-UVA refine ({aligned_chunk} B)"
+                )
+            if not _LEGACY_HANDLERS_API:
+                self.cpu_info = _V035CPUOffloadingInfo.from_config(
+                    cfg, self.num_chunks, self.kv_bytes_per_chunk * region_copies
+                )
+
+        payload = {
+            "schema": "neuromance-kv-v2",
+            "model": str(getattr(cfg.model, "name", "")),
+            "dtype": str(getattr(cfg.model, "dtype", "")),
+            "tp": int(getattr(cfg.parallel, "tp_size", 1)),
+            "pp": int(getattr(cfg.parallel, "pp_size", 1)),
+            "dcp": int(getattr(cfg.parallel, "dcp_size", 1)),
+            "pcp": int(getattr(cfg.parallel, "pcp_size", 1)),
+            "tokens_per_hash": int(getattr(cfg.cache, "tokens_per_hash", 0)),
+            "blocks_per_chunk": int(getattr(cfg.cache, "blocks_per_chunk", 1)),
+            "worker_kv_bytes_per_block": int(getattr(cfg, "worker_kv_bytes_per_block", 0)),
+            "cpu_page_size_per_worker": int(getattr(self, "cpu_page_size_per_worker", 0)),
+            "replicated_layout": bool(getattr(cfg, "replicated_layout", False)),
+            "canonical_layout": bool(getattr(cfg, "canonical_layout", False)),
+            "groups": [
+                {
+                    "gid": int(g.group_id),
+                    "tokens_per_block": int(g.tokens_per_block),
+                    "layers": list(g.layer_names),
+                }
+                for g in getattr(cfg, "groups", ())
+            ],
+            "refine": self.refine_plan.signature,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.layout_hash = hashlib.sha256(raw).hexdigest()
+        logger.info(
+            "NeuromanceTieredOffloadingSpec (vLLM 0.35+): num_chunks=%d, "
+            "cpu_page_per_worker=%.2f MiB, refine=%s, layout_hash=%s",
+            int(getattr(self, "num_chunks", 0)),
+            int(getattr(self, "cpu_page_size_per_worker", 0)) / (1 << 20),
+            self.refine_plan.signature,
+            self.layout_hash[:12],
+        )
+
+    def _init_legacy(self, vllm_config: Any, kv_cache_config: Any) -> None:
+        """Initialize under 1Cat-vLLM 1.6.1 2-arg ``TieringOffloadingSpec`` API."""
         super().__init__(vllm_config, kv_cache_config)
 
         include_refine = bool(self.extra_config.get("include_host_refine", True))
@@ -830,75 +836,9 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
         budget_per_worker = cpu_bytes_to_use // world_size
 
         if self.partition_by_group:
-            cacheable_groups = {
-                i: group
-                for i, group in enumerate(kv_cache_config.kv_cache_groups)
-                if group.kv_cache_spec.prefix_cacheable
-            }
-            mamba_groups: set[int] = set()
-            mamba_spec: MambaSpec | None = None
-            for i, group in cacheable_groups.items():
-                spec = group.kv_cache_spec
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = next(iter(spec.kv_cache_specs.values()))
-                if isinstance(spec, MambaSpec):
-                    mamba_groups.add(i)
-                    mamba_spec = spec
-
-            for gid in list(self.cpu_group_page_sizes):
-                extra = self.refine_plan.group_extra_bytes.get(gid, 0)
-                self.cpu_group_page_sizes[gid] = _align_up(
-                    self.cpu_group_page_sizes[gid] + extra, self.page_align_bytes
-                )
-
-            self.cpu_page_size_per_worker = sum(self.cpu_group_page_sizes.values())
-            token_page = sum(
-                page
-                for i, page in self.cpu_group_page_sizes.items()
-                if i not in mamba_groups
+            self._recompute_partitioned_budget(
+                kv_cache_config, cpu_bytes_to_use, world_size, budget_per_worker
             )
-            state_page = sum(self.cpu_group_page_sizes[i] for i in mamba_groups)
-            assert mamba_spec is not None
-            block_size = mamba_spec.block_size * self.block_size_factor
-            alignment_tokens = block_size
-
-            def state_slots(num_token_blocks: int) -> int:
-                return mamba_state_slots(
-                    num_token_blocks,
-                    block_size,
-                    alignment_tokens,
-                    mamba_spec,
-                    self.retention_interval,
-                    self.state_slots_reference_tokens,
-                )
-
-            def bytes_per_worker(num_token_blocks: int) -> int:
-                return (
-                    num_token_blocks * token_page
-                    + state_slots(num_token_blocks) * state_page
-                )
-
-            num_blocks = 0
-            if token_page + state_page > 0:
-                num_blocks = budget_per_worker // (token_page + state_page)
-                while bytes_per_worker(num_blocks + 1) <= budget_per_worker:
-                    num_blocks += 1
-                while num_blocks > 0 and bytes_per_worker(num_blocks) > budget_per_worker:
-                    num_blocks -= 1
-            if num_blocks < 1:
-                raise ValueError(
-                    f"HoneycombTieredOffloadingSpec: cpu_bytes_to_use={cpu_bytes_to_use} "
-                    f"is too small for even 1 grouped block (token_page={token_page} B/rank, "
-                    f"state_page={state_page} B/rank, world_size={world_size})"
-                )
-            self.num_blocks = num_blocks
-            for gid in self.cpu_group_page_sizes:
-                self.cpu_group_num_blocks[gid] = (
-                    state_slots(num_blocks) if gid in mamba_groups else num_blocks
-                )
-            if self.persistent_layout is not None:
-                self.persistent_layout["group_pages"] = dict(self.cpu_group_page_sizes)
-                self.persistent_layout["honeycomb_refine"] = self.refine_plan.signature
         else:
             total_extra = sum(self.refine_plan.group_extra_bytes.values())
             self.cpu_page_size_per_worker = _align_up(
@@ -914,7 +854,7 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
                     f"too small for 1 block ({kv_bytes_per_block} B)"
                 )
 
-        self.layout_hash: str = _compute_dp_invariant_layout_hash(
+        self.layout_hash = _compute_dp_invariant_layout_hash(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             partition_by_group=self.partition_by_group,
@@ -923,7 +863,6 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             cpu_page_size_per_worker=self.cpu_page_size_per_worker,
             refine_plan=self.refine_plan,
         )
-
         logger.info(
             "HoneycombTieredOffloadingSpec: partitioned=%s, num_blocks=%d, "
             "cpu_page_per_worker=%.2f MiB, refine=%s, group_pages=%s, "
@@ -936,6 +875,74 @@ class HoneycombTieredOffloadingSpec(TieringOffloadingSpec):
             self.cpu_group_num_blocks,
             self.layout_hash[:12],
         )
+
+    def _recompute_partitioned_budget(
+        self,
+        kv_cache_config: Any,
+        cpu_bytes_to_use: int,
+        world_size: int,
+        budget_per_worker: int,
+    ) -> None:
+        mamba_groups: set[int] = set()
+        mamba_spec: MambaSpec | None = None
+        for i, group in enumerate(kv_cache_config.kv_cache_groups):
+            if not group.kv_cache_spec.prefix_cacheable:
+                continue
+            spec = group.kv_cache_spec
+            if UniformTypeKVCacheSpecs is not None and isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            if isinstance(spec, MambaSpec):
+                mamba_groups.add(i)
+                mamba_spec = spec
+
+        for gid in list(self.cpu_group_page_sizes):
+            extra = self.refine_plan.group_extra_bytes.get(gid, 0)
+            self.cpu_group_page_sizes[gid] = _align_up(
+                self.cpu_group_page_sizes[gid] + extra, self.page_align_bytes
+            )
+
+        self.cpu_page_size_per_worker = sum(self.cpu_group_page_sizes.values())
+        token_page = sum(
+            page for i, page in self.cpu_group_page_sizes.items() if i not in mamba_groups
+        )
+        state_page = sum(self.cpu_group_page_sizes[i] for i in mamba_groups)
+        assert mamba_spec is not None
+        block_size = mamba_spec.block_size * self.block_size_factor
+
+        def state_slots(num_token_blocks: int) -> int:
+            return mamba_state_slots(
+                num_token_blocks,
+                block_size,
+                block_size,
+                mamba_spec,
+                self.retention_interval,
+                self.state_slots_reference_tokens,
+            )
+
+        def bytes_per_worker(num_token_blocks: int) -> int:
+            return num_token_blocks * token_page + state_slots(num_token_blocks) * state_page
+
+        num_blocks = 0
+        if token_page + state_page > 0:
+            num_blocks = budget_per_worker // (token_page + state_page)
+            while bytes_per_worker(num_blocks + 1) <= budget_per_worker:
+                num_blocks += 1
+            while num_blocks > 0 and bytes_per_worker(num_blocks) > budget_per_worker:
+                num_blocks -= 1
+        if num_blocks < 1:
+            raise ValueError(
+                f"HoneycombTieredOffloadingSpec: cpu_bytes_to_use={cpu_bytes_to_use} "
+                f"is too small for even 1 grouped block (token_page={token_page} B/rank, "
+                f"state_page={state_page} B/rank, world_size={world_size})"
+            )
+        self.num_blocks = num_blocks
+        for gid in self.cpu_group_page_sizes:
+            self.cpu_group_num_blocks[gid] = (
+                state_slots(num_blocks) if gid in mamba_groups else num_blocks
+            )
+        if self.persistent_layout is not None:
+            self.persistent_layout["group_pages"] = dict(self.cpu_group_page_sizes)
+            self.persistent_layout["honeycomb_refine"] = self.refine_plan.signature
 
     def _partition_flash_ring_max_bytes(self, total_max_bytes: int) -> dict[int, int]:
         """Partition Flash Ring max_bytes proportionally across KV groups."""

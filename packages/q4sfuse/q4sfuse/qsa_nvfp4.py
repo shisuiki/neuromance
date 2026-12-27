@@ -37,7 +37,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import os
 from dataclasses import dataclass
@@ -47,28 +46,13 @@ from typing import Any
 import torch
 
 try:
-    from vllm.logger import init_logger
+    from ._utils import env_bool, env_int, get_logger, is_q4s_config as _is_q4s_config
+    from .sm70_build import load_pkg_sm70_ext
+except ImportError:
+    from q4sfuse._utils import env_bool, env_int, get_logger, is_q4s_config as _is_q4s_config
+    from q4sfuse.sm70_build import load_pkg_sm70_ext
 
-    log = init_logger("vllm.q4sfuse.qsa_nvfp4")
-except Exception:
-    log = logging.getLogger("q4sfuse.qsa_nvfp4")
-
-
-def _is_q4s_config(hf_cfg: Any) -> bool:
-    if hf_cfg is None:
-        return False
-    archs = set(getattr(hf_cfg, "architectures", None) or ())
-    if archs & {
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4MoeForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-    }:
-        return True
-    tc = getattr(hf_cfg, "text_config", hf_cfg)
-    mt = str(getattr(tc, "model_type", "") or "").lower()
-    hs = int(getattr(tc, "hidden_size", 0) or 0)
-    return ("qwen4_moe" in mt or "qwen4_exp" in mt) and hs == 2048
+log = get_logger("qsa_nvfp4")
 
 _INSTALLED = False
 _EXT: Any = None
@@ -114,13 +98,35 @@ def host_plane_bytes(prec: int) -> int:
     return 512 if prec == HOST_PREC_FP16 else (288 if prec == HOST_PREC_INT8 else 0)
 
 
+_HOST_KV_PRESETS: dict[str, tuple[int, int]] = {
+    "0": (HOST_PREC_NONE, HOST_PREC_NONE),
+    "none": (HOST_PREC_NONE, HOST_PREC_NONE),
+    "off": (HOST_PREC_NONE, HOST_PREC_NONE),
+    "v8": (HOST_PREC_NONE, HOST_PREC_INT8),
+    "v_int8": (HOST_PREC_NONE, HOST_PREC_INT8),
+    "none_int8": (HOST_PREC_NONE, HOST_PREC_INT8),
+    "v16": (HOST_PREC_NONE, HOST_PREC_FP16),
+    "v_fp16": (HOST_PREC_NONE, HOST_PREC_FP16),
+    "none_fp16": (HOST_PREC_NONE, HOST_PREC_FP16),
+    "int8": (HOST_PREC_INT8, HOST_PREC_INT8),
+    "i8": (HOST_PREC_INT8, HOST_PREC_INT8),
+    "i8i8": (HOST_PREC_INT8, HOST_PREC_INT8),
+    "q8": (HOST_PREC_INT8, HOST_PREC_INT8),
+    "i8f16": (HOST_PREC_INT8, HOST_PREC_FP16),
+    "k8v16": (HOST_PREC_INT8, HOST_PREC_FP16),
+    "int8_fp16": (HOST_PREC_INT8, HOST_PREC_FP16),
+    "f16i8": (HOST_PREC_FP16, HOST_PREC_INT8),
+    "k16v8": (HOST_PREC_FP16, HOST_PREC_INT8),
+    "fp16_int8": (HOST_PREC_FP16, HOST_PREC_INT8),
+    "fp16": (HOST_PREC_FP16, HOST_PREC_FP16),
+    "f16": (HOST_PREC_FP16, HOST_PREC_FP16),
+    "f16f16": (HOST_PREC_FP16, HOST_PREC_FP16),
+    "half": (HOST_PREC_FP16, HOST_PREC_FP16),
+}
+
+
 def enabled() -> bool:
-    return (os.environ.get("Q4S_NVFP4_KV", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_NVFP4_KV", True)
 
 
 def host_refine_mode() -> str:
@@ -167,35 +173,19 @@ def host_prec_cfg() -> tuple[int, int]:
     v_raw = (os.environ.get("Q4S_HOST_V", "") or "").strip().lower()
 
     if kv_raw:
-        if kv_raw in ("0", "none", "off"):
-            kp, vp = HOST_PREC_NONE, HOST_PREC_NONE
-        elif kv_raw in ("v8", "v_int8", "none_int8"):
-            kp, vp = HOST_PREC_NONE, HOST_PREC_INT8
-        elif kv_raw in ("v16", "v_fp16", "none_fp16"):
-            kp, vp = HOST_PREC_NONE, HOST_PREC_FP16
-        elif kv_raw in ("int8", "i8", "i8i8", "q8"):
-            kp, vp = HOST_PREC_INT8, HOST_PREC_INT8
-        elif kv_raw in ("i8f16", "k8v16", "int8_fp16"):
-            kp, vp = HOST_PREC_INT8, HOST_PREC_FP16
-        elif kv_raw in ("f16i8", "k16v8", "fp16_int8"):
-            kp, vp = HOST_PREC_FP16, HOST_PREC_INT8
-        elif kv_raw in ("fp16", "f16", "f16f16", "half"):
-            kp, vp = HOST_PREC_FP16, HOST_PREC_FP16
-        else:
+        pair = _HOST_KV_PRESETS.get(kv_raw)
+        if pair is None:
             raise ValueError(
                 f"q4sfuse.qsa_nvfp4: unsupported Q4S_HOST_KV={kv_raw!r} "
                 "(expected none|v8|v16|int8|i8f16|f16i8|fp16)"
             )
+        kp, vp = pair
     elif k_raw or v_raw:
         kp = _parse_q4s_single_prec(k_raw, True) if k_raw else (HOST_PREC_FP16 if rmode == "kv" else HOST_PREC_NONE)
         vp = _parse_q4s_single_prec(v_raw, False) if v_raw else (HOST_PREC_FP16 if rmode != "off" else HOST_PREC_NONE)
     else:
-        if rmode == "kv":
-            kp, vp = HOST_PREC_FP16, HOST_PREC_FP16
-        elif rmode == "v":
-            kp, vp = HOST_PREC_NONE, HOST_PREC_FP16
-        else:
-            kp, vp = HOST_PREC_NONE, HOST_PREC_NONE
+        kp = HOST_PREC_FP16 if rmode == "kv" else HOST_PREC_NONE
+        vp = HOST_PREC_FP16 if rmode != "off" else HOST_PREC_NONE
 
     if rmode == "v" and vp == HOST_PREC_NONE:
         raise ValueError("q4sfuse.qsa_nvfp4: refine='v' requires host_v_prec in {int8, fp16}")
@@ -236,15 +226,8 @@ def host_refine_max_k() -> int:
 def _tap_layers_set() -> frozenset[int]:
     raw = (os.environ.get("Q4S_NVFP4_TAP_LAYERS", "") or "").strip().lower()
     if not raw:
-        # Only allocate per-layer topk tap buffers when DFly2-KV is active (0 extra VRAM in No-Spec).
         ckpt = (os.environ.get("Q4S_DFLY2_CKPT", "") or "").strip()
-        synth = (os.environ.get("Q4S_DFLY2_SYNTHETIC_TEST", "0") or "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-        if not ckpt and not synth:
+        if not ckpt and not env_bool("Q4S_DFLY2_SYNTHETIC_TEST", False):
             return frozenset()
         if ckpt:
             try:
@@ -252,9 +235,7 @@ def _tap_layers_set() -> frozenset[int]:
                 cfg_p = (p / "config.json") if p.is_dir() else (p.parent / "config.json")
                 if cfg_p.is_file():
                     cfg = json.loads(cfg_p.read_text())
-                    taps: set[int] = set()
-                    for lid in cfg.get("target_kv_layers") or ():
-                        taps.add(int(lid))
+                    taps = {int(lid) for lid in (cfg.get("target_kv_layers") or ())}
                     if cfg.get("correction_kv_layer") is not None:
                         taps.add(int(cfg["correction_kv_layer"]))
                     if taps:
@@ -266,20 +247,11 @@ def _tap_layers_set() -> frozenset[int]:
         return frozenset(Q4S_ALL_QSA_LAYERS)
     if raw in ("none", "0", "off"):
         return frozenset()
-    out: set[int] = set()
-    for part in raw.split(","):
-        p = part.strip()
-        if p:
-            out.add(int(p))
-    return frozenset(out)
+    return frozenset(int(p.strip()) for p in raw.split(",") if p.strip())
 
 
 def _prefill_dequant_max_tokens() -> int:
-    raw = (os.environ.get("Q4S_NVFP4_PREFILL_DEQUANT_MAX_TOKENS", "98304") or "98304").strip()
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 98304
+    return env_int("Q4S_NVFP4_PREFILL_DEQUANT_MAX_TOKENS", 98304, min_val=0)
 
 
 _ARANGE_I32: dict[int, torch.Tensor] = {}
@@ -298,19 +270,7 @@ def _get_arange_i32(device: torch.device, n: int) -> torch.Tensor:
 
 def _max_gpu_tokens_budget() -> int:
     # Default 262,144 tokens -> 740.0 MiB/GPU across all 10 QSA layers (saving ~400 MiB vs HostQSAKV).
-    raw = os.environ.get("Q4S_NVFP4_KV_MAX_TOKENS", "262144").strip()
-    try:
-        val = int(raw)
-    except ValueError:
-        val = 262144
-    return max(16384, val)
-
-
-def _default_build_dir(tag: str) -> str:
-    base = os.environ.get("Q4S_FUSE_BUILD", "").strip()
-    if not base:
-        base = os.path.join(os.path.expanduser("~"), ".cache", "q4sfuse", "build")
-    return f"{base}_{tag}"
+    return env_int("Q4S_NVFP4_KV_MAX_TOKENS", 262144, min_val=16384)
 
 
 def nvfp4_ext() -> Any:
@@ -319,34 +279,31 @@ def nvfp4_ext() -> Any:
     if _EXT is not None:
         return _EXT
 
-    here = os.path.dirname(os.path.abspath(__file__))
-    csrc_dir = os.environ.get("Q4S_CSRC_DIR", os.path.join(here, "csrc"))
-    src_path = os.path.join(csrc_dir, "q4s_qsa_nvfp4.cu")
-    if not os.path.isfile(src_path):
+    here = Path(__file__).resolve().parent
+    csrc_dir = Path(os.environ.get("Q4S_CSRC_DIR", str(here / "csrc")))
+    src_path = csrc_dir / "q4s_qsa_nvfp4.cu"
+    if not src_path.is_file():
         raise FileNotFoundError(f"q4sfuse.qsa_nvfp4: CUDA source not found at {src_path}")
 
-    with open(src_path, "rb") as f:
-        src_hash = hashlib.sha256(f.read()).hexdigest()[:8]
-
+    src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:8]
     arch = (os.environ.get("Q4S_CUDA_ARCH", "70") or "70").strip()
     tag = f"qsa_nvfp4_sm{arch}_{src_hash}"
-    build_dir = _default_build_dir(tag)
-    mod_name = f"q4sfuse_{tag}"
+    base = os.environ.get("Q4S_FUSE_BUILD", "").strip()
+    explicit_bdir = Path(f"{base}_{tag}") if base else None
 
-    flags = [
-        "-O3",
-        f"-gencode=arch=compute_{arch},code=sm_{arch}",
-        "-std=c++17",
-        "--use_fast_math",
-    ]
-
-    from .sm70_build import load_sm70_cuda_ext
-
-    _EXT = load_sm70_cuda_ext(
-        name=mod_name,
-        sources=[src_path],
-        build_dir=build_dir,
-        extra_cuda_cflags=flags,
+    _EXT = load_pkg_sm70_ext(
+        f"q4sfuse_{tag}",
+        "q4s_qsa_nvfp4.cu",
+        csrc_dir=csrc_dir,
+        build_dir=explicit_bdir,
+        default_root=Path.home() / ".cache" / "q4sfuse",
+        default_subdir=f"build_{tag}",
+        extra_cuda_cflags=[
+            "-O3",
+            f"-gencode=arch=compute_{arch},code=sm_{arch}",
+            "-std=c++17",
+            "--use_fast_math",
+        ],
         verbose=False,
     )
     return _EXT
@@ -397,81 +354,46 @@ def _get_refine_workspace(
 
 
 def _refine_dedup_enabled() -> bool:
-    return (os.environ.get("Q4S_REFINE_DEDUP", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_REFINE_DEDUP", True)
 
 
 def _refine_score_sieve_enabled() -> bool:
-    return (os.environ.get("Q4S_QSA_SCORE_SIEVE", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_QSA_SCORE_SIEVE", True)
 
 
 def uva_sm_split_enabled() -> bool:
     """Master toggle for Volta SM-split async Host-UVA prefetch/writeback (default ON)."""
-    return (os.environ.get("Q4S_UVA_SM_SPLIT", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_UVA_SM_SPLIT", True)
 
 
 def async_host_write_enabled() -> bool:
     """Overlap Host-UVA INT8/FP16 KV slab writes on a 4-8 SM aux stream with QSA indexer + attn."""
-    raw = (os.environ.get("Q4S_QSA_ASYNC_HOST_WRITE", "") or "").strip().lower()
-    if raw:
-        return raw not in ("0", "false", "no", "off")
-    return uva_sm_split_enabled()
+    return env_bool("Q4S_QSA_ASYNC_HOST_WRITE", uva_sm_split_enabled())
 
 
 def pipe_refine_enabled() -> bool:
     """Half-batch pipeline Stage-B Host-UVA prefetch on aux stream behind Stage-A NVFP4 attn."""
-    raw = (os.environ.get("Q4S_QSA_PIPE_REFINE", "0") or "0").strip().lower()
-    return raw not in ("", "0", "false", "no", "off")
+    return env_bool("Q4S_QSA_PIPE_REFINE", False)
 
 
 def qsa_aux_sms() -> int:
     """Persistent CTA cap for async QSA Host-UVA write/prefetch stream (default 8 SMs)."""
-    raw = (os.environ.get("Q4S_QSA_AUX_SMS", "8") or "8").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 8
+    return env_int("Q4S_QSA_AUX_SMS", 8, min_val=1)
 
 
 def async_host_write_min_tokens() -> int:
     """Min token count to split Host-UVA KV slab write onto aux SM-split stream (default 256: prefill)."""
-    raw = (os.environ.get("Q4S_QSA_ASYNC_WRITE_MIN_TOKENS", "256") or "256").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 256
+    return env_int("Q4S_QSA_ASYNC_WRITE_MIN_TOKENS", 256, min_val=1)
 
 
 def uva_aux_smem_bytes() -> int:
     """Dynamic SMEM per aux UVA CTA (default 53248 B = 52 KiB -> 1 CTA/SM Volta SM-splitting)."""
-    raw = (os.environ.get("Q4S_UVA_AUX_SMEM", "53248") or "53248").strip()
-    try:
-        return max(0, min(53248, int(raw)))
-    except ValueError:
-        return 53248
+    return min(53248, env_int("Q4S_UVA_AUX_SMEM", 53248, min_val=0))
 
 
 def refine_prefetch_ctas() -> int:
     """Grid CTA count for synchronous k_q4s_refine_prefetch_host (default 256)."""
-    raw = (os.environ.get("Q4S_REFINE_PREFETCH_CTAS", "256") or "256").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 256
+    return env_int("Q4S_REFINE_PREFETCH_CTAS", 256, min_val=1)
 
 
 def _get_uva_async_state(device: torch.device) -> dict[str, Any] | None:
@@ -799,6 +721,18 @@ class Q4SNvFp4LayerState:
             HOST_PREC_NONE if skip_host_slab else self.host_v_prec,
         )
 
+    def _prepare_async_host_write(
+        self, n_tokens: int, device: torch.device
+    ) -> dict[str, Any] | None:
+        if (
+            n_tokens == 0
+            or self.host_kv16 is None
+            or self.host_slot_bytes <= 0
+            or (self.host_k_prec <= HOST_PREC_NONE and self.host_v_prec <= HOST_PREC_NONE)
+        ):
+            return None
+        return _get_uva_async_state(device)
+
     def start_async_host_write_kv(
         self,
         k_fp16: torch.Tensor,
@@ -806,14 +740,7 @@ class Q4SNvFp4LayerState:
         slot_mapping: torch.Tensor,
     ) -> Any:
         """Launch SM-capped Host-UVA slab write on persistent aux stream; returns ev_done or None."""
-        if (
-            slot_mapping.numel() == 0
-            or self.host_kv16 is None
-            or self.host_slot_bytes <= 0
-            or (self.host_k_prec <= HOST_PREC_NONE and self.host_v_prec <= HOST_PREC_NONE)
-        ):
-            return None
-        uva = _get_uva_async_state(k_fp16.device)
+        uva = self._prepare_async_host_write(int(slot_mapping.numel()), k_fp16.device)
         if uva is None:
             return None
         slots = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
@@ -849,14 +776,7 @@ class Q4SNvFp4LayerState:
         slot_mapping: torch.Tensor,
     ) -> Any:
         """Launch SM-capped Host-UVA prep+write on persistent aux stream (CUDA-graph safe)."""
-        if (
-            raw_qkv.shape[0] == 0
-            or self.host_kv16 is None
-            or self.host_slot_bytes <= 0
-            or (self.host_k_prec <= HOST_PREC_NONE and self.host_v_prec <= HOST_PREC_NONE)
-        ):
-            return None
-        uva = _get_uva_async_state(raw_qkv.device)
+        uva = self._prepare_async_host_write(int(raw_qkv.shape[0]), raw_qkv.device)
         if uva is None:
             return None
         pos_c = positions if positions.is_contiguous() else positions.contiguous()
@@ -889,6 +809,197 @@ class Q4SNvFp4LayerState:
             uva["ev_wr_done"].record(aux_st)
         return uva["ev_wr_done"]
 
+    def _call_qsa_attn(
+        self,
+        q: torch.Tensor,
+        idx: torch.Tensor | None,
+        bt: torch.Tensor,
+        req: torch.Tensor,
+        pos: torch.Tensor,
+        lengths: torch.Tensor,
+        out: torch.Tensor,
+        gate: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        scale: float,
+        dense: bool,
+        lse_base2: bool,
+        part_o: torch.Tensor,
+        part_ml: torch.Tensor,
+        scores_ws: torch.Tensor | None = None,
+    ) -> None:
+        args: tuple[Any, ...] = (
+            q,
+            idx,
+            bt,
+            req,
+            pos,
+            lengths,
+            self.kv_nvfp4,
+            self.kv_gscale,
+            out,
+            gate,
+            lse,
+            float(scale),
+            bool(dense),
+            bool(lse_base2),
+            part_o,
+            part_ml,
+            self.phys_to_gpu,
+            self.host_nvfp4,
+            self.host_gscale,
+        )
+        if scores_ws is not None:
+            nvfp4_ext().q4s_nvfp4_qsa_attn(*args, scores_ws)
+        else:
+            nvfp4_ext().q4s_nvfp4_qsa_attn(*args)
+
+    def _call_host_refine(
+        self,
+        q: torch.Tensor,
+        idx: torch.Tensor | None,
+        bt: torch.Tensor,
+        req: torch.Tensor,
+        pos: torch.Tensor,
+        lengths: torch.Tensor,
+        use_lse: torch.Tensor,
+        out: torch.Tensor,
+        ref_meta: torch.Tensor,
+        ref_p: torch.Tensor,
+        ref_cnt: torch.Tensor,
+        gate: torch.Tensor | None,
+        scale: float,
+        dense: bool,
+        want_lse: bool,
+        lse_base2: bool,
+        dedup_args: tuple[Any, ...],
+        scores_ws: torch.Tensor | None,
+        pf_ctas: int,
+        pf_smem: int,
+        stage_mask: int,
+    ) -> None:
+        nvfp4_ext().q4s_nvfp4_host_refine(
+            q,
+            idx,
+            bt,
+            req,
+            pos,
+            lengths,
+            self.kv_nvfp4,
+            self.kv_gscale,
+            self.host_kv16,
+            self.host_kv16_planes,
+            use_lse,
+            out,
+            ref_meta,
+            ref_p,
+            ref_cnt,
+            self.host_refine_stats,
+            gate,
+            float(scale),
+            float(self.host_refine_eps),
+            bool(dense),
+            bool(self.host_refine_k),
+            bool(want_lse),
+            bool(lse_base2),
+            self.phys_to_gpu,
+            self.host_nvfp4,
+            self.host_gscale,
+            self.host_k_prec,
+            self.host_v_prec,
+            *dedup_args,
+            scores_ws,
+            pf_ctas,
+            pf_smem,
+            stage_mask,
+        )
+
+    def _attend_pipelined(
+        self,
+        q_in: torch.Tensor,
+        idx_c: torch.Tensor | None,
+        bt_c: torch.Tensor,
+        req_c: torch.Tensor,
+        pos_c: torch.Tensor,
+        len_c: torch.Tensor,
+        out: torch.Tensor,
+        gate: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        use_lse: torch.Tensor,
+        scale: float,
+        dense_short_context: bool,
+        lse_base2: bool,
+        part_o: torch.Tensor,
+        part_ml: torch.Tensor,
+        ref_meta: torch.Tensor,
+        ref_p: torch.Tensor,
+        ref_cnt: torch.Tensor,
+        scores_ws: torch.Tensor | None,
+        uva_pipe: dict[str, Any],
+    ) -> torch.Tensor:
+        """Half-batch pipelined Stage-A || Stage-B Host-UVA prefetch (`Q4S_QSA_PIPE_REFINE=1`)."""
+        m_rows = int(q_in.shape[0])
+        m0 = m_rows // 2
+        cur_st = torch.cuda.current_stream(q_in.device)
+        aux_st = uva_pipe["stream"]
+        dedups = (
+            _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=0),
+            _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=1),
+        )
+        pf_ctas, pf_smem = qsa_aux_sms(), uva_aux_smem_bytes()
+        ext = nvfp4_ext()
+        want_lse = lse is not None
+        slices = (slice(0, m0), slice(m0, m_rows))
+        cnt_slices = (slice(0, 2 * m0), slice(2 * m0, 2 * m_rows))
+
+        def _stage_a_and_sieve(half: int) -> None:
+            sl, csl = slices[half], cnt_slices[half]
+            sc_sl = None if scores_ws is None else scores_ws[sl]
+            idx_sl = None if idx_c is None else idx_c[sl]
+            self._call_qsa_attn(
+                q_in[sl], idx_sl, bt_c, req_c[sl], pos_c[sl], len_c, out[sl],
+                None, use_lse[sl], scale, dense_short_context, True, part_o, part_ml, sc_sl,
+            )
+            self._call_host_refine(
+                q_in[sl], idx_sl, bt_c, req_c[sl], pos_c[sl], len_c, use_lse[sl], out[sl],
+                ref_meta[sl], ref_p[sl], ref_cnt[csl], None if gate is None else gate[sl],
+                scale, dense_short_context, want_lse, lse_base2, dedups[half], sc_sl,
+                pf_ctas, pf_smem, 1,
+            )
+
+        def _fork_prefetch(half: int) -> None:
+            ev_s, ev_d = uva_pipe[f"ev_pf{half}_start"], uva_pipe[f"ev_pf{half}_done"]
+            ev_s.record(cur_st)
+            with torch.cuda.stream(aux_st):
+                aux_st.wait_event(ev_s)
+                ext.q4s_nvfp4_host_refine_prefetch(
+                    self.host_kv16, dedups[half][4], dedups[half][2], dedups[half][3],
+                    int(self.host_slot_bytes), pf_ctas, pf_smem,
+                )
+                ev_d.record(aux_st)
+
+        def _join_and_apply(half: int) -> None:
+            cur_st.wait_event(uva_pipe[f"ev_pf{half}_done"])
+            sl, csl = slices[half], cnt_slices[half]
+            self._call_host_refine(
+                q_in[sl], None if idx_c is None else idx_c[sl], bt_c, req_c[sl], pos_c[sl],
+                len_c, use_lse[sl], out[sl], ref_meta[sl], ref_p[sl], ref_cnt[csl],
+                None if gate is None else gate[sl], scale, dense_short_context, want_lse,
+                lse_base2, dedups[half], None if scores_ws is None else scores_ws[sl],
+                pf_ctas, pf_smem, 4,
+            )
+
+        _stage_a_and_sieve(0)
+        # aux_st FIFO ordering guarantees any pending host write finishes before Half-0 prefetch.
+        self._pending_host_write_ev = None
+        _fork_prefetch(0)
+        _stage_a_and_sieve(1)
+        _fork_prefetch(1)
+        _join_and_apply(0)
+        _join_and_apply(1)
+        if lse is not None and not self.host_refine_k and not lse_base2:
+            lse[:m_rows].mul_(math.log(2.0))
+        return out
+
     def attend(
         self,
         q_fp16: torch.Tensor,
@@ -918,43 +1029,28 @@ class Q4SNvFp4LayerState:
             if dense_short_context or indices is None
             else (indices if indices.stride(1) == 1 else indices.contiguous())
         )
-        use_host_refine = self.host_kv16 is not None and self.host_refine_mode != "off" and self.host_slot_bytes > 0
+        use_host_refine = (
+            self.host_kv16 is not None and self.host_refine_mode != "off" and self.host_slot_bytes > 0
+        )
         if not use_host_refine:
-            nvfp4_ext().q4s_nvfp4_qsa_attn(
-                q_in,
-                idx_c,
-                bt_c,
-                req_c,
-                pos_c,
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                out,
-                gate,
-                lse,
-                float(scale),
-                bool(dense_short_context),
-                bool(lse_base2),
-                part_o,
-                part_ml,
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
+            self._call_qsa_attn(
+                q_in, idx_c, bt_c, req_c, pos_c, len_c, out, gate, lse,
+                scale, dense_short_context, lse_base2, part_o, part_ml,
             )
             return out
 
-        m_rows = int(q_in.shape[0])
-        h_q = int(q_in.shape[1])
+        m_rows, h_q = int(q_in.shape[0]), int(q_in.shape[1])
         lse_ws, ref_meta, ref_p, ref_cnt = _get_refine_workspace(
             q_in.device, m_rows, h_q, self.host_refine_max_k
         )
         use_lse = lse if lse is not None else lse_ws[:m_rows]
-        eff_w = _REFINE_SCORES_MAX_W if dense_short_context else (int(idx_c.shape[1]) if idx_c is not None else 0)
+        eff_w = (
+            _REFINE_SCORES_MAX_W
+            if dense_short_context
+            else (int(idx_c.shape[1]) if idx_c is not None else 0)
+        )
         scores_ws = _get_refine_scores_workspace(q_in.device, m_rows, eff_w, h_q)
 
-        # Optional half-batch pipelined Stage-A || Stage-B Host-UVA prefetch (`Q4S_QSA_PIPE_REFINE=1`):
-        # Overlaps half 0's SM-capped Host-UVA PCIe read on aux stream behind half 1's Stage-A NVFP4 attn,
-        # and half 1's Host-UVA PCIe read behind half 0's GPU gather-apply!
         use_pipe = (
             pipe_refine_enabled()
             and m_rows >= 16
@@ -963,311 +1059,27 @@ class Q4SNvFp4LayerState:
         )
         uva_pipe = _get_uva_async_state(q_in.device) if use_pipe else None
         if use_pipe and uva_pipe is not None:
-            m0 = m_rows // 2
-            cur_st = torch.cuda.current_stream(q_in.device)
-            aux_st = uva_pipe["stream"]
-            dedup0 = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=0)
-            dedup1 = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=1)
-            pf_ctas = qsa_aux_sms()
-            pf_smem = uva_aux_smem_bytes()
-            ext = nvfp4_ext()
-
-            # 1) Half 0: Stage A (NVFP4 attn) + Sieve/DedupInsert
-            ext.q4s_nvfp4_qsa_attn(
-                q_in[:m0],
-                None if idx_c is None else idx_c[:m0],
-                bt_c,
-                req_c[:m0],
-                pos_c[:m0],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                out[:m0],
-                None,
-                use_lse[:m0],
-                float(scale),
-                bool(dense_short_context),
-                True,
-                part_o,
-                part_ml,
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                None if scores_ws is None else scores_ws[:m0],
-            )
-            ext.q4s_nvfp4_host_refine(
-                q_in[:m0],
-                None if idx_c is None else idx_c[:m0],
-                bt_c,
-                req_c[:m0],
-                pos_c[:m0],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                self.host_kv16,
-                self.host_kv16_planes,
-                use_lse[:m0],
-                out[:m0],
-                ref_meta[:m0],
-                ref_p[:m0],
-                ref_cnt[: 2 * m0],
-                self.host_refine_stats,
-                None if gate is None else gate[:m0],
-                float(scale),
-                float(self.host_refine_eps),
-                bool(dense_short_context),
-                bool(self.host_refine_k),
-                bool(lse is not None),
-                bool(lse_base2),
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                self.host_k_prec,
-                self.host_v_prec,
-                *dedup0,
-                None if scores_ws is None else scores_ws[:m0],
-                pf_ctas,
-                pf_smem,
-                1,  # sieve + dedup_insert only
-            )
-            # If async host slab write was in flight on aux_st, aux_st FIFO ordering guarantees
-            # it completes before Half-0's prefetch starts on aux_st (no premature cur_st stall!);
-            # ev_pf0_done transitively covers ev_wr_done once cur_st waits on ev_pf0_done below.
-            had_pending_wr = self._pending_host_write_ev is not None
-            self._pending_host_write_ev = None
-            del had_pending_wr
-
-            # 2) Fork Half-0 Host-UVA Prefetch on aux_st (4-8 SMs) || Half-1 Stage A + Sieve/Dedup on cur_st!
-            uva_pipe["ev_pf0_start"].record(cur_st)
-            with torch.cuda.stream(aux_st):
-                aux_st.wait_event(uva_pipe["ev_pf0_start"])
-                ext.q4s_nvfp4_host_refine_prefetch(
-                    self.host_kv16,
-                    dedup0[4],
-                    dedup0[2],
-                    dedup0[3],
-                    int(self.host_slot_bytes),
-                    pf_ctas,
-                    pf_smem,
-                )
-                uva_pipe["ev_pf0_done"].record(aux_st)
-
-            ext.q4s_nvfp4_qsa_attn(
-                q_in[m0:],
-                None if idx_c is None else idx_c[m0:],
-                bt_c,
-                req_c[m0:],
-                pos_c[m0:],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                out[m0:],
-                None,
-                use_lse[m0:],
-                float(scale),
-                bool(dense_short_context),
-                True,
-                part_o,
-                part_ml,
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                None if scores_ws is None else scores_ws[m0:],
-            )
-            ext.q4s_nvfp4_host_refine(
-                q_in[m0:],
-                None if idx_c is None else idx_c[m0:],
-                bt_c,
-                req_c[m0:],
-                pos_c[m0:],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                self.host_kv16,
-                self.host_kv16_planes,
-                use_lse[m0:],
-                out[m0:],
-                ref_meta[m0:m_rows],
-                ref_p[m0:m_rows],
-                ref_cnt[2 * m0 : 2 * m_rows],
-                self.host_refine_stats,
-                None if gate is None else gate[m0:],
-                float(scale),
-                float(self.host_refine_eps),
-                bool(dense_short_context),
-                bool(self.host_refine_k),
-                bool(lse is not None),
-                bool(lse_base2),
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                self.host_k_prec,
-                self.host_v_prec,
-                *dedup1,
-                None if scores_ws is None else scores_ws[m0:],
-                pf_ctas,
-                pf_smem,
-                1,  # sieve + dedup_insert only
+            return self._attend_pipelined(
+                q_in, idx_c, bt_c, req_c, pos_c, len_c, out, gate, lse, use_lse,
+                scale, dense_short_context, lse_base2, part_o, part_ml,
+                ref_meta, ref_p, ref_cnt, scores_ws, uva_pipe,
             )
 
-            # 3) Fork Half-1 Host-UVA Prefetch on aux_st || Join Half-0 & run Half-0 GatherApply on cur_st!
-            uva_pipe["ev_pf1_start"].record(cur_st)
-            with torch.cuda.stream(aux_st):
-                aux_st.wait_event(uva_pipe["ev_pf1_start"])
-                ext.q4s_nvfp4_host_refine_prefetch(
-                    self.host_kv16,
-                    dedup1[4],
-                    dedup1[2],
-                    dedup1[3],
-                    int(self.host_slot_bytes),
-                    pf_ctas,
-                    pf_smem,
-                )
-                uva_pipe["ev_pf1_done"].record(aux_st)
-
-            cur_st.wait_event(uva_pipe["ev_pf0_done"])
-            ext.q4s_nvfp4_host_refine(
-                q_in[:m0],
-                None if idx_c is None else idx_c[:m0],
-                bt_c,
-                req_c[:m0],
-                pos_c[:m0],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                self.host_kv16,
-                self.host_kv16_planes,
-                use_lse[:m0],
-                out[:m0],
-                ref_meta[:m0],
-                ref_p[:m0],
-                ref_cnt[: 2 * m0],
-                self.host_refine_stats,
-                None if gate is None else gate[:m0],
-                float(scale),
-                float(self.host_refine_eps),
-                bool(dense_short_context),
-                bool(self.host_refine_k),
-                bool(lse is not None),
-                bool(lse_base2),
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                self.host_k_prec,
-                self.host_v_prec,
-                *dedup0,
-                None if scores_ws is None else scores_ws[:m0],
-                pf_ctas,
-                pf_smem,
-                4,  # gather_apply + dedup_reset only
-            )
-
-            # 4) Join Half-1 Prefetch & run Half-1 GatherApply!
-            cur_st.wait_event(uva_pipe["ev_pf1_done"])
-            ext.q4s_nvfp4_host_refine(
-                q_in[m0:],
-                None if idx_c is None else idx_c[m0:],
-                bt_c,
-                req_c[m0:],
-                pos_c[m0:],
-                len_c,
-                self.kv_nvfp4,
-                self.kv_gscale,
-                self.host_kv16,
-                self.host_kv16_planes,
-                use_lse[m0:],
-                out[m0:],
-                ref_meta[m0:m_rows],
-                ref_p[m0:m_rows],
-                ref_cnt[2 * m0 : 2 * m_rows],
-                self.host_refine_stats,
-                None if gate is None else gate[m0:],
-                float(scale),
-                float(self.host_refine_eps),
-                bool(dense_short_context),
-                bool(self.host_refine_k),
-                bool(lse is not None),
-                bool(lse_base2),
-                self.phys_to_gpu,
-                self.host_nvfp4,
-                self.host_gscale,
-                self.host_k_prec,
-                self.host_v_prec,
-                *dedup1,
-                None if scores_ws is None else scores_ws[m0:],
-                pf_ctas,
-                pf_smem,
-                4,  # gather_apply + dedup_reset only
-            )
-            if lse is not None and not self.host_refine_k and not lse_base2:
-                lse[:m_rows].mul_(math.log(2.0))
-            return out
-
-        # Stage A: emit ungated NVFP4 output + exact base-2 LSE (+ L2 score buffer to eliminate sieve K re-scan!).
-        nvfp4_ext().q4s_nvfp4_qsa_attn(
-            q_in,
-            idx_c,
-            bt_c,
-            req_c,
-            pos_c,
-            len_c,
-            self.kv_nvfp4,
-            self.kv_gscale,
-            out,
-            None,
-            use_lse,
-            float(scale),
-            bool(dense_short_context),
-            True,
-            part_o,
-            part_ml,
-            self.phys_to_gpu,
-            self.host_nvfp4,
-            self.host_gscale,
-            scores_ws,
+        # Stage A: emit ungated NVFP4 output + exact base-2 LSE (+ optional L2 score buffer).
+        self._call_qsa_attn(
+            q_in, idx_c, bt_c, req_c, pos_c, len_c, out, None, use_lse,
+            scale, dense_short_context, True, part_o, part_ml, scores_ws,
         )
-        # Join any in-flight async Host-UVA slab write right BEFORE Stage B reads `host_kv16`!
-        if self._pending_host_write_ev is not None:
-            torch.cuda.current_stream(q_in.device).wait_event(self._pending_host_write_ev)
-            self._pending_host_write_ev = None
-        # Stage B: O(1) L2-score sieve + deduplicated Host-UVA INT8/FP16 V (or K+V) residual + gate!
+        _finish_pending_host_write(self, q_in.device)
+        # Stage B: O(1) L2-score sieve + deduplicated Host-UVA INT8/FP16 V/KV residual + gate.
         dedup_args: tuple[Any, ...] = (None, None, None, None, None)
         if m_rows >= 2 and _refine_dedup_enabled() and (self.host_slot_bytes & 15) == 0:
             dedup_args = _get_refine_dedup_workspace(q_in.device, self.host_slot_bytes, slot_id=0)
-        nvfp4_ext().q4s_nvfp4_host_refine(
-            q_in,
-            idx_c,
-            bt_c,
-            req_c,
-            pos_c,
-            len_c,
-            self.kv_nvfp4,
-            self.kv_gscale,
-            self.host_kv16,
-            self.host_kv16_planes,
-            use_lse,
-            out,
-            ref_meta[:m_rows],
-            ref_p[:m_rows],
-            ref_cnt[: 2 * m_rows],
-            self.host_refine_stats,
-            gate,
-            float(scale),
-            float(self.host_refine_eps),
-            bool(dense_short_context),
-            bool(self.host_refine_k),
-            bool(lse is not None),
-            bool(lse_base2),
-            self.phys_to_gpu,
-            self.host_nvfp4,
-            self.host_gscale,
-            self.host_k_prec,
-            self.host_v_prec,
-            *dedup_args,
-            scores_ws,
-            refine_prefetch_ctas(),
-            0,
-            7,
+        self._call_host_refine(
+            q_in, idx_c, bt_c, req_c, pos_c, len_c, use_lse, out,
+            ref_meta[:m_rows], ref_p[:m_rows], ref_cnt[: 2 * m_rows], gate,
+            scale, dense_short_context, lse is not None, lse_base2,
+            dedup_args, scores_ws, refine_prefetch_ctas(), 0, 7,
         )
         if lse is not None and not self.host_refine_k and not lse_base2:
             lse[:m_rows].mul_(math.log(2.0))
@@ -1744,86 +1556,129 @@ def _allocate_layer_state(layer: Any, kv_cache: torch.Tensor) -> Q4SNvFp4LayerSt
     )
 
 
-def _install_copy_blocks_hook() -> None:
-    """Mirror PartialPrefixCache CoW block copies into mapped pinned `host_kv16` for all QSA layers."""
-    try:
-        from vllm.v1.worker import utils as _wu
-    except Exception:
-        return
+def _expand_cow_pairs(
+    raw_pairs: list[tuple[int, int]],
+    ratio: int,
+    device: torch.device,
+    *,
+    max_blocks: int | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    srcs: list[int] = []
+    dsts: list[int] = []
+    for s_blk, d_blk in raw_pairs:
+        if s_blk < 0 or d_blk < 0 or s_blk == d_blk:
+            continue
+        for r in range(ratio):
+            sp, dp = s_blk * ratio + r, d_blk * ratio + r
+            if max_blocks is not None and (sp >= max_blocks or dp >= max_blocks):
+                continue
+            srcs.append(sp)
+            dsts.append(dp)
+    if not srcs:
+        return None, None
+    return (
+        torch.tensor(srcs, dtype=torch.int32, device=device),
+        torch.tensor(dsts, dtype=torch.int32, device=device),
+    )
 
-    # vLLM 0.35.0+ native sub-block CoW path (`copy_kv_cache_blocks_inplace` callback).
+
+def _mirror_host_kv16_pairs(
+    st: Q4SNvFp4LayerState,
+    src_t: torch.Tensor | None,
+    dst_t: torch.Tensor | None,
+    ext: Any,
+    logged_flag: list[bool],
+    log_prefix: str,
+    meta_str: str,
+) -> Any:
+    if src_t is None or dst_t is None:
+        return ext
+    if ext is None:
+        ext = nvfp4_ext()
+    if not logged_flag[0]:
+        logged_flag[0] = True
+        log.info(
+            "%s (%s, pairs=%d, host=%s/%s, slot_bytes=%d)",
+            log_prefix,
+            meta_str,
+            int(src_t.numel()),
+            _HOST_PREC_NAMES.get(st.host_k_prec, str(st.host_k_prec)),
+            _HOST_PREC_NAMES.get(st.host_v_prec, str(st.host_v_prec)),
+            st.host_slot_bytes,
+        )
+    ext.q4s_copy_host_kv16_blocks(
+        st.host_kv16,
+        src_t,
+        dst_t,
+        st.block_size,
+        st.host_kv16_planes,
+        st.num_phys_blocks,
+        st.host_slot_bytes,
+    )
+    return ext
+
+
+def _register_v035_copy_hook(_wu: Any) -> None:
     reg_fn = getattr(_wu, "register_kv_cache_block_copy_hook", None)
-    if callable(reg_fn) and not getattr(_wu, "_q4s_v035_kv16_copy_registered", False):
-        _logged_cow_v035 = [False]
+    if not callable(reg_fn) or getattr(_wu, "_q4s_v035_kv16_copy_registered", False):
+        return
+    logged = [False]
 
-        def _mirror_v035_cow_blocks(copies: Any, num_blocks: int, storage_ptrs: Any = None) -> None:
-            if not copies or not Q4S_NVFP4_REGISTRY:
-                return
-            ext = None
-            by_ratio: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
-            for st in Q4S_NVFP4_REGISTRY.values():
-                if st.host_kv16 is None or st.host_slot_bytes <= 0:
-                    continue
-                if storage_ptrs is not None and st.kv_nvfp4.untyped_storage().data_ptr() not in storage_ptrs:
-                    continue
-                ratio = (
-                    st.num_phys_blocks // num_blocks
-                    if (num_blocks > 0 and st.num_phys_blocks > 0 and st.num_phys_blocks % num_blocks == 0)
-                    else 1
+    def _mirror_v035_cow_blocks(copies: Any, num_blocks: int, storage_ptrs: Any = None) -> None:
+        if not copies or not Q4S_NVFP4_REGISTRY:
+            return
+        raw_pairs = [
+            (int(getattr(it, "src_block_id", it[0])), int(getattr(it, "dst_block_id", it[1])))
+            for it in copies
+        ]
+        ext = None
+        by_ratio: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+        for st in Q4S_NVFP4_REGISTRY.values():
+            if st.host_kv16 is None or st.host_slot_bytes <= 0:
+                continue
+            if storage_ptrs is not None and st.kv_nvfp4.untyped_storage().data_ptr() not in storage_ptrs:
+                continue
+            ratio = (
+                st.num_phys_blocks // num_blocks
+                if (num_blocks > 0 and st.num_phys_blocks > 0 and st.num_phys_blocks % num_blocks == 0)
+                else 1
+            )
+            if ratio not in by_ratio:
+                by_ratio[ratio] = _expand_cow_pairs(
+                    raw_pairs, ratio, st.kv_nvfp4.device, max_blocks=st.num_phys_blocks
                 )
-                tensors = by_ratio.get(ratio)
-                if tensors is None:
-                    srcs: list[int] = []
-                    dsts: list[int] = []
-                    for item in copies:
-                        s_blk = int(getattr(item, "src_block_id", item[0]))
-                        d_blk = int(getattr(item, "dst_block_id", item[1]))
-                        if s_blk < 0 or d_blk < 0 or s_blk == d_blk:
-                            continue
-                        for r in range(ratio):
-                            sp = s_blk * ratio + r
-                            dp = d_blk * ratio + r
-                            if sp < st.num_phys_blocks and dp < st.num_phys_blocks:
-                                srcs.append(sp)
-                                dsts.append(dp)
-                    if srcs:
-                        dev = st.kv_nvfp4.device
-                        tensors = (
-                            torch.tensor(srcs, dtype=torch.int32, device=dev),
-                            torch.tensor(dsts, dtype=torch.int32, device=dev),
-                        )
-                    else:
-                        tensors = (None, None)
-                    by_ratio[ratio] = tensors
-                src_t, dst_t = tensors
-                if src_t is None or dst_t is None:
-                    continue
-                if ext is None:
-                    ext = nvfp4_ext()
-                if not _logged_cow_v035[0]:
-                    _logged_cow_v035[0] = True
-                    log.info(
-                        "q4sfuse.qsa_nvfp4[v0.35]: partial-prefix CoW host slab mirror active "
-                        "(ratio=%d, pairs=%d, host=%s/%s, slot_bytes=%d)",
-                        ratio,
-                        int(src_t.numel()),
-                        _HOST_PREC_NAMES.get(st.host_k_prec, str(st.host_k_prec)),
-                        _HOST_PREC_NAMES.get(st.host_v_prec, str(st.host_v_prec)),
-                        st.host_slot_bytes,
-                    )
-                ext.q4s_copy_host_kv16_blocks(
-                    st.host_kv16,
-                    src_t,
-                    dst_t,
-                    st.block_size,
-                    st.host_kv16_planes,
-                    st.num_phys_blocks,
-                    st.host_slot_bytes,
-                )
+            src_t, dst_t = by_ratio[ratio]
+            ext = _mirror_host_kv16_pairs(
+                st,
+                src_t,
+                dst_t,
+                ext,
+                logged,
+                "q4sfuse.qsa_nvfp4[v0.35]: partial-prefix CoW host slab mirror active",
+                f"ratio={ratio}",
+            )
 
-        reg_fn(_mirror_v035_cow_blocks)
-        _wu._q4s_v035_kv16_copy_registered = True
+    reg_fn(_mirror_v035_cow_blocks)
+    _wu._q4s_v035_kv16_copy_registered = True
 
+
+def _bind_kv_group_meta(groups: list[Any]) -> None:
+    name_to_gid: dict[str, int] = {}
+    name_to_bs: dict[str, int] = {}
+    for grp in groups:
+        gid = int(getattr(grp, "kv_cache_group_id", -1))
+        spec = getattr(grp, "kv_cache_spec", None)
+        sbs = int(getattr(spec, "storage_block_size", 0) or getattr(spec, "block_size", 0) or 0)
+        for lname in getattr(grp, "layer_names", ()):
+            name_to_gid[lname] = gid
+            name_to_bs[lname] = sbs
+    for st in Q4S_NVFP4_REGISTRY.values():
+        if st.layer_name in name_to_gid:
+            st.kv_group_id = name_to_gid[st.layer_name]
+            st.kv_spec_bs = name_to_bs[st.layer_name]
+
+
+def _patch_kv_block_zeroer(_wu: Any) -> None:
     Z = getattr(_wu, "KVBlockZeroer", None)
     if Z is None or getattr(Z, "_q4s_kv16_copy_patched", False) or not hasattr(Z, "copy_block_ids"):
         return
@@ -1831,31 +1686,16 @@ def _install_copy_blocks_hook() -> None:
     orig_init_meta = getattr(Z, "init_meta", None)
     orig_init = Z.__init__
     orig_copy = Z.copy_block_ids
-    _logged_cow = [False]
-
-    def _bind_group_meta(groups: list[Any]) -> None:
-        name_to_gid: dict[str, int] = {}
-        name_to_bs: dict[str, int] = {}
-        for grp in groups:
-            gid = int(getattr(grp, "kv_cache_group_id", -1))
-            spec = getattr(grp, "kv_cache_spec", None)
-            sbs = int(getattr(spec, "storage_block_size", 0) or getattr(spec, "block_size", 0) or 0)
-            for lname in getattr(grp, "layer_names", ()):
-                name_to_gid[lname] = gid
-                name_to_bs[lname] = sbs
-        for st in Q4S_NVFP4_REGISTRY.values():
-            if st.layer_name in name_to_gid:
-                st.kv_group_id = name_to_gid[st.layer_name]
-                st.kv_spec_bs = name_to_bs[st.layer_name]
+    logged = [False]
 
     def init_meta(self, attn_groups_iter, *a, **kw):
         groups = list(attn_groups_iter)
-        _bind_group_meta(groups)
+        _bind_kv_group_meta(groups)
         return orig_init_meta(self, groups, *a, **kw)
 
     def _wrapped_init(self, device, attn_groups_iter, *a, **kw):
         groups = list(attn_groups_iter)
-        _bind_group_meta(groups)
+        _bind_kv_group_meta(groups)
         return orig_init(self, device, groups, *a, **kw)
 
     def copy_block_ids(self, pairs, group_ids=None):
@@ -1868,65 +1708,25 @@ def _install_copy_blocks_hook() -> None:
         for st in Q4S_NVFP4_REGISTRY.values():
             if st.host_kv16 is None or st.host_slot_bytes <= 0:
                 continue
-            ogid = int(st.kv_group_id)
-            bs = int(st.block_size)
-            sbs = int(st.kv_spec_bs or 0)
+            ogid, bs, sbs = int(st.kv_group_id), int(st.block_size), int(st.kv_spec_bs or 0)
             ratio = max(1, sbs // bs) if (sbs > bs and (sbs % bs) == 0) else 1
             key = (ogid, ratio)
-            tensors = by_key.get(key)
-            if tensors is None:
-                srcs: list[int] = []
-                dsts: list[int] = []
-                if has_groups:
-                    for (s_blk, d_blk), g in zip(pairs, group_ids):
-                        if s_blk < 0 or d_blk < 0 or s_blk == d_blk:
-                            continue
-                        if ogid >= 0 and g >= 0 and g != ogid:
-                            continue
-                        for r in range(ratio):
-                            srcs.append(int(s_blk) * ratio + r)
-                            dsts.append(int(d_blk) * ratio + r)
-                else:
-                    for s_blk, d_blk in pairs:
-                        if s_blk < 0 or d_blk < 0 or s_blk == d_blk:
-                            continue
-                        for r in range(ratio):
-                            srcs.append(int(s_blk) * ratio + r)
-                            dsts.append(int(d_blk) * ratio + r)
-                if srcs:
-                    dev = st.kv_nvfp4.device
-                    tensors = (
-                        torch.tensor(srcs, dtype=torch.int32, device=dev),
-                        torch.tensor(dsts, dtype=torch.int32, device=dev),
-                    )
-                else:
-                    tensors = (None, None)
-                by_key[key] = tensors
-            src_t, dst_t = tensors
-            if src_t is None or dst_t is None:
-                continue
-            if ext is None:
-                ext = nvfp4_ext()
-            if not _logged_cow[0]:
-                _logged_cow[0] = True
-                log.info(
-                    "q4sfuse.qsa_nvfp4: PartialPrefixCache CoW host slab mirror active "
-                    "(gid=%d, ratio=%d, pairs=%d, host=%s/%s, slot_bytes=%d)",
-                    ogid,
-                    ratio,
-                    int(src_t.numel()),
-                    _HOST_PREC_NAMES.get(st.host_k_prec, str(st.host_k_prec)),
-                    _HOST_PREC_NAMES.get(st.host_v_prec, str(st.host_v_prec)),
-                    st.host_slot_bytes,
-                )
-            ext.q4s_copy_host_kv16_blocks(
-                st.host_kv16,
+            if key not in by_key:
+                filtered = [
+                    (int(s), int(d))
+                    for (s, d), g in (zip(pairs, group_ids) if has_groups else ((p, -1) for p in pairs))
+                    if not (has_groups and ogid >= 0 and g >= 0 and g != ogid)
+                ]
+                by_key[key] = _expand_cow_pairs(filtered, ratio, st.kv_nvfp4.device)
+            src_t, dst_t = by_key[key]
+            ext = _mirror_host_kv16_pairs(
+                st,
                 src_t,
                 dst_t,
-                st.block_size,
-                st.host_kv16_planes,
-                st.num_phys_blocks,
-                st.host_slot_bytes,
+                ext,
+                logged,
+                "q4sfuse.qsa_nvfp4: PartialPrefixCache CoW host slab mirror active",
+                f"gid={ogid}, ratio={ratio}",
             )
 
     if orig_init_meta is not None:
@@ -1935,6 +1735,16 @@ def _install_copy_blocks_hook() -> None:
         Z.__init__ = _wrapped_init
     Z.copy_block_ids = copy_block_ids
     Z._q4s_kv16_copy_patched = True
+
+
+def _install_copy_blocks_hook() -> None:
+    """Mirror PartialPrefixCache CoW block copies into mapped pinned `host_kv16` for all QSA layers."""
+    try:
+        from vllm.v1.worker import utils as _wu
+    except Exception:
+        return
+    _register_v035_copy_hook(_wu)
+    _patch_kv_block_zeroer(_wu)
 
 
 def _install_indexer_chunk64_fix() -> bool:
@@ -2020,6 +1830,597 @@ def _install_indexer_chunk64_fix() -> bool:
     return True
 
 
+# =============================================================================
+# Shared 1Cat-vLLM & vLLM 0.35+ Runtime Helpers
+# =============================================================================
+
+
+def _nvfp4_do_kv_update(
+    state: Q4SNvFp4LayerState,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    n = int(slot_mapping.shape[0])
+    if n > 0:
+        state.write(key[:n], value[:n], slot_mapping[:n])
+
+
+def _prealloc_nvfp4_workspaces(
+    device: torch.device,
+    state: Q4SNvFp4LayerState,
+    h_eff: int,
+    max_cap: int,
+    *,
+    dcp_sharded: bool = False,
+) -> None:
+    _get_split_workspace(device, h_eff)
+    if state.host_kv16 is not None and state.host_kv16_planes > 0:
+        _get_refine_workspace(device, max_cap, h_eff, state.host_refine_max_k)
+        if _refine_score_sieve_enabled():
+            _get_refine_scores_workspace(
+                device,
+                min(_REFINE_SCORES_MAX_M, max_cap),
+                min(_REFINE_SCORES_MAX_W, state.topk_width),
+                h_eff,
+            )
+        if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
+            _get_refine_dedup_workspace(device, state.host_slot_bytes, slot_id=0)
+            if pipe_refine_enabled():
+                _get_refine_dedup_workspace(device, state.host_slot_bytes, slot_id=1)
+        if async_host_write_enabled() or pipe_refine_enabled():
+            _get_uva_async_state(device)
+    if dcp_sharded:
+        _get_dcp_h8_buffers(device, max_cap)
+
+
+def _format_host_refine_summary(state: Q4SNvFp4LayerState) -> str:
+    if state.host_kv16 is None or state.host_slot_bytes <= 0:
+        return "off"
+    h_mib = state.host_kv16.numel() / (1024.0 * 1024.0)
+    hk_n = _HOST_PREC_NAMES.get(state.host_k_prec, str(state.host_k_prec))
+    hv_n = _HOST_PREC_NAMES.get(state.host_v_prec, str(state.host_v_prec))
+    return (
+        f"{state.host_refine_mode}[host={hk_n}/{hv_n}({state.host_slot_bytes}B/tok),"
+        f"eps={state.host_refine_eps:g},max_k={state.host_refine_max_k},"
+        f"{h_mib:.1f}MiB/L pinned,0B VRAM]"
+    )
+
+
+def _get_step_attn_metadata() -> tuple[Any, dict[str, Any] | None]:
+    from vllm.forward_context import get_forward_context
+
+    fc = get_forward_context()
+    metadata = fc.attn_metadata
+    if isinstance(metadata, list):
+        metadata = metadata[0]
+    return fc, (metadata if isinstance(metadata, dict) else None)
+
+
+def _contiguous_pos_slice(positions: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    text_positions = positions[0] if positions.ndim == 2 else positions
+    pos_slice = text_positions[:num_tokens]
+    return pos_slice if pos_slice.is_contiguous() else pos_slice.contiguous()
+
+
+def _maybe_start_async_host_write(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    num_tokens: int,
+    raw_qkv: torch.Tensor | None,
+    positions: torch.Tensor,
+    key: torch.Tensor | None,
+    value: torch.Tensor | None,
+    slot_slice: torch.Tensor | None,
+) -> tuple[Any, torch.Tensor | None]:
+    """Launch SM-capped async Host-UVA slab write before indexer when eligible."""
+    pos_slice_cached: torch.Tensor | None = None
+    if (
+        num_tokens <= 0
+        or slot_slice is None
+        or not async_host_write_enabled()
+        or num_tokens < async_host_write_min_tokens()
+        or not state.direct_mode
+        or state.host_kv16 is None
+        or state.host_slot_bytes <= 0
+    ):
+        state._pending_host_write_ev = None
+        return None, None
+    if raw_qkv is not None:
+        pos_slice_cached = _contiguous_pos_slice(positions, num_tokens)
+        ev = state.start_async_host_write_prep(
+            raw_qkv[:num_tokens],
+            pos_slice_cached,
+            layer.rotary_emb.cos_sin_cache,
+            layer.k_norm.weight,
+            float(layer.q_norm.variance_epsilon),
+            slot_slice,
+        )
+    else:
+        assert key is not None and value is not None
+        ev = state.start_async_host_write_kv(key[:num_tokens], value[:num_tokens], slot_slice)
+    state._pending_host_write_ev = ev
+    return ev, pos_slice_cached
+
+
+def _write_step_kv(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    num_tokens: int,
+    raw_qkv: torch.Tensor | None,
+    pos_slice_cached: torch.Tensor | None,
+    positions: torch.Tensor,
+    key: torch.Tensor | None,
+    value: torch.Tensor | None,
+    slot_slice: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    skip_host_slab: bool,
+) -> torch.Tensor | None:
+    """Write active tokens to GPU NVFP4 cache (fused prep_write or K/V write); returns prepared_q if fused."""
+    if raw_qkv is not None:
+        qkv_slice = raw_qkv[:num_tokens]
+        prepared_q = qkv_slice.new_empty((num_tokens, layer.num_heads, layer.head_dim))
+        pos_c = pos_slice_cached if pos_slice_cached is not None else _contiguous_pos_slice(positions, num_tokens)
+        state.prep_write(
+            qkv_slice,
+            pos_c,
+            layer.rotary_emb.cos_sin_cache,
+            layer.q_norm.weight,
+            layer.k_norm.weight,
+            float(layer.q_norm.variance_epsilon),
+            prepared_q,
+            slot_slice,
+            block_table=block_table,
+            lengths=seq_lens,
+            skip_host_slab=skip_host_slab,
+        )
+        return prepared_q
+    assert key is not None and value is not None
+    state.write(
+        key[:num_tokens],
+        value[:num_tokens],
+        slot_slice,
+        block_table=block_table,
+        lengths=seq_lens,
+        skip_host_slab=skip_host_slab,
+    )
+    return None
+
+
+def _finish_pending_host_write(state: Q4SNvFp4LayerState, device: torch.device) -> None:
+    if state._pending_host_write_ev is not None:
+        torch.cuda.current_stream(device).wait_event(state._pending_host_write_ev)
+        state._pending_host_write_ev = None
+
+
+def _maybe_dequant_prefill_blocks(
+    fc: Any,
+    state: Q4SNvFp4LayerState,
+    bt_full: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_sl: int,
+    num_tokens: int,
+    max_q_len: int,
+    is_capturing: bool,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compact unique active blocks and transiently dequantize NVFP4 -> FP16 for HMMA prefill."""
+    max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
+    if (
+        num_tokens <= 64
+        or (max_q_len != 0 and max_q_len <= 32)
+        or is_capturing
+        or max_deq_blks <= 0
+    ):
+        return None
+    num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
+    n_cols = (
+        min(int(bt_full.shape[1]), (max_sl + state.block_size - 1) // state.block_size)
+        if max_sl > 0
+        else int(bt_full.shape[1])
+    )
+    if num_reqs <= 0 or n_cols <= 0:
+        return None
+
+    uniq_blks: torch.Tensor | None = None
+    compact_bt: torch.Tensor | None = None
+    u_cnt = 0
+    if num_reqs == 1 and 1 <= n_cols <= max_deq_blks:
+        # Single-request fast path: blocks within one sequence are already distinct (0 D2H sync).
+        uniq_blks = bt_full[0, :n_cols]
+        compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
+        u_cnt = n_cols
+    else:
+        step_key = (
+            int(bt_full.data_ptr()),
+            int(seq_lens.data_ptr()),
+            num_reqs,
+            n_cols,
+            max_sl,
+            state.gpu_blocks,
+            max_deq_blks,
+        )
+        step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
+        if step_cache is not None and step_cache[0] == step_key:
+            _, uniq_blks, compact_bt, u_cnt = step_cache
+        else:
+            bt_sub = bt_full[:num_reqs, :n_cols]
+            req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
+            col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
+            valid_mask = (col_ids < req_blks.unsqueeze(1)) & (bt_sub >= 0) & (bt_sub < state.gpu_blocks)
+            valid_vals = bt_sub[valid_mask]
+            if valid_vals.numel() > 0:
+                uniq_blks, inv = torch.unique(valid_vals, sorted=False, return_inverse=True)
+                u_cnt = int(uniq_blks.numel())
+                if 1 <= u_cnt <= max_deq_blks:
+                    compact_bt = torch.zeros((num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device)
+                    compact_bt[valid_mask] = inv.to(torch.int32)
+                else:
+                    uniq_blks = compact_bt = None
+            try:
+                fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
+            except Exception:
+                pass
+
+    if uniq_blks is None or compact_bt is None or not (1 <= u_cnt <= max_deq_blks):
+        return None
+    tmp_kv = torch.empty((u_cnt, 2, state.block_size, 1, 256), dtype=torch.float16, device=device)
+    state.dequant_blocks_fp16(
+        uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
+        tmp_kv,
+    )
+    return tmp_kv, compact_bt
+
+
+# =============================================================================
+# 1Cat-vLLM Installation Helpers
+# =============================================================================
+
+
+def _resolve_1cat_dense_flags(
+    layer: Any,
+    fc: Any,
+    main_metadata: Any,
+    side_metadata: Any,
+    num_tokens: int,
+    is_capturing: bool,
+    dcp_sharded: bool,
+) -> tuple[bool, bool]:
+    if not layer.host_kv_enabled:
+        dense_decode = False
+        if getattr(layer, "_dense_short_context", False) and not layer.indexer.skip_topk and not dcp_sharded:
+            bucket = getattr(getattr(fc, "batch_descriptor", None), "attention_context_bucket", None)
+            if bucket is not None and bucket <= layer.indexer.token_topk:
+                dense_decode = True
+        dense_prefill = bool(
+            not dense_decode
+            and not layer.indexer.skip_topk
+            and not dcp_sharded
+            and not is_capturing
+            and num_tokens > 64
+            and getattr(main_metadata, "max_seq_len", 0) > 0
+            and main_metadata.max_seq_len <= layer.indexer.token_topk
+            and layer.head_dim == 256
+        )
+        return (dense_decode or dense_prefill), dense_prefill
+
+    dense_decode = bool(layer._use_dense_short_context(num_tokens, side_metadata))
+    if (
+        not dense_decode
+        and env_bool("Q4S_NVFP4_DENSE_SHORT", False)
+        and not dcp_sharded
+        and not layer.indexer.skip_topk
+    ):
+        bucket = getattr(getattr(fc, "batch_descriptor", None), "attention_context_bucket", None)
+        if bucket is not None and bucket <= layer.indexer.token_topk:
+            dense_decode = True
+        elif (
+            not is_capturing
+            and side_metadata.max_seq_len is not None
+            and side_metadata.max_seq_len <= layer.indexer.token_topk
+        ):
+            dense_decode = True
+    return dense_decode, False
+
+
+def _log_1cat_bind_summary(state: Q4SNvFp4LayerState, chunk64_ok: bool) -> None:
+    global _LOGGED_SUMMARY
+    if _LOGGED_SUMMARY:
+        return
+    _LOGGED_SUMMARY = True
+    per_layer_mib = state.vram_bytes() / (1024.0 * 1024.0)
+    extra_mib = state.extra_vram_bytes() / (1024.0 * 1024.0)
+    if state.vllm_pool_backed:
+        max_deq_toks = _prefill_dequant_max_tokens()
+        mode_str = (
+            f"device-pool ({state.gpu_blocks}x{state.block_size}="
+            f"{state.gpu_blocks * state.block_size} tok, 0.0 MiB extra KV VRAM, "
+            f"prefill_dequant_max_tokens={max_deq_toks} [{max_deq_toks // state.block_size} blks])"
+        )
+    elif state.direct_mode:
+        mode_str = f"direct ({state.gpu_blocks}x{state.block_size}={state.gpu_blocks * state.block_size} tok)"
+    else:
+        mode_str = (
+            f"pool ({state.gpu_blocks}/{state.num_phys_blocks} blks x {state.block_size} = "
+            f"{state.gpu_blocks * state.block_size} GPU tok + zero-copy pinned mirror)"
+        )
+    log.info(
+        "q4sfuse.qsa_nvfp4: enabled GPU-resident NVFP4 QSA KV (%s, %.1f MiB/layer "
+        "[extra=%.1f MiB/layer], native H=%d/H=8; host_refine=%s; tap_layers=%s; "
+        "indexer_chunk64=%s; uva_sm_split=%s[async_wr=%s,pipe_ref=%s,aux_sms=%d,aux_smem=%d])",
+        mode_str,
+        per_layer_mib,
+        extra_mib,
+        state.num_heads,
+        _format_host_refine_summary(state),
+        sorted(_tap_layers_set()),
+        chunk64_ok,
+        uva_sm_split_enabled(),
+        async_host_write_enabled(),
+        pipe_refine_enabled(),
+        qsa_aux_sms(),
+        uva_aux_smem_bytes(),
+    )
+
+
+def _bind_kv_cache_1cat_impl(
+    layer: Any, kv_cache: torch.Tensor, orig_bind_kv_cache: Any, chunk64_ok: bool
+) -> None:
+    if not _is_target_q4s_qsa_layer(layer):
+        orig_bind_kv_cache(layer, kv_cache)
+        return
+    nvfp4_ext()
+    if getattr(layer, "host_kv_enabled", False):
+        layer._prealloc_gpu_page_cache = None
+        layer.host_kv_hot_tokens = 16
+        layer.host_kv_prefill_stage_tokens = 0
+        layer.host_kv_staging_rows = 1
+        layer.host_kv_direct_device = False
+
+    orig_bind_kv_cache(layer, kv_cache)
+
+    hk = getattr(layer, "host_kv", None)
+    if hk is not None:
+        hk._gpu_page_cache_hist = None
+        hk._gpu_page_cache_scales = None
+        hk._gpu_cache_cap = 0
+        hk._cpu_page_pairs = None
+        hk._cpu_page_pairs_np = None
+        hk._gpu_page_pairs = None
+
+    state = _allocate_layer_state(layer, kv_cache)
+    layer._q4s_nvfp4 = state
+    Q4S_NVFP4_REGISTRY[state.layer_id] = state
+
+    dcp_sharded = bool(getattr(layer, "qsa_dcp_sharded", False))
+    h_eff = 8 if dcp_sharded else state.num_heads
+    max_cap = max(256, int(getattr(layer, "host_kv_decode_rows", 64)))
+    _prealloc_nvfp4_workspaces(kv_cache.device, state, h_eff, max_cap, dcp_sharded=dcp_sharded)
+
+    if hk is not None:
+        hk.write = lambda key, value, slots: state.write(key, value, slots)  # type: ignore[method-assign]
+        hk.sync_pending_d2h = lambda: None  # type: ignore[method-assign]
+    _log_1cat_bind_summary(state, chunk64_ok)
+
+
+def _run_1cat_dcp_host_kv(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    query: torch.Tensor,
+    indices: torch.Tensor,
+    table: torch.Tensor,
+    requests: torch.Tensor,
+    positions: torch.Tensor,
+    lengths: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor | None,
+    metadata: Any,
+) -> None:
+    from vllm.distributed import get_dcp_group
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_dcp import (
+        qsa_dcp_local_selection_width,
+        qsa_localize_dcp_indices,
+    )
+
+    if gate is None:
+        raise RuntimeError("Host QSA DCP requires its output gate")
+    dcp_world_size = int(layer.impl.dcp_world_size)
+    dcp_rank = int(layer.impl.dcp_rank)
+    if metadata is not None:
+        metadata._qsa_global_seq_lens = lengths
+    m_q = int(query.shape[0])
+    local_buf = layer.dcp_local_indices_buffer
+    local_idx_out = (
+        local_buf[:m_q]
+        if local_buf is not None and m_q <= local_buf.shape[0]
+        else torch.empty((m_q, indices.shape[1]), dtype=torch.int32, device=indices.device)
+    )
+    hk = getattr(layer, "host_kv", None)
+    local_w = (
+        int(hk.width)
+        if hk is not None
+        else qsa_dcp_local_selection_width(
+            layer.indexer.token_topk,
+            layer.indexer.compress_ratio,
+            dcp_world_size,
+            layer.cp_kv_cache_interleave_size,
+            int(indices.shape[1]),
+        )
+    )
+    local_indices = qsa_localize_dcp_indices(
+        indices,
+        local_idx_out,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+        interleave_size=layer.cp_kv_cache_interleave_size,
+        local_block_size=state.block_size,
+    )[:, :local_w]
+    local_positions, local_lengths = layer._dcp_local_positions_and_lengths(
+        positions, lengths, dcp_world_size, dcp_rank, layer.cp_kv_cache_interleave_size
+    )
+    group = get_dcp_group()
+    gathered_query = group.all_gather(query.contiguous(), dim=1)
+    h_gathered = int(gathered_query.shape[1])
+    if h_gathered == 8:
+        partial_output, partial_lse = _get_dcp_h8_buffers(query.device, m_q)
+    else:
+        partial_output = torch.empty((m_q, h_gathered, state.head_dim), dtype=torch.float32, device=query.device)
+        partial_lse = torch.empty((m_q, h_gathered), dtype=torch.float32, device=query.device)
+
+    state.attend(
+        gathered_query,
+        local_indices,
+        table,
+        requests,
+        local_positions,
+        local_lengths,
+        partial_output,
+        gate=None,
+        lse=partial_lse,
+        scale=float(layer.scaling),
+        dense_short_context=False,
+        lse_base2=True,
+    )
+    output.copy_(layer.impl.dcp_combine(partial_output, partial_lse, group, is_lse_base_on_e=False))
+    _qsa_output_gate(output, gate.view_as(output))
+
+
+def _run_qsa_1cat_impl(
+    layer: Any,
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    orig_run_qsa: Any,
+    dump_fn: Any,
+) -> None:
+    state: Q4SNvFp4LayerState | None = getattr(layer, "_q4s_nvfp4", None)
+    if state is None:
+        orig_run_qsa(layer, hidden_states, positions, query, key, value, output, output_gate)
+        return
+    if not layer._qsa_kv_scales_finalized:
+        raise RuntimeError(f"QSA E4M3 scales were not finalized for {layer.layer_name}")
+
+    fc, metadata = _get_step_attn_metadata()
+    if metadata is None:
+        output.zero_()
+        return
+    main_metadata = metadata[layer.layer_name]
+    if layer.kv_cache.numel() == 0:
+        raise RuntimeError("QSA main K/V cache is not bound")
+
+    num_tokens = int(main_metadata.num_actual_tokens)
+    side_metadata = metadata[layer.indexer.raw_key_cache.prefix]
+    if side_metadata.num_actual_tokens != num_tokens:
+        raise RuntimeError("QSA main and side metadata token counts disagree")
+
+    from vllm.diagnostics import diagnostic_channel
+
+    if diagnostic_channel("qsa_calibration").policy.directory:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_kv_calibration import observe_qsa_kv
+
+        observe_qsa_kv(layer.indexer.layer_id, key[:num_tokens], value[:num_tokens])
+
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    dense, dense_prefill = _resolve_1cat_dense_flags(
+        layer, fc, main_metadata, side_metadata, num_tokens, is_capturing, bool(getattr(layer, "qsa_dcp_sharded", False))
+    )
+
+    slot_slice = None
+    if num_tokens > 0:
+        slot_slice = main_metadata.slot_mapping[:num_tokens]
+        if not slot_slice.is_contiguous():
+            slot_slice = slot_slice.contiguous()
+    raw_qkv = query if query.dim() == 2 else None
+    pending_host_ev, pos_slice_cached = _maybe_start_async_host_write(
+        layer, state, num_tokens, raw_qkv, positions, key, value, slot_slice
+    )
+
+    try:
+        selected = layer.indexer(
+            hidden_states, positions, layer.topk_indices_buffer[:num_tokens], select=not dense
+        )
+        if selected.shape != (num_tokens, layer.indexer.output_width):
+            raise RuntimeError("QSA indexer returned an invalid selection shape")
+        selected = dump_fn("qsa_selected_indices", layer.indexer.layer_id, "qsa", selected)
+        if not dense and num_tokens > 0 and selected.data_ptr() != layer.topk_indices_buffer.data_ptr():
+            layer.topk_indices_buffer[:num_tokens].copy_(selected)
+        if layer._round_cost_selection is not None and not dense:
+            layer._round_cost_selection.capture(
+                selected, side_metadata.token_to_req[:num_tokens], side_metadata.logical_positions[:num_tokens]
+            )
+
+        tok_to_req = side_metadata.token_to_req[:num_tokens]
+        log_pos = side_metadata.logical_positions[:num_tokens]
+        state.record_step(
+            selected, dense, main_metadata.block_table, side_metadata.seq_lens, tok_to_req, log_pos, num_tokens
+        )
+
+        if num_tokens > 0:
+            assert slot_slice is not None
+            prepared_q = _write_step_kv(
+                layer, state, num_tokens, raw_qkv, pos_slice_cached, positions, key, value,
+                slot_slice, main_metadata.block_table, side_metadata.seq_lens,
+                skip_host_slab=(pending_host_ev is not None),
+            )
+            if prepared_q is not None:
+                query = prepared_q
+
+        if num_tokens == 0:
+            output.zero_()
+            return
+
+        if (
+            not layer.host_kv_enabled
+            and layer.kv_cache_dtype in ("auto", "float16")
+            and query.dtype == torch.float16
+        ):
+            deq = _maybe_dequant_prefill_blocks(
+                fc, state, main_metadata.block_table, side_metadata.seq_lens,
+                int(getattr(main_metadata, "max_seq_len", 0) or 0),
+                num_tokens, int(getattr(main_metadata, "max_query_len", 0) or 0),
+                is_capturing, query.device,
+            )
+            if deq is not None:
+                tmp_kv, compact_bt = deq
+                compact_meta = copy.copy(main_metadata)
+                compact_meta.block_table = compact_bt
+                layer.impl.forward_qsa(
+                    layer, query, key, value, tmp_kv, compact_meta, output,
+                    token_to_req=side_metadata.token_to_req,
+                    output_gate=output_gate,
+                    query_positions=side_metadata.logical_positions,
+                    sequence_lengths=side_metadata.seq_lens,
+                    dense_short_context=False,
+                    dense_short_prefill=dense_prefill,
+                )
+                dump_fn("qsa_core_out", layer.indexer.layer_id, "qsa", output[:num_tokens])
+                return
+
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
+
+        state._step_dense = dense
+        try:
+            layer.host_kv_forward(
+                query[:num_tokens], selected, main_metadata.block_table, tok_to_req, log_pos,
+                side_metadata.seq_lens, output[:num_tokens],
+                output_gate[:num_tokens] if output_gate is not None else None,
+                metadata=main_metadata,
+            )
+        finally:
+            state._step_dense = False
+        dump_fn("qsa_core_out", layer.indexer.layer_id, "qsa", output[:num_tokens])
+    finally:
+        _finish_pending_host_write(state, query.device)
+
+
 def install() -> None:
     """Install Q4S QSA indexer chunk64 fix and optional GPU-resident NVFP4 QSA KV hooks (idempotent)."""
     global _INSTALLED
@@ -2030,7 +2431,7 @@ def install() -> None:
     chunk64_ok = _install_indexer_chunk64_fix()
     if not enabled():
         if chunk64_ok:
-            log.info("q4sfuse.qsa_nvfp4: installed QSA indexer chunk64 fix (Q4S_NVFP4_KV=0, using v1.6.0 device FP16 QSA KV)")
+            log.info("q4sfuse.qsa_nvfp4: installed QSA indexer chunk64 fix (Q4S_NVFP4_KV=0, using FP16 QSA KV)")
         return
 
     try:
@@ -2066,674 +2467,58 @@ def install() -> None:
         ):
             from dataclasses import replace
 
-            # Self-contained per-block NVFP4 layout: 2 * block_size * 148 B/block
-            # (144 B/tok E2M1+E4M3FN + 4 B/tok FP32 gscale), 16B-aligned per token and
-            # 16 KiB-aligned per 2048-token block (606,208 B -> 3.02x FP16 GPU KV capacity!).
-            return replace(
-                spec,
-                head_size=148,
-                head_size_v=148,
-                dtype=torch.uint8,
-                kv_quant_mode=KVQuantMode.NONE,
-            )
+            return replace(spec, head_size=148, head_size_v=148, dtype=torch.uint8, kv_quant_mode=KVQuantMode.NONE)
         return spec
 
     def _nvfp4_do_kv_cache_update(
-        self: Any,
-        layer: Any,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        self: Any, layer: Any, key: torch.Tensor, value: torch.Tensor,
+        kv_cache: torch.Tensor, slot_mapping: torch.Tensor,
     ) -> None:
         state: Q4SNvFp4LayerState | None = getattr(layer, "_q4s_nvfp4", None)
         if state is not None and not getattr(layer, "host_kv_enabled", False):
-            n = int(slot_mapping.shape[0])
-            if n > 0:
-                state.write(key[:n], value[:n], slot_mapping[:n])
+            _nvfp4_do_kv_update(state, key, value, slot_mapping)
             return
         orig_do_kv_update(self, layer, key, value, kv_cache, slot_mapping)
 
     def _nvfp4_bind_kv_cache(self: Any, kv_cache: torch.Tensor) -> None:
-        global _LOGGED_SUMMARY
-        if not _is_target_q4s_qsa_layer(self):
-            orig_bind_kv_cache(self, kv_cache)
-            return
-
-        # Compile/load CUDA extension outside any CUDA-graph capture.
-        nvfp4_ext()
-
-        if getattr(self, "host_kv_enabled", False):
-            # Legacy HostQSAKV path: reclaim HostQSAKV's redundant ~1,150 MiB/GPU buffers
-            # before allocating our compact GPU-resident NVFP4 cache.
-            self._prealloc_gpu_page_cache = None
-            self.host_kv_hot_tokens = 16
-            self.host_kv_prefill_stage_tokens = 0
-            self.host_kv_staging_rows = 1
-            self.host_kv_direct_device = False
-
-        orig_bind_kv_cache(self, kv_cache)
-
-        # Immediately release any fallback _gpu_page_cache allocated by HostQSAKV.__init__.
-        hk = getattr(self, "host_kv", None)
-        if hk is not None:
-            hk._gpu_page_cache_hist = None
-            hk._gpu_page_cache_scales = None
-            hk._gpu_cache_cap = 0
-            hk._cpu_page_pairs = None
-            hk._cpu_page_pairs_np = None
-            hk._gpu_page_pairs = None
-
-        state = _allocate_layer_state(self, kv_cache)
-        self._q4s_nvfp4 = state
-        Q4S_NVFP4_REGISTRY[state.layer_id] = state
-
-        # Pre-allocate shared split-KV scratch, Host-UVA refine workspace & DCP=2 H=8 partial buffers
-        # outside capture (cap >= 256 covers FULL decode CUDA graphs up to M=256 / B=16 K=7).
-        h_eff = 8 if getattr(self, "qsa_dcp_sharded", False) else state.num_heads
-        _get_split_workspace(kv_cache.device, h_eff)
-        max_cap = max(256, int(getattr(self, "host_kv_decode_rows", 64)))
-        if state.host_kv16 is not None and state.host_kv16_planes > 0:
-            _get_refine_workspace(kv_cache.device, max_cap, h_eff, state.host_refine_max_k)
-            if _refine_score_sieve_enabled():
-                _get_refine_scores_workspace(
-                    kv_cache.device,
-                    min(_REFINE_SCORES_MAX_M, max_cap),
-                    min(_REFINE_SCORES_MAX_W, state.topk_width),
-                    h_eff,
-                )
-            if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
-                _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=0)
-                if pipe_refine_enabled():
-                    _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=1)
-            if async_host_write_enabled() or pipe_refine_enabled():
-                _get_uva_async_state(kv_cache.device)
-        if getattr(self, "qsa_dcp_sharded", False):
-            _get_dcp_h8_buffers(kv_cache.device, max_cap)
-
-        # Route direct `self.host_kv.write(...)` calls (e.g., `forward_kv_only`, `forward_last_rows`)
-        # straight into our GPU NVFP4 cache, skipping host-RAM writes & D2H syncs.
-        if hk is not None:
-
-            def _bound_nvfp4_write(
-                key: torch.Tensor, value: torch.Tensor, slots: torch.Tensor
-            ) -> None:
-                state.write(key, value, slots)
-
-            hk.write = _bound_nvfp4_write  # type: ignore[method-assign]
-            hk.sync_pending_d2h = lambda: None  # type: ignore[method-assign]
-
-        if not _LOGGED_SUMMARY:
-            _LOGGED_SUMMARY = True
-            per_layer_mib = state.vram_bytes() / (1024.0 * 1024.0)
-            extra_mib = state.extra_vram_bytes() / (1024.0 * 1024.0)
-            if state.vllm_pool_backed:
-                max_deq_toks = _prefill_dequant_max_tokens()
-                mode_str = (
-                    f"v1.6.0 device-pool ({state.gpu_blocks}x{state.block_size}="
-                    f"{state.gpu_blocks * state.block_size} tok, 0.0 MiB extra KV VRAM, "
-                    f"prefill_dequant_max_tokens={max_deq_toks} [{max_deq_toks // state.block_size} blks])"
-                )
-            elif state.direct_mode:
-                mode_str = (
-                    f"direct ({state.gpu_blocks}x{state.block_size}="
-                    f"{state.gpu_blocks * state.block_size} tok)"
-                )
-            else:
-                mode_str = (
-                    f"pool ({state.gpu_blocks}/{state.num_phys_blocks} blks x {state.block_size} = "
-                    f"{state.gpu_blocks * state.block_size} GPU tok + zero-copy pinned mirror)"
-                )
-            href_str = "off"
-            if state.host_kv16 is not None and state.host_slot_bytes > 0:
-                h_mib = state.host_kv16.numel() / (1024.0 * 1024.0)
-                hk_n = _HOST_PREC_NAMES.get(state.host_k_prec, str(state.host_k_prec))
-                hv_n = _HOST_PREC_NAMES.get(state.host_v_prec, str(state.host_v_prec))
-                href_str = (
-                    f"{state.host_refine_mode}"
-                    f"[host={hk_n}/{hv_n}({state.host_slot_bytes}B/tok),"
-                    f"eps={state.host_refine_eps:g},max_k={state.host_refine_max_k},"
-                    f"{h_mib:.1f}MiB/L pinned,0B VRAM]"
-                )
-            log.info(
-                "q4sfuse.qsa_nvfp4: enabled GPU-resident NVFP4 QSA KV (%s, %.1f MiB/layer "
-                "[extra=%.1f MiB/layer], native H=%d/H=8; host_refine=%s; tap_layers=%s; "
-                "indexer_chunk64=%s; uva_sm_split=%s[async_wr=%s,pipe_ref=%s,aux_sms=%d,aux_smem=%d])",
-                mode_str,
-                per_layer_mib,
-                extra_mib,
-                state.num_heads,
-                href_str,
-                sorted(_tap_layers_set()),
-                chunk64_ok,
-                uva_sm_split_enabled(),
-                async_host_write_enabled(),
-                pipe_refine_enabled(),
-                qsa_aux_sms(),
-                uva_aux_smem_bytes(),
-            )
+        _bind_kv_cache_1cat_impl(self, kv_cache, orig_bind_kv_cache, chunk64_ok)
 
     def _nvfp4_run_qsa(
-        self: Any,
-        hidden_states: torch.Tensor,
-        positions: torch.Tensor,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        output: torch.Tensor,
+        self: Any, hidden_states: torch.Tensor, positions: torch.Tensor, query: torch.Tensor,
+        key: torch.Tensor, value: torch.Tensor, output: torch.Tensor,
         output_gate: torch.Tensor | None = None,
     ) -> None:
-        state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
-        if state is None:
-            orig_run_qsa(
-                self,
-                hidden_states,
-                positions,
-                query,
-                key,
-                value,
-                output,
-                output_gate,
-            )
-            return
-
-        if not self._qsa_kv_scales_finalized:
-            raise RuntimeError(
-                f"QSA E4M3 scales were not finalized for {self.layer_name}"
-            )
-        from vllm.forward_context import get_forward_context
-
-        fc = get_forward_context()
-        metadata = fc.attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
-            output.zero_()
-            return
-        main_metadata = metadata[self.layer_name]
-        if self.kv_cache.numel() == 0:
-            raise RuntimeError("QSA main K/V cache is not bound")
-
-        num_tokens = int(main_metadata.num_actual_tokens)
-        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
-        if side_metadata.num_actual_tokens != num_tokens:
-            raise RuntimeError("QSA main and side metadata token counts disagree")
-
-        from vllm.diagnostics import diagnostic_channel
-
-        if diagnostic_channel("qsa_calibration").policy.directory:
-            from vllm.models.qwen4_exp.nvidia.ops.qsa_kv_calibration import (
-                observe_qsa_kv,
-            )
-
-            observe_qsa_kv(
-                self.indexer.layer_id,
-                key[:num_tokens],
-                value[:num_tokens],
-            )
-
-        is_capturing = torch.cuda.is_current_stream_capturing()
-        dcp_sharded = bool(getattr(self, "qsa_dcp_sharded", False))
-
-        if not self.host_kv_enabled:
-            dense_decode = False
-            if (
-                getattr(self, "_dense_short_context", False)
-                and not self.indexer.skip_topk
-                and not dcp_sharded
-            ):
-                descriptor = getattr(fc, "batch_descriptor", None)
-                bucket = getattr(descriptor, "attention_context_bucket", None)
-                if bucket is not None and bucket <= self.indexer.token_topk:
-                    dense_decode = True
-            dense_prefill = bool(
-                not dense_decode
-                and not self.indexer.skip_topk
-                and not dcp_sharded
-                and not is_capturing
-                and num_tokens > 64
-                and getattr(main_metadata, "max_seq_len", 0) > 0
-                and main_metadata.max_seq_len <= self.indexer.token_topk
-                and self.head_dim == 256
-            )
-            dense = dense_decode or dense_prefill
-        else:
-            dense_decode = bool(self._use_dense_short_context(num_tokens, side_metadata))
-            dense_prefill = False
-            if (
-                not dense_decode
-                and (os.environ.get("Q4S_NVFP4_DENSE_SHORT", "0") or "0").strip()
-                not in ("0", "false", "no", "off")
-                and not dcp_sharded
-                and not self.indexer.skip_topk
-            ):
-                descriptor = getattr(fc, "batch_descriptor", None)
-                bucket = getattr(descriptor, "attention_context_bucket", None)
-                if bucket is not None and bucket <= self.indexer.token_topk:
-                    dense_decode = True
-                elif (
-                    not is_capturing
-                    and side_metadata.max_seq_len is not None
-                    and side_metadata.max_seq_len <= self.indexer.token_topk
-                ):
-                    dense_decode = True
-            dense = dense_decode
-
-        # Launch SM-capped async Host-UVA slab write BEFORE `self.indexer(...)` so PCIe writes
-        # overlap behind Indexer + GPU NVFP4 write + HMMA FlashAttn (prefill) or Stage-A NVFP4 attn
-        # (decode/verify FULL CUDA graphs)! Always joined inside `try/finally` before exit.
-        pending_host_ev: Any = None
-        slot_slice: torch.Tensor | None = None
-        pos_slice_cached: torch.Tensor | None = None
-        if num_tokens > 0:
-            slot_slice = main_metadata.slot_mapping[:num_tokens]
-            if not slot_slice.is_contiguous():
-                slot_slice = slot_slice.contiguous()
-            if (
-                async_host_write_enabled()
-                and num_tokens >= async_host_write_min_tokens()
-                and state.direct_mode
-                and state.host_kv16 is not None
-                and state.host_slot_bytes > 0
-            ):
-                if query.dim() == 2:
-                    text_positions = positions[0] if positions.dim() == 2 else positions
-                    pos_slice_cached = text_positions[:num_tokens]
-                    if not pos_slice_cached.is_contiguous():
-                        pos_slice_cached = pos_slice_cached.contiguous()
-                    pending_host_ev = state.start_async_host_write_prep(
-                        query[:num_tokens],
-                        pos_slice_cached,
-                        self.rotary_emb.cos_sin_cache,
-                        self.k_norm.weight,
-                        float(self.q_norm.variance_epsilon),
-                        slot_slice,
-                    )
-                else:
-                    pending_host_ev = state.start_async_host_write_kv(
-                        key[:num_tokens],
-                        value[:num_tokens],
-                        slot_slice,
-                    )
-        state._pending_host_write_ev = pending_host_ev
-
-        try:
-            selected = self.indexer(
-                hidden_states,
-                positions,
-                self.topk_indices_buffer[:num_tokens],
-                select=not dense,
-            )
-            if selected.shape != (num_tokens, self.indexer.output_width):
-                raise RuntimeError("QSA indexer returned an invalid selection shape")
-            selected = _sm70_dump_qwen_layer_tensor(
-                "qsa_selected_indices",
-                self.indexer.layer_id,
-                "qsa",
-                selected,
-            )
-            if (
-                not dense
-                and num_tokens > 0
-                and selected.data_ptr() != self.topk_indices_buffer.data_ptr()
-            ):
-                self.topk_indices_buffer[:num_tokens].copy_(selected)
-            recorder = self._round_cost_selection
-            if recorder is not None and not dense:
-                recorder.capture(
-                    selected,
-                    side_metadata.token_to_req[:num_tokens],
-                    side_metadata.logical_positions[:num_tokens],
-                )
-
-            # Capture zero-copy GPU metadata + per-layer top-k indices for DFly2-KV.
-            tok_to_req = side_metadata.token_to_req[:num_tokens]
-            log_pos = side_metadata.logical_positions[:num_tokens]
-            state.record_step(
-                selected,
-                dense,
-                main_metadata.block_table,
-                side_metadata.seq_lens,
-                tok_to_req,
-                log_pos,
-                num_tokens,
-            )
-
-            # Write KV straight into GPU NVFP4 cache (skipping Host-UVA write on main stream if already
-            # running asynchronously on the SM-capped aux UVA stream!).
-            skip_h = pending_host_ev is not None
-            if num_tokens > 0:
-                assert slot_slice is not None
-                if query.dim() == 2:
-                    # Fused raw-QKV decode/graph path: GemmaRMSNorm + NeoX RoPE + GPU NVFP4 write!
-                    raw_qkv = query[:num_tokens]
-                    prepared_q = raw_qkv.new_empty(
-                        (num_tokens, self.num_heads, self.head_dim)
-                    )
-                    if pos_slice_cached is None:
-                        text_positions = positions[0] if positions.dim() == 2 else positions
-                        pos_slice_cached = text_positions[:num_tokens]
-                        if not pos_slice_cached.is_contiguous():
-                            pos_slice_cached = pos_slice_cached.contiguous()
-                    state.prep_write(
-                        raw_qkv,
-                        pos_slice_cached,
-                        self.rotary_emb.cos_sin_cache,
-                        self.q_norm.weight,
-                        self.k_norm.weight,
-                        float(self.q_norm.variance_epsilon),
-                        prepared_q,
-                        slot_slice,
-                        block_table=main_metadata.block_table,
-                        lengths=side_metadata.seq_lens,
-                        skip_host_slab=skip_h,
-                    )
-                    query = prepared_q
-                else:
-                    state.write(
-                        key[:num_tokens],
-                        value[:num_tokens],
-                        slot_slice,
-                        block_table=main_metadata.block_table,
-                        lengths=side_metadata.seq_lens,
-                        skip_host_slab=skip_h,
-                    )
-
-            # Zero graph-padding tail rows; active rows are written completely below.
-            if num_tokens == 0:
-                output.zero_()
-                return
-
-            # v1.6.0 Device-KV HMMA Prefill Fast Path (`M > 64` & `max_query_len > 32`, eager):
-            # Transiently dequantize the `U` unique referenced NVFP4 blocks (`~45-120 us` for 32K)
-            # and invoke v1.6.0's native SM70 HMMA D=256 Page4 sparse or Flash-V100 dense causal prefill!
-            # Guard on `max_query_len > 32` so multi-req decode (`B=9..16, M=65..128, max_q<=16`) stays
-            # on native NVFP4 + HostRefine with ZERO `torch.unique` CPU syncs and ZERO 100-block dequant!
-            max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
-            max_q_len = int(getattr(main_metadata, "max_query_len", 0) or 0)
-            if (
-                not self.host_kv_enabled
-                and num_tokens > 64
-                and (max_q_len == 0 or max_q_len > 32)
-                and not is_capturing
-                and max_deq_blks > 0
-                and self.kv_cache_dtype in ("auto", "float16")
-                and query.dtype == torch.float16
-            ):
-                bt_full = main_metadata.block_table
-                seq_lens = side_metadata.seq_lens
-                num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
-                max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
-                n_cols = (
-                    min(int(bt_full.shape[1]), (max_sl + state.block_size - 1) // state.block_size)
-                    if max_sl > 0
-                    else int(bt_full.shape[1])
-                )
-                if num_reqs > 0 and n_cols > 0:
-                    uniq_blks: torch.Tensor | None = None
-                    compact_bt: torch.Tensor | None = None
-                    u_cnt = 0
-                    if num_reqs == 1 and 1 <= n_cols <= max_deq_blks:
-                        # Single-request fast path: blocks within one sequence are already distinct ->
-                        # ZERO torch.unique, ZERO D2H sync, ZERO scatter!
-                        uniq_blks = bt_full[0, :n_cols]
-                        compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
-                        u_cnt = n_cols
-                    else:
-                        # Cache `(uniq_blks, compact_bt, u_cnt)` on `fc` across all 10 QSA layers in
-                        # this forward step (identical block_table & seq_lens -> 10x -> 1x torch.unique!).
-                        step_key = (
-                            int(bt_full.data_ptr()),
-                            int(seq_lens.data_ptr()),
-                            num_reqs,
-                            n_cols,
-                            max_sl,
-                            state.gpu_blocks,
-                            max_deq_blks,
-                        )
-                        step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
-                        if step_cache is not None and step_cache[0] == step_key:
-                            _, uniq_blks, compact_bt, u_cnt = step_cache
-                        else:
-                            bt_sub = bt_full[:num_reqs, :n_cols]
-                            req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
-                            col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
-                            valid_mask = (
-                                (col_ids < req_blks.unsqueeze(1))
-                                & (bt_sub >= 0)
-                                & (bt_sub < state.gpu_blocks)
-                            )
-                            valid_vals = bt_sub[valid_mask]
-                            if valid_vals.numel() > 0:
-                                uniq_blks, inv = torch.unique(
-                                    valid_vals, sorted=False, return_inverse=True
-                                )
-                                u_cnt = int(uniq_blks.numel())
-                                if 1 <= u_cnt <= max_deq_blks:
-                                    compact_bt = torch.zeros(
-                                        (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
-                                    )
-                                    compact_bt[valid_mask] = inv.to(torch.int32)
-                                else:
-                                    uniq_blks = None
-                                    compact_bt = None
-                            try:
-                                fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
-                            except Exception:
-                                pass
-
-                    if uniq_blks is not None and compact_bt is not None and 1 <= u_cnt <= max_deq_blks:
-                        tmp_kv = torch.empty(
-                            (u_cnt, 2, state.block_size, 1, 256),
-                            dtype=torch.float16,
-                            device=query.device,
-                        )
-                        state.dequant_blocks_fp16(
-                            uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
-                            tmp_kv,
-                        )
-                        compact_meta = copy.copy(main_metadata)
-                        compact_meta.block_table = compact_bt
-                        self.impl.forward_qsa(
-                            self,
-                            query,
-                            key,
-                            value,
-                            tmp_kv,
-                            compact_meta,
-                            output,
-                            token_to_req=side_metadata.token_to_req,
-                            output_gate=output_gate,
-                            query_positions=side_metadata.logical_positions,
-                            sequence_lengths=side_metadata.seq_lens,
-                            dense_short_context=False,
-                            dense_short_prefill=dense_prefill,
-                        )
-                        _sm70_dump_qwen_layer_tensor(
-                            "qsa_core_out",
-                            self.indexer.layer_id,
-                            "qsa",
-                            output[:num_tokens],
-                        )
-                        return
-
-            if num_tokens < output.shape[0]:
-                output[num_tokens:].zero_()
-
-            state._step_dense = dense
-            try:
-                self.host_kv_forward(
-                    query[:num_tokens],
-                    selected,
-                    main_metadata.block_table,
-                    tok_to_req,
-                    log_pos,
-                    side_metadata.seq_lens,
-                    output[:num_tokens],
-                    output_gate[:num_tokens] if output_gate is not None else None,
-                    metadata=main_metadata,
-                )
-            finally:
-                state._step_dense = False
-
-            _sm70_dump_qwen_layer_tensor(
-                "qsa_core_out",
-                self.indexer.layer_id,
-                "qsa",
-                output[:num_tokens],
-            )
-        finally:
-            if state._pending_host_write_ev is not None:
-                torch.cuda.current_stream(query.device).wait_event(state._pending_host_write_ev)
-                state._pending_host_write_ev = None
+        _run_qsa_1cat_impl(
+            self, hidden_states, positions, query, key, value, output, output_gate,
+            orig_run_qsa, _sm70_dump_qwen_layer_tensor,
+        )
 
     def _nvfp4_host_kv_forward(
-        self: Any,
-        query: torch.Tensor,
-        indices: torch.Tensor,
-        table: torch.Tensor,
-        requests: torch.Tensor,
-        positions: torch.Tensor,
-        lengths: torch.Tensor,
-        output: torch.Tensor,
-        gate: torch.Tensor | None,
-        metadata: Any = None,
+        self: Any, query: torch.Tensor, indices: torch.Tensor, table: torch.Tensor,
+        requests: torch.Tensor, positions: torch.Tensor, lengths: torch.Tensor,
+        output: torch.Tensor, gate: torch.Tensor | None, metadata: Any = None,
     ) -> None:
         state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
         if state is None:
             orig_host_kv_forward(
-                self,
-                query,
-                indices,
-                table,
-                requests,
-                positions,
-                lengths,
-                output,
-                gate,
-                metadata=metadata,
+                self, query, indices, table, requests, positions, lengths, output, gate, metadata=metadata
             )
             return
-
         if query.shape[0] == 0:
             return
-
-        dense = bool(getattr(state, "_step_dense", False))
-
-        # Native DCP=2 path (H_q = 4 -> gathered H_q = 8, zero H4->H6 padding!)
         if getattr(self, "qsa_dcp_sharded", False):
-            from vllm.distributed import get_dcp_group
-            from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
-            from vllm.models.qwen4_exp.nvidia.ops.qsa_dcp import (
-                qsa_dcp_local_selection_width,
-                qsa_localize_dcp_indices,
+            _run_1cat_dcp_host_kv(
+                self, state, query, indices, table, requests, positions, lengths, output, gate, metadata
             )
-
-            if gate is None:
-                raise RuntimeError("Host QSA DCP requires its output gate")
-            dcp_world_size = int(self.impl.dcp_world_size)
-            dcp_rank = int(self.impl.dcp_rank)
-            if metadata is not None:
-                metadata._qsa_global_seq_lens = lengths
-            m_q = int(query.shape[0])
-            local_indices_buffer = self.dcp_local_indices_buffer
-            local_idx_out = (
-                local_indices_buffer[:m_q]
-                if local_indices_buffer is not None and m_q <= local_indices_buffer.shape[0]
-                else torch.empty(
-                    (m_q, indices.shape[1]),
-                    dtype=torch.int32,
-                    device=indices.device,
-                )
-            )
-            hk = getattr(self, "host_kv", None)
-            local_w = (
-                int(hk.width)
-                if hk is not None
-                else qsa_dcp_local_selection_width(
-                    self.indexer.token_topk,
-                    self.indexer.compress_ratio,
-                    dcp_world_size,
-                    self.cp_kv_cache_interleave_size,
-                    int(indices.shape[1]),
-                )
-            )
-            local_indices = qsa_localize_dcp_indices(
-                indices,
-                local_idx_out,
-                dcp_world_size=dcp_world_size,
-                dcp_rank=dcp_rank,
-                interleave_size=self.cp_kv_cache_interleave_size,
-                local_block_size=state.block_size,
-            )[:, :local_w]
-            local_positions, local_lengths = self._dcp_local_positions_and_lengths(
-                positions,
-                lengths,
-                dcp_world_size,
-                dcp_rank,
-                self.cp_kv_cache_interleave_size,
-            )
-            group = get_dcp_group()
-            gathered_query = group.all_gather(query.contiguous(), dim=1)
-            h_gathered = int(gathered_query.shape[1])
-            if h_gathered == 8:
-                partial_output, partial_lse = _get_dcp_h8_buffers(query.device, m_q)
-            else:
-                partial_output = torch.empty(
-                    (m_q, h_gathered, state.head_dim),
-                    dtype=torch.float32,
-                    device=query.device,
-                )
-                partial_lse = torch.empty(
-                    (m_q, h_gathered),
-                    dtype=torch.float32,
-                    device=query.device,
-                )
-
-            state.attend(
-                gathered_query,
-                local_indices,
-                table,
-                requests,
-                local_positions,
-                local_lengths,
-                partial_output,
-                gate=None,
-                lse=partial_lse,
-                scale=float(self.scaling),
-                dense_short_context=False,
-                lse_base2=True,
-            )
-            merged = self.impl.dcp_combine(
-                partial_output,
-                partial_lse,
-                group,
-                is_lse_base_on_e=False,
-            )
-            output.copy_(merged)
-            _qsa_output_gate(output, gate.view_as(output))
             return
-
-        # Native DCP=1 path (H_q = 4 directly on GPU NVFP4 with fused sigmoid gate epilogue!)
+        dense = bool(getattr(state, "_step_dense", False))
         state.attend(
-            query,
-            None if dense else indices,
-            table,
-            requests,
-            positions,
-            lengths,
-            output,
-            gate=gate,
-            lse=None,
-            scale=float(self.scaling),
-            dense_short_context=dense,
+            query, None if dense else indices, table, requests, positions, lengths,
+            output, gate=gate, lse=None, scale=float(self.scaling), dense_short_context=dense,
         )
 
-    _nvfp4_get_kv_cache_spec._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_do_kv_cache_update._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_bind_kv_cache._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_run_qsa._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_host_kv_forward._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+    for fn in (_nvfp4_get_kv_cache_spec, _nvfp4_do_kv_cache_update, _nvfp4_bind_kv_cache, _nvfp4_run_qsa, _nvfp4_host_kv_forward):
+        fn._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
 
     Qwen4ExpQSAAttention.get_kv_cache_spec = _nvfp4_get_kv_cache_spec  # type: ignore[method-assign]
     Qwen4ExpQSAFlashAttentionImpl.do_kv_cache_update = _nvfp4_do_kv_cache_update  # type: ignore[method-assign]
@@ -2743,7 +2528,7 @@ def install() -> None:
     if host_refine_planes() > 0:
         _install_copy_blocks_hook()
     log.info(
-        "q4sfuse.qsa_nvfp4: installed native GPU-resident NVFP4 QSA KV (v1.6.0 device-pool "
+        "q4sfuse.qsa_nvfp4: installed native GPU-resident NVFP4 QSA KV (device-pool "
         "hs=148 u8 + transient HMMA prefill + H4/H8 decode; host_refine=%s; opt out with Q4S_NVFP4_KV=0; "
         "indexer_chunk64=%s)",
         host_refine_mode(),
@@ -2931,6 +2716,324 @@ _V035_LOGGED_FN_PAGE4 = False
 _V035_PAGE4_OUTPUT_PAGES = 4160
 
 
+def _resolve_v035_q_starts(
+    main_metadata: Any,
+    tok_to_req: torch.Tensor,
+    num_tokens: int,
+    n_reqs: int,
+) -> list[int]:
+    qsl = getattr(main_metadata, "query_start_loc_cpu", None)
+    if qsl is not None:
+        return [int(x) for x in qsl[: n_reqs + 1].tolist()]
+    if hasattr(main_metadata, "query_start_loc"):
+        return [int(x) for x in main_metadata.query_start_loc[: n_reqs + 1].tolist()]
+    counts = torch.bincount(tok_to_req[:num_tokens].to(torch.int64), minlength=n_reqs).tolist()
+    q_starts = [0]
+    for c in counts:
+        q_starts.append(q_starts[-1] + int(c))
+    return q_starts
+
+
+def _try_v035_dense_prefill(
+    layer: Any,
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    compact_bt: torch.Tensor,
+    tok_to_req: torch.Tensor,
+    seq_lens: torch.Tensor,
+    main_metadata: Any,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+) -> bool:
+    """SM70 D=256 cuBLAS HMMA (cold >=128) or Flash-V100 paged dense short prefill."""
+    try:
+        from flash_attn_v100 import flash_attn_prefill_paged
+        from vllm.v1.attention.backends.flash_v100.dense_prefill import try_sm70_fa2_d256_prefill
+
+        n_reqs = int(seq_lens.shape[0])
+        q_starts = _resolve_v035_q_starts(main_metadata, tok_to_req, int(query.shape[0]), n_reqs)
+        sl_cpu = getattr(main_metadata, "seq_lens_cpu", None)
+        sl_list = sl_cpu[:n_reqs].tolist() if (sl_cpu is not None and sl_cpu.numel() >= n_reqs) else None
+        bs_d = int(k_cache.shape[1])
+        cbt0_list: list[int] | None = None
+        if n_reqs == 1:
+            cbt0_list = [0]
+        elif int(compact_bt.shape[1]) == 1 and n_reqs <= 16:
+            cbt0_list = compact_bt[:n_reqs, 0].tolist()
+
+        scale = float(layer.scaling)
+        for req_i in range(len(q_starts) - 1):
+            st, ed = q_starts[req_i], q_starts[req_i + 1]
+            if ed <= st:
+                continue
+            ql_i = ed - st
+            sl_i = int(sl_list[req_i]) if sl_list is not None else -1
+            blk0 = cbt0_list[req_i] if cbt0_list is not None else -1
+            if (
+                ql_i >= 128
+                and sl_i == ql_i
+                and sl_i <= bs_d
+                and 0 <= blk0 < int(k_cache.shape[0])
+                and try_sm70_fa2_d256_prefill(
+                    query[st:ed], k_cache[blk0, :sl_i], v_cache[blk0, :sl_i],
+                    softmax_scale=scale, causal=True, out=output[st:ed],
+                )
+                is not None
+            ):
+                continue
+            out_seq = output[st:ed].unsqueeze(0)
+            res = flash_attn_prefill_paged(
+                query[st:ed].unsqueeze(0), k_cache, v_cache,
+                compact_bt[req_i : req_i + 1], seq_lens[req_i : req_i + 1],
+                softmax_scale=scale, out=out_seq, kv_cache_dtype="auto", causal=True,
+            )
+            if res is not out_seq:
+                out_seq.copy_(res)
+        if output_gate is not None:
+            _qsa_output_gate_inplace(output, output_gate)
+        return True
+    except Exception as exc:
+        log.warning("q4sfuse.qsa_nvfp4[v0.35]: dense Flash-V100 prefill fallback (%s)", exc)
+        return False
+
+
+def _attend_v035_prefill_tail(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    query: torch.Tensor,
+    tok_indices: torch.Tensor,
+    orig_bt: torch.Tensor,
+    tok_to_req: torch.Tensor,
+    log_pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    n_grp: int,
+    num_tokens: int,
+) -> None:
+    if n_grp >= num_tokens:
+        return
+    state.attend(
+        query[n_grp:num_tokens],
+        tok_indices[n_grp:num_tokens],
+        orig_bt,
+        tok_to_req[n_grp:num_tokens],
+        log_pos[n_grp:num_tokens],
+        seq_lens,
+        output[n_grp:num_tokens],
+        gate=output_gate[n_grp:num_tokens] if output_gate is not None else None,
+        lse=None,
+        scale=float(layer.scaling),
+        dense_short_context=False,
+    )
+
+
+def _try_v035_fn_page4_prefill(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    tok_indices: torch.Tensor,
+    compact_bt: torch.Tensor,
+    orig_bt: torch.Tensor,
+    tok_to_req: torch.Tensor,
+    log_pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    main_metadata: Any,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+) -> bool:
+    """Native SM70 HMMA D=256 QSA sparse page4 prefill (G=4/8, Q_GROUP=16/8, zero H4->H6 pad)."""
+    global _V035_LOGGED_FN_PAGE4
+    num_tokens = int(query.shape[0])
+    h_orig = int(query.shape[1])
+    bs_k = int(k_cache.shape[1])
+    pages_per_blk = bs_k // 4
+    if not (
+        h_orig in (4, 8)
+        and bs_k >= 4
+        and (bs_k % 4) == 0
+        and (pages_per_blk & (pages_per_blk - 1)) == 0
+        and num_tokens >= (16 if h_orig == 4 else 8)
+    ):
+        return False
+    try:
+        from vllm.platforms.sm70_flashnext import ensure_sm70_flashnext_loaded
+
+        fn_ns = ensure_sm70_flashnext_loaded()
+        if fn_ns is None or not (
+            hasattr(fn_ns, "qsa_sparse_page4_plan_sm70")
+            and hasattr(fn_ns, "qsa_sparse_page4_fwd_d256_sm70")
+        ):
+            return False
+
+        use_q16 = h_orig == 4 and num_tokens >= 16
+        q_group = 16 if use_q16 else 8
+        n_grp = (num_tokens // q_group) * q_group
+        u_cnt = int(k_cache.shape[0])
+        max_ctx_tokens = int(getattr(main_metadata, "max_seq_len", 0) or (int(compact_bt.shape[1]) * bs_k))
+        use_small_hash = bool(use_q16 and max_ctx_tokens <= 14336)
+        out_pages = 4096 if (not use_q16 or use_small_hash) else 8192
+        # Chunk at 4096 rows (256 Q16 groups = 3.2 full V100 waves) to cap workspace <=24 MiB.
+        chunk_q = 4096
+        bt_c = compact_bt.contiguous()
+        sl_c = seq_lens.contiguous()
+        scale = float(layer.scaling)
+        for q_st in range(0, n_grp, chunk_q):
+            q_ed = min(q_st + chunk_q, n_grp)
+            c_grp = (q_ed - q_st) // q_group
+            pages, masks, g_lens = _get_v035_fn_page4_ws(c_grp, out_pages, query.device, q_group)
+            fn_ns.qsa_sparse_page4_plan_sm70(
+                tok_indices[q_st:q_ed].contiguous(), bt_c, tok_to_req[q_st:q_ed].contiguous(),
+                log_pos[q_st:q_ed].to(torch.int64).contiguous(), sl_c,
+                pages, masks, g_lens, bs_k, pages_per_blk, u_cnt, q_group, use_small_hash,
+            )
+            q_in = query[q_st:q_ed]
+            if not q_in.is_contiguous():
+                q_in = q_in.contiguous()
+            out_slice = output[q_st:q_ed]
+            out_in = out_slice if out_slice.is_contiguous() else torch.empty_like(q_in)
+            fn_ns.qsa_sparse_page4_fwd_d256_sm70(out_in, q_in, k_cache, v_cache, pages, masks, g_lens, scale)
+            if out_in is not out_slice:
+                out_slice.copy_(out_in)
+        if output_gate is not None:
+            _qsa_output_gate_inplace(output[:n_grp], output_gate[:n_grp])
+        if not _V035_LOGGED_FN_PAGE4:
+            _V035_LOGGED_FN_PAGE4 = True
+            log.info(
+                "q4sfuse.qsa_nvfp4[v0.35]: native SM70 HMMA D=256 QSA sparse page4 prefill active "
+                "(n_grp=%d, tail=%d, G=%d, Q_GROUP=%d, small_hash=%s, U=%d, BS=%d)",
+                n_grp, num_tokens - n_grp, h_orig, q_group, use_small_hash, u_cnt, bs_k,
+            )
+        _attend_v035_prefill_tail(
+            layer, state, query, tok_indices, orig_bt, tok_to_req, log_pos, seq_lens,
+            output, output_gate, n_grp, num_tokens,
+        )
+        return True
+    except Exception as exc:
+        log.warning("q4sfuse.qsa_nvfp4[v0.35]: native SM70 QSA Page4 prefill fallback (%s)", exc)
+        return False
+
+
+def _get_v035_grouped_page4_ws(
+    max_chunk_groups: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else -1
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    ws_key = (dev_idx, stream_id)
+    ws = _V035_PAGE4_WS_CACHE.get(ws_key)
+    if ws is None or ws[0] < max_chunk_groups:
+        cap = 1 << (max_chunk_groups - 1).bit_length()
+        ws = (
+            cap,
+            torch.empty((cap, _V035_PAGE4_OUTPUT_PAGES), dtype=torch.int32, device=device),
+            torch.empty((cap, _V035_PAGE4_OUTPUT_PAGES), dtype=torch.uint32, device=device),
+            torch.empty((cap,), dtype=torch.int32, device=device),
+            torch.empty((cap * 8, 6), dtype=torch.float32, device=device),
+        )
+        _V035_PAGE4_WS_CACHE[ws_key] = ws
+    return ws[1], ws[2], ws[3], ws[4]
+
+
+def _try_v035_grouped_page4_prefill(
+    layer: Any,
+    state: Q4SNvFp4LayerState,
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    tok_indices: torch.Tensor,
+    compact_bt: torch.Tensor,
+    orig_bt: torch.Tensor,
+    tok_to_req: torch.Tensor,
+    log_pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+) -> bool:
+    """Fallback sparse prefill: Flash-V100 HMMA D=256 Grouped-Page4 (8-query groups, H=4->6)."""
+    global _V035_LOGGED_PAGE4
+    num_tokens = int(query.shape[0])
+    h_orig = int(query.shape[1])
+    n_grp = (num_tokens // 8) * 8
+    if not (n_grp >= 64 and 1 <= h_orig <= 6 and k_cache.shape[1] >= 4 and (k_cache.shape[1] % 4) == 0):
+        return False
+    try:
+        from flash_attn_v100._loader import load_flash_attn_v100_cuda
+
+        fac = load_flash_attn_v100_cuda()
+        if not (hasattr(fac, "grouped_sparse_page4_plan_fwd") and hasattr(fac, "grouped_sparse_page4_fwd")):
+            return False
+
+        u_cnt, bs = int(k_cache.shape[0]), int(k_cache.shape[1])
+        tok_stride = int(k_cache.stride(1))
+        phys_page_stride = int(k_cache.stride(0)) // (4 * tok_stride)
+        if tok_stride == 256 and int(k_cache.stride(0)) == bs * tok_stride:
+            pk = k_cache.view(u_cnt * (bs // 4), 4, 1, 256)
+            pv = v_cache.view_as(pk)
+        else:
+            phys_shape = (u_cnt, 4, 1, 256)
+            phys_strides = (4 * tok_stride, tok_stride, 256, 1)
+            pk = k_cache.as_strided(phys_shape, phys_strides)
+            pv = v_cache.as_strided(phys_shape, phys_strides)
+
+        # Chunk query tokens to <=2048 (256 groups = 3.2 waves on 80-SM V100) so workspaces stay <25 MiB.
+        chunk_q = 2048
+        g_pages_all, t_masks_all, g_slens_all, lse_all = _get_v035_grouped_page4_ws(
+            min(n_grp, chunk_q) // 8, query.device
+        )
+        bt_c = compact_bt.contiguous()
+        sl_c = seq_lens.contiguous()
+        abi_v = int(fac.grouped_sparse_page4_abi_version()) if hasattr(fac, "grouped_sparse_page4_abi_version") else 1
+        q_pad = torch.zeros((min(n_grp, chunk_q), 6, 256), dtype=query.dtype, device=query.device) if h_orig != 6 else None
+        out_pad = torch.empty((min(n_grp, chunk_q), 6, 256), dtype=output.dtype, device=output.device) if h_orig != 6 else None
+        scale = float(layer.scaling)
+
+        for q_st in range(0, n_grp, chunk_q):
+            q_ed = min(q_st + chunk_q, n_grp)
+            c_len = q_ed - q_st
+            c_grp = c_len // 8
+            g_pages, t_masks, g_slens, lse = g_pages_all[:c_grp], t_masks_all[:c_grp], g_slens_all[:c_grp], lse_all[:c_len]
+            fac.grouped_sparse_page4_plan_fwd(
+                tok_indices[q_st:q_ed].contiguous(), bt_c, tok_to_req[q_st:q_ed].contiguous(),
+                log_pos[q_st:q_ed].to(torch.int64).contiguous(), sl_c,
+                g_pages, t_masks, g_slens, bs, phys_page_stride, u_cnt,
+            )
+            # W12 pad safety: repoint mask==0 padding entries at column 0
+            g_pages.copy_(torch.where(t_masks == 0, g_pages[:, :1], g_pages))
+            if h_orig == 6:
+                q_in, out_in = query[q_st:q_ed].contiguous(), output[q_st:q_ed]
+            else:
+                assert q_pad is not None and out_pad is not None
+                q_in, out_in = q_pad[:c_len], out_pad[:c_len]
+                q_in[:, :h_orig].copy_(query[q_st:q_ed])
+            if abi_v >= 2:
+                fac.grouped_sparse_page4_fwd(q_in, pk, pv, out_in, g_pages, t_masks, g_slens, lse, scale, "auto", 1.0, 1.0)
+            else:
+                fac.grouped_sparse_page4_fwd(q_in, pk, pv, out_in, g_pages, t_masks, g_slens, lse, scale)
+            if h_orig != 6:
+                output[q_st:q_ed].copy_(out_in[:, :h_orig])
+        del q_pad, out_pad
+        if output_gate is not None:
+            _qsa_output_gate_inplace(output[:n_grp], output_gate[:n_grp])
+        if not _V035_LOGGED_PAGE4:
+            _V035_LOGGED_PAGE4 = True
+            log.info(
+                "q4sfuse.qsa_nvfp4[v0.35]: SM70 HMMA D=256 Grouped-Page4 sparse prefill active "
+                "(n_grp=%d, tail=%d, H=%d->6, U=%d, BS=%d, abi=v%d)",
+                n_grp, num_tokens - n_grp, h_orig, u_cnt, bs, abi_v,
+            )
+        _attend_v035_prefill_tail(
+            layer, state, query, tok_indices, orig_bt, tok_to_req, log_pos, seq_lens,
+            output, output_gate, n_grp, num_tokens,
+        )
+        return True
+    except Exception as exc:
+        log.warning("q4sfuse.qsa_nvfp4[v0.35]: Grouped-Page4 prefill fallback (%s)", exc)
+        return False
+
+
 def _run_v035_hmma_prefill(
     layer: Any,
     state: Q4SNvFp4LayerState,
@@ -2949,339 +3052,28 @@ def _run_v035_hmma_prefill(
     dense_prefill: bool,
 ) -> None:
     """Run SM70 HMMA D=256 prefill over transiently dequantized FP16 `tmp_kv` (`[U, 2, BS, 1, 256]`)."""
-    global _V035_LOGGED_PAGE4, _V035_LOGGED_FN_PAGE4
-    num_tokens = int(query.shape[0])
+    del selected_blocks
     k_cache = tmp_kv[:, 0]  # [U, block_size, 1, 256]
     v_cache = tmp_kv[:, 1]  # [U, block_size, 1, 256]
 
-    # 1. Dense short prefill (max_seq_len <= 2051): SM70 D=256 cuBLAS HMMA (cold >=128) or Flash-V100 paged
     if dense_prefill:
-        try:
-            from flash_attn_v100 import flash_attn_prefill_paged
-            from vllm.v1.attention.backends.flash_v100.dense_prefill import (
-                try_sm70_fa2_d256_prefill,
-            )
-
-            n_reqs_d = int(seq_lens.shape[0])
-            qsl = getattr(main_metadata, "query_start_loc_cpu", None)
-            if qsl is not None:
-                q_starts = qsl[: n_reqs_d + 1].tolist()
-            elif hasattr(main_metadata, "query_start_loc"):
-                q_starts = main_metadata.query_start_loc[: n_reqs_d + 1].tolist()
-            else:
-                counts = torch.bincount(
-                    tok_to_req[:num_tokens].to(torch.int64),
-                    minlength=n_reqs_d,
-                ).tolist()
-                q_starts = [0]
-                for c in counts:
-                    q_starts.append(q_starts[-1] + int(c))
-            sl_cpu = getattr(main_metadata, "seq_lens_cpu", None)
-            sl_list = (
-                sl_cpu[:n_reqs_d].tolist()
-                if (sl_cpu is not None and sl_cpu.numel() >= n_reqs_d)
-                else None
-            )
-            bs_d = int(k_cache.shape[1])
-            cbt0_list: list[int] | None = None
-            if n_reqs_d == 1:
-                cbt0_list = [0]
-            elif int(compact_bt.shape[1]) == 1 and n_reqs_d <= 16:
-                cbt0_list = compact_bt[:n_reqs_d, 0].tolist()
-            for req_i in range(len(q_starts) - 1):
-                st = int(q_starts[req_i])
-                ed = int(q_starts[req_i + 1])
-                if ed <= st:
-                    continue
-                ql_i = ed - st
-                sl_i = int(sl_list[req_i]) if sl_list is not None else -1
-                blk0 = cbt0_list[req_i] if cbt0_list is not None else -1
-                if (
-                    ql_i >= 128
-                    and sl_i == ql_i
-                    and sl_i <= bs_d
-                    and 0 <= blk0 < int(k_cache.shape[0])
-                ):
-                    if (
-                        try_sm70_fa2_d256_prefill(
-                            query[st:ed],
-                            k_cache[blk0, :sl_i],
-                            v_cache[blk0, :sl_i],
-                            softmax_scale=float(layer.scaling),
-                            causal=True,
-                            out=output[st:ed],
-                        )
-                        is not None
-                    ):
-                        continue
-                q_seq = query[st:ed].unsqueeze(0)
-                out_seq = output[st:ed].unsqueeze(0)
-                res = flash_attn_prefill_paged(
-                    q_seq,
-                    k_cache,
-                    v_cache,
-                    compact_bt[req_i : req_i + 1],
-                    seq_lens[req_i : req_i + 1],
-                    softmax_scale=float(layer.scaling),
-                    out=out_seq,
-                    kv_cache_dtype="auto",
-                    causal=True,
-                )
-                if res is not out_seq:
-                    out_seq.copy_(res)
-            if output_gate is not None:
-                _qsa_output_gate_inplace(output, output_gate)
+        if _try_v035_dense_prefill(
+            layer, query, k_cache, v_cache, compact_bt, tok_to_req, seq_lens, main_metadata, output, output_gate
+        ):
             return
-        except Exception as exc:
-            log.warning("q4sfuse.qsa_nvfp4[v0.35]: dense Flash-V100 prefill fallback (%s)", exc)
+    else:
+        if _try_v035_fn_page4_prefill(
+            layer, state, query, k_cache, v_cache, tok_indices, compact_bt, orig_bt,
+            tok_to_req, log_pos, seq_lens, main_metadata, output, output_gate,
+        ):
+            return
+        if _try_v035_grouped_page4_prefill(
+            layer, state, query, k_cache, v_cache, tok_indices, compact_bt, orig_bt,
+            tok_to_req, log_pos, seq_lens, output, output_gate,
+        ):
+            return
 
-    # 2a. Native SM70 HMMA D=256 QSA sparse page4 prefill (G=4/8, Q_GROUP=16/8, zero H4->H6 pad!).
-    h_orig = int(query.shape[1])
-    bs_k = int(k_cache.shape[1])
-    pages_per_blk = bs_k // 4
-    if (
-        not dense_prefill
-        and h_orig in (4, 8)
-        and bs_k >= 4
-        and (bs_k % 4) == 0
-        and (pages_per_blk & (pages_per_blk - 1)) == 0
-        and num_tokens >= (16 if h_orig == 4 else 8)
-    ):
-        try:
-            from vllm.platforms.sm70_flashnext import ensure_sm70_flashnext_loaded
-
-            fn_ns = ensure_sm70_flashnext_loaded()
-            if (
-                fn_ns is not None
-                and hasattr(fn_ns, "qsa_sparse_page4_plan_sm70")
-                and hasattr(fn_ns, "qsa_sparse_page4_fwd_d256_sm70")
-            ):
-                use_q16 = h_orig == 4 and num_tokens >= 16
-                q_group = 16 if use_q16 else 8
-                n_grp = (num_tokens // q_group) * q_group
-                u_cnt = int(k_cache.shape[0])
-                max_ctx_tokens = int(getattr(main_metadata, "max_seq_len", 0) or (int(compact_bt.shape[1]) * bs_k))
-                use_small_hash = bool(use_q16 and max_ctx_tokens <= 14336)
-                out_pages = 4096 if (not use_q16 or use_small_hash) else 8192
-                # Chunk at 4096 rows (256 Q16 groups = 3.2 full V100 waves) to cap workspace <=24 MiB.
-                chunk_q = 4096
-                bt_c = compact_bt.contiguous()
-                sl_c = seq_lens.contiguous()
-                for q_st in range(0, n_grp, chunk_q):
-                    q_ed = min(q_st + chunk_q, n_grp)
-                    c_len = q_ed - q_st
-                    c_grp = c_len // q_group
-                    pages, masks, g_lens = _get_v035_fn_page4_ws(
-                        c_grp, out_pages, query.device, q_group
-                    )
-                    pos_i64 = log_pos[q_st:q_ed].to(torch.int64).contiguous()
-                    fn_ns.qsa_sparse_page4_plan_sm70(
-                        tok_indices[q_st:q_ed].contiguous(),
-                        bt_c,
-                        tok_to_req[q_st:q_ed].contiguous(),
-                        pos_i64,
-                        sl_c,
-                        pages,
-                        masks,
-                        g_lens,
-                        bs_k,
-                        pages_per_blk,
-                        u_cnt,
-                        q_group,
-                        use_small_hash,
-                    )
-                    q_in = query[q_st:q_ed]
-                    if not q_in.is_contiguous():
-                        q_in = q_in.contiguous()
-                    out_slice = output[q_st:q_ed]
-                    out_in = out_slice if out_slice.is_contiguous() else torch.empty_like(q_in)
-                    fn_ns.qsa_sparse_page4_fwd_d256_sm70(
-                        out_in,
-                        q_in,
-                        k_cache,
-                        v_cache,
-                        pages,
-                        masks,
-                        g_lens,
-                        float(layer.scaling),
-                    )
-                    if out_in is not out_slice:
-                        out_slice.copy_(out_in)
-                if output_gate is not None:
-                    _qsa_output_gate_inplace(output[:n_grp], output_gate[:n_grp])
-                if not _V035_LOGGED_FN_PAGE4:
-                    _V035_LOGGED_FN_PAGE4 = True
-                    log.info(
-                        "q4sfuse.qsa_nvfp4[v0.35]: native SM70 HMMA D=256 QSA sparse page4 prefill active "
-                        "(n_grp=%d, tail=%d, G=%d, Q_GROUP=%d, small_hash=%s, U=%d, BS=%d)",
-                        n_grp,
-                        num_tokens - n_grp,
-                        h_orig,
-                        q_group,
-                        use_small_hash,
-                        u_cnt,
-                        bs_k,
-                    )
-                if n_grp < num_tokens:
-                    state.attend(
-                        query[n_grp:num_tokens],
-                        tok_indices[n_grp:num_tokens],
-                        orig_bt,
-                        tok_to_req[n_grp:num_tokens],
-                        log_pos[n_grp:num_tokens],
-                        seq_lens,
-                        output[n_grp:num_tokens],
-                        gate=output_gate[n_grp:num_tokens],
-                        lse=None,
-                        scale=float(layer.scaling),
-                        dense_short_context=False,
-                    )
-                return
-        except Exception as exc:
-            log.warning("q4sfuse.qsa_nvfp4[v0.35]: native SM70 QSA Page4 prefill fallback (%s)", exc)
-
-    # 2b. Fallback sparse prefill: Flash-V100 HMMA D=256 Grouped-Page4 (8-query groups, H=4->6).
-    n_grp = (num_tokens // 8) * 8
-    if (
-        not dense_prefill
-        and n_grp >= 64
-        and 1 <= h_orig <= 6
-        and k_cache.shape[1] >= 4
-        and (k_cache.shape[1] % 4) == 0
-    ):
-        try:
-            from flash_attn_v100._loader import load_flash_attn_v100_cuda
-
-            fac = load_flash_attn_v100_cuda()
-            if hasattr(fac, "grouped_sparse_page4_plan_fwd") and hasattr(
-                fac, "grouped_sparse_page4_fwd"
-            ):
-                u_cnt, bs = int(k_cache.shape[0]), int(k_cache.shape[1])
-                tok_stride = int(k_cache.stride(1))
-                phys_page_stride = int(k_cache.stride(0)) // (4 * tok_stride)
-                # Physical 4-token microblock views matching 1Cat's _qsa_xqa_page4_physical_kv
-                if tok_stride == 256 and int(k_cache.stride(0)) == bs * tok_stride:
-                    pk = k_cache.view(u_cnt * (bs // 4), 4, 1, 256)
-                    pv = v_cache.view_as(pk)
-                else:
-                    phys_shape = (u_cnt, 4, 1, 256)
-                    phys_strides = (4 * tok_stride, tok_stride, 256, 1)
-                    pk = k_cache.as_strided(phys_shape, phys_strides)
-                    pv = v_cache.as_strided(phys_shape, phys_strides)
-
-                # Chunk query tokens to <=2048 (256 groups = 3.2 waves on 80-SM V100) so
-                # planner workspaces, H=4->6 padding buffers, and mask fixups stay <25 MiB.
-                chunk_q = 2048
-                max_chunk_groups = min(n_grp, chunk_q) // 8
-                dev_idx = query.device.index if query.device.index is not None else -1
-                stream_id = int(torch.cuda.current_stream(query.device).cuda_stream)
-                ws_key = (dev_idx, stream_id)
-                ws = _V035_PAGE4_WS_CACHE.get(ws_key)
-                if ws is None or ws[0] < max_chunk_groups:
-                    cap = 1 << (max_chunk_groups - 1).bit_length()
-                    ws = (
-                        cap,
-                        torch.empty((cap, _V035_PAGE4_OUTPUT_PAGES), dtype=torch.int32, device=query.device),
-                        torch.empty((cap, _V035_PAGE4_OUTPUT_PAGES), dtype=torch.uint32, device=query.device),
-                        torch.empty((cap,), dtype=torch.int32, device=query.device),
-                        torch.empty((cap * 8, 6), dtype=torch.float32, device=query.device),
-                    )
-                    _V035_PAGE4_WS_CACHE[ws_key] = ws
-                _, g_pages_all, t_masks_all, g_slens_all, lse_all = ws
-                bt_c = compact_bt.contiguous()
-                sl_c = seq_lens.contiguous()
-                abi_v = (
-                    int(fac.grouped_sparse_page4_abi_version())
-                    if hasattr(fac, "grouped_sparse_page4_abi_version")
-                    else 1
-                )
-                q_pad = (
-                    torch.zeros((min(n_grp, chunk_q), 6, 256), dtype=query.dtype, device=query.device)
-                    if h_orig != 6
-                    else None
-                )
-                out_pad = (
-                    torch.empty((min(n_grp, chunk_q), 6, 256), dtype=output.dtype, device=output.device)
-                    if h_orig != 6
-                    else None
-                )
-                for q_st in range(0, n_grp, chunk_q):
-                    q_ed = min(q_st + chunk_q, n_grp)
-                    c_len = q_ed - q_st
-                    c_grp = c_len // 8
-                    g_pages = g_pages_all[:c_grp]
-                    t_masks = t_masks_all[:c_grp]
-                    g_slens = g_slens_all[:c_grp]
-                    lse = lse_all[:c_len]
-                    pos_i64 = log_pos[q_st:q_ed].to(torch.int64).contiguous()
-                    fac.grouped_sparse_page4_plan_fwd(
-                        tok_indices[q_st:q_ed].contiguous(),
-                        bt_c,
-                        tok_to_req[q_st:q_ed].contiguous(),
-                        pos_i64,
-                        sl_c,
-                        g_pages,
-                        t_masks,
-                        g_slens,
-                        bs,
-                        phys_page_stride,
-                        u_cnt,
-                    )
-                    # W12 pad safety: repoint mask==0 padding entries at column 0
-                    g_pages.copy_(torch.where(t_masks == 0, g_pages[:, :1], g_pages))
-                    if h_orig == 6:
-                        q_in = query[q_st:q_ed].contiguous()
-                        out_in = output[q_st:q_ed]
-                    else:
-                        assert q_pad is not None and out_pad is not None
-                        q_in = q_pad[:c_len]
-                        q_in[:, :h_orig].copy_(query[q_st:q_ed])
-                        out_in = out_pad[:c_len]
-                    if abi_v >= 2:
-                        fac.grouped_sparse_page4_fwd(
-                            q_in, pk, pv, out_in, g_pages, t_masks, g_slens, lse,
-                            float(layer.scaling), "auto", 1.0, 1.0,
-                        )
-                    else:
-                        fac.grouped_sparse_page4_fwd(
-                            q_in, pk, pv, out_in, g_pages, t_masks, g_slens, lse,
-                            float(layer.scaling),
-                        )
-                    if h_orig != 6:
-                        output[q_st:q_ed].copy_(out_in[:, :h_orig])
-                del q_pad, out_pad
-                if output_gate is not None:
-                    output[:n_grp].mul_(
-                        torch.sigmoid(
-                            output_gate[:n_grp].reshape_as(output[:n_grp]).float()
-                        ).to(output.dtype)
-                    )
-                if not _V035_LOGGED_PAGE4:
-                    _V035_LOGGED_PAGE4 = True
-                    log.info(
-                        "q4sfuse.qsa_nvfp4[v0.35]: SM70 HMMA D=256 Grouped-Page4 sparse prefill active "
-                        "(n_grp=%d, tail=%d, H=%d->6, U=%d, BS=%d, abi=v%d)",
-                        n_grp, num_tokens - n_grp, h_orig, u_cnt, bs, abi_v,
-                    )
-                if n_grp < num_tokens:
-                    state.attend(
-                        query[n_grp:num_tokens],
-                        tok_indices[n_grp:num_tokens],
-                        orig_bt,
-                        tok_to_req[n_grp:num_tokens],
-                        log_pos[n_grp:num_tokens],
-                        seq_lens,
-                        output[n_grp:num_tokens],
-                        gate=output_gate[n_grp:num_tokens],
-                        lse=None,
-                        scale=float(layer.scaling),
-                        dense_short_context=False,
-                    )
-                return
-        except Exception as exc:
-            log.warning("q4sfuse.qsa_nvfp4[v0.35]: Grouped-Page4 prefill fallback (%s)", exc)
-
-    # 3. Clean Volta fallback: native 0-spill sm_70 NVFP4 + Host-UVA kernel (never Triton >96KB SMEM).
+    # Clean Volta fallback: native 0-spill sm_70 NVFP4 + Host-UVA kernel (never Triton >96KB SMEM).
     state.attend(
         query,
         None if dense_prefill else tok_indices,
@@ -3297,13 +3089,394 @@ def _run_v035_hmma_prefill(
     )
 
 
+# =============================================================================
+# vLLM 0.35+ Installation Helpers
+# =============================================================================
+
+
+def _init_v035_layer_impl(layer: Any, orig_init: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    orig_init(layer, *args, **kwargs)
+    if not _is_target_q4s_qsa_layer(layer):
+        return
+    # Prevent fused qsa_prepare from writing FP16 K/V into our uint8 NVFP4 buffer.
+    layer.use_fused_qsa_prepare = False
+    layer.host_kv_enabled = False
+    layer._qsa_kv_scales_finalized = True
+    vcfg = kwargs.get("vllm_config") or (args[0] if args else None)
+    if vcfg is None:
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vcfg = get_current_vllm_config_or_none()
+        except Exception:
+            vcfg = None
+    if vcfg is not None:
+        sc_cfg = getattr(vcfg, "scheduler_config", None)
+        sp_cfg = getattr(vcfg, "speculative_config", None)
+        mc_cfg = getattr(vcfg, "model_config", None)
+        mm_cfg = getattr(mc_cfg, "multimodal_config", None)
+        layer._q4s_max_num_seqs = int(getattr(sc_cfg, "max_num_seqs", 16) or 16)
+        layer._q4s_num_spec_tokens = int(getattr(sp_cfg, "num_speculative_tokens", 0) or 0)
+        layer._q4s_language_model_only = bool(mm_cfg is None or getattr(mm_cfg, "language_model_only", False))
+
+
+def _bind_kv_cache_v035_impl(
+    layer: Any, kv_cache: torch.Tensor, orig_bind_kv_cache: Any, chunk64_ok: bool
+) -> None:
+    global _LOGGED_SUMMARY
+    if not _is_target_q4s_qsa_layer(layer):
+        orig_bind_kv_cache(layer, kv_cache)
+        return
+
+    # Release any prior profiling/dummy state cleanly before binding real KV pool.
+    old_state = getattr(layer, "_q4s_nvfp4", None)
+    if old_state is not None:
+        old_state.host_kv16 = None
+        Q4S_NVFP4_REGISTRY.pop(old_state.layer_id, None)
+        layer._q4s_nvfp4 = None
+
+    nvfp4_ext()
+    orig_bind_kv_cache(layer, kv_cache)
+    if kv_cache.numel() == 0:
+        return
+
+    state = _allocate_layer_state(layer, kv_cache)
+    layer._q4s_nvfp4 = state
+    Q4S_NVFP4_REGISTRY[state.layer_id] = state
+
+    max_num_seqs = int(getattr(layer, "_q4s_max_num_seqs", 16) or 16)
+    num_spec_tokens = int(getattr(layer, "_q4s_num_spec_tokens", 0) or 0)
+    max_cap = max(256, max_num_seqs * (1 + num_spec_tokens))
+    layer._v035_tok_indices_buf = torch.full(
+        (max_cap, state.topk_width), -1, dtype=torch.int32, device=kv_cache.device
+    )
+    _prealloc_nvfp4_workspaces(kv_cache.device, state, state.num_heads, max_cap, dcp_sharded=False)
+
+    # Log summary once the real KV cache (not profiling dummy pool) binds.
+    if (not _LOGGED_SUMMARY or state.num_phys_blocks > 32) and state.num_phys_blocks > 16:
+        _LOGGED_SUMMARY = True
+        per_layer_mib = state.vram_bytes() / (1024.0 * 1024.0)
+        extra_mib = state.extra_vram_bytes() / (1024.0 * 1024.0)
+        log.info(
+            "q4sfuse.qsa_nvfp4[v0.35]: enabled GPU-resident NVFP4 QSA KV (%dx%d=%d tok, "
+            "%.1f MiB/layer [extra=%.1f MiB/layer], prefill_dequant_max_tokens=%d, native H=%d; "
+            "host_refine=%s; tap_layers=%s; indexer_chunk64=%s)",
+            state.gpu_blocks,
+            state.block_size,
+            state.gpu_blocks * state.block_size,
+            per_layer_mib,
+            extra_mib,
+            _prefill_dequant_max_tokens(),
+            state.num_heads,
+            _format_host_refine_summary(state),
+            sorted(_tap_layers_set()),
+            chunk64_ok,
+        )
+
+
+def _v035_positions_supported(layer: Any, positions: torch.Tensor) -> bool:
+    if positions.ndim == 1:
+        return True
+    if positions.ndim != 2 or positions.shape[0] not in (1, 3):
+        return False
+    if (
+        bool(getattr(layer, "_q4s_language_model_only", False))
+        or positions.shape[0] == 1
+        or positions.stride(0) == 0
+        or not bool(getattr(layer.rotary_emb, "mrope_section", None))
+    ):
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        try:
+            from vllm.config.compilation import CUDAGraphMode
+            from vllm.forward_context import get_forward_context
+
+            return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        except Exception:
+            return False
+    return False
+
+
+def _forward_v035_impl(
+    layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, orig_forward: Any
+) -> torch.Tensor:
+    state: Q4SNvFp4LayerState | None = getattr(layer, "_q4s_nvfp4", None)
+    if (
+        state is None
+        or hidden_states.dtype != torch.float16
+        or layer.head_dim != 256
+        or layer.num_kv_heads != 1
+        or not _v035_positions_supported(layer, positions)
+    ):
+        return orig_forward(layer, positions, hidden_states)
+
+    qkv, _ = layer.qkv_proj(hidden_states)
+    if layer.fuse_indexer_projection:
+        qkv, projected_qk = qkv.split([2 * layer.q_size + 2 * layer.kv_size, layer.index_qk_size], dim=-1)
+    else:
+        projected_qk, _ = layer.indexer.index_qk_proj(hidden_states)
+    num_tokens = hidden_states.shape[0]
+    if qkv.stride(1) != 1:
+        qkv = qkv.contiguous()
+    # Zero-copy strided gate view; Q/K norm, RoPE, and NVFP4 KV store happen inside `_run_qsa`.
+    gate = qkv[:, : 2 * layer.q_size].unflatten(-1, (layer.num_heads, 2, layer.head_dim))[:, :, 1, :]
+    attn_output = qkv.new_empty(num_tokens, layer.num_heads, layer.head_dim)
+    layer._run_qsa(projected_qk, positions, None, None, None, attn_output, gate, qkv)
+    output, _ = layer.o_proj(attn_output.view(num_tokens, -1))
+    return output
+
+
+def _run_qsa_v035_impl(
+    layer: Any,
+    projected_qk: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
+    value: torch.Tensor | None,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    qkv: torch.Tensor,
+    orig_run_qsa: Any,
+) -> None:
+    state: Q4SNvFp4LayerState | None = getattr(layer, "_q4s_nvfp4", None)
+    if state is None:
+        orig_run_qsa(layer, projected_qk, positions, query, key, value, output, output_gate, qkv)
+        return
+
+    fc, metadata = _get_step_attn_metadata()
+    if metadata is None:
+        # Profiling / dummy run: let upstream reserve indexer scratch and zero output.
+        orig_run_qsa(layer, projected_qk, positions, query, key, value, output, output_gate, qkv)
+        return
+
+    main_metadata = metadata[layer.layer_name]
+    if layer.kv_cache.numel() == 0:
+        raise RuntimeError("QSA main K/V cache is not bound")
+
+    num_tokens = int(main_metadata.num_actual_tokens)
+    if num_tokens == 0:
+        output.zero_()
+        return
+
+    indexer_metadata = metadata[layer.indexer.raw_key_cache.prefix]
+    raw_qkv = qkv if query is None else None
+    assert output_gate is not None
+    if raw_qkv is None:
+        assert key is not None and value is not None
+    slot_slice = main_metadata.slot_mapping[:num_tokens]
+    if not slot_slice.is_contiguous():
+        slot_slice = slot_slice.contiguous()
+
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
+    max_dense_tokens = int(layer.indexer.token_topk) + int(layer.indexer.compress_ratio) - 1
+    dense = (not is_capturing) and (0 < max_sl <= max_dense_tokens)
+    dense_prefill = bool(dense and num_tokens > 64 and layer.head_dim == 256)
+
+    pending_host_ev, pos_slice_cached = _maybe_start_async_host_write(
+        layer, state, num_tokens, raw_qkv, positions, key, value, slot_slice
+    )
+
+    try:
+        orig_skip_topk = bool(layer.indexer.skip_topk)
+        if dense and not orig_skip_topk:
+            layer.indexer.skip_topk = True
+        try:
+            selected, _ = layer.indexer(projected_qk, positions, layer.topk_indices_buffer[:num_tokens], attn=layer)
+        finally:
+            layer.indexer.skip_topk = orig_skip_topk
+        if selected.shape != (num_tokens, layer.indexer.block_topk):
+            raise RuntimeError("QSA indexer returned an invalid selection shape")
+
+        tok_to_req = indexer_metadata.token_to_req[:num_tokens]
+        log_pos = indexer_metadata.logical_positions[:num_tokens]
+        seq_lens = indexer_metadata.seq_lens
+
+        if dense:
+            buf = getattr(layer, "_v035_tok_indices_buf", None)
+            tok_indices = selected if (buf is None or buf.shape[0] < num_tokens) else buf[:num_tokens]
+        else:
+            tok_indices = _expand_block_topk_to_tokens(
+                selected, log_pos, int(layer.indexer.compress_ratio),
+                out_buf=getattr(layer, "_v035_tok_indices_buf", None),
+            )
+        state.record_step(
+            tok_indices, dense, main_metadata.block_table, seq_lens, tok_to_req, log_pos, num_tokens,
+            query_start_loc=getattr(main_metadata, "query_start_loc", None),
+        )
+
+        prepared_q = _write_step_kv(
+            layer, state, num_tokens, raw_qkv, pos_slice_cached, positions, key, value,
+            slot_slice, main_metadata.block_table, seq_lens,
+            skip_host_slab=(pending_host_ev is not None),
+        )
+        assert prepared_q is not None or query is not None
+        query_act = prepared_q if prepared_q is not None else query[:num_tokens]  # type: ignore[index]
+
+        if query_act.dtype == torch.float16:
+            deq = _maybe_dequant_prefill_blocks(
+                fc, state, main_metadata.block_table, seq_lens, max_sl, num_tokens,
+                int(getattr(main_metadata, "max_query_len", 0) or 0), is_capturing, query_act.device,
+            )
+            if deq is not None:
+                tmp_kv, compact_bt = deq
+                if num_tokens < output.shape[0]:
+                    output[num_tokens:].zero_()
+                _run_v035_hmma_prefill(
+                    layer, state, query_act, tmp_kv, selected, tok_indices, compact_bt,
+                    main_metadata.block_table, tok_to_req, log_pos, seq_lens, main_metadata,
+                    output[:num_tokens], output_gate[:num_tokens], dense_prefill,
+                )
+                return
+
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
+
+        state.attend(
+            query_act,
+            None if dense else tok_indices,
+            main_metadata.block_table,
+            tok_to_req,
+            log_pos,
+            seq_lens,
+            output[:num_tokens],
+            gate=output_gate[:num_tokens],
+            lse=None,
+            scale=float(layer.scaling),
+            dense_short_context=dense,
+        )
+    finally:
+        _finish_pending_host_write(state, output.device)
+
+
+def _compute_mamba_page_size(vllm_config: Any, mc: Any) -> int:
+    try:
+        from vllm.model_executor.models import ModelRegistry
+        from vllm.v1.kv_cache_interface import MambaSpec
+
+        mcls, _ = ModelRegistry.resolve_model_cls(mc.architecture, model_config=mc)
+        if hasattr(mcls, "get_mamba_specs_from_config"):
+            return max(int(s.page_size_bytes) for s in mcls.get_mamba_specs_from_config(vllm_config))
+        if hasattr(mcls, "get_mamba_state_shape_from_config"):
+            return int(
+                MambaSpec(
+                    shapes=mcls.get_mamba_state_shape_from_config(vllm_config),
+                    dtypes=mcls.get_mamba_state_dtype_from_config(vllm_config),
+                    block_size=-1,
+                ).page_size_bytes
+            )
+    except Exception:
+        pass
+    return 0
+
+
+def _install_v035_align_hybrid_hook() -> None:
+    """Align Mamba page_size_padded to NVFP4 QSA page size (2 * block_size * 148 B)."""
+    try:
+        from vllm.platforms.interface import Platform as _Platform
+
+        if getattr(_Platform._align_hybrid_block_size, "_q4s_nvfp4_wrapped", False):
+            return
+        _orig_align_hybrid = _Platform._align_hybrid_block_size.__func__  # type: ignore[attr-defined]
+
+        @classmethod  # type: ignore[misc]
+        def _nvfp4_align_hybrid_block_size(cls: Any, vllm_config: Any, backend_cls: Any) -> None:
+            mc = getattr(vllm_config, "model_config", None)
+            cc = getattr(vllm_config, "cache_config", None)
+            if mc is None or cc is None or not _is_q4s_config(getattr(mc, "hf_config", None)):
+                _orig_align_hybrid(cls, vllm_config, backend_cls)
+                return
+
+            # Override head size temporarily so _orig_align_hybrid computes NVFP4 2*148 B/tok
+            # without altering mc.dtype (which Mamba state sizing reads).
+            from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+
+            cache_dt_str = getattr(cc, "cache_dtype", "auto")
+            kv_dt = mc.dtype if cache_dt_str == "auto" else STR_DTYPE_TO_TORCH_DTYPE.get(cache_dt_str, mc.dtype)
+            eff_hs = 148 // max(1, int(kv_dt.itemsize))
+            orig_get_hs = mc.get_head_size
+            spec_cfg = getattr(vllm_config, "speculative_config", None)
+            draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
+            orig_draft_hs = getattr(draft_mc, "get_head_size", None) if draft_mc is not None else None
+            mc.get_head_size = lambda: eff_hs
+            if draft_mc is not None and orig_draft_hs is not None:
+                draft_mc.get_head_size = lambda: eff_hs
+            try:
+                _orig_align_hybrid(cls, vllm_config, backend_cls)
+            finally:
+                mc.get_head_size = orig_get_hs
+                if draft_mc is not None and orig_draft_hs is not None:
+                    draft_mc.get_head_size = orig_draft_hs
+
+            bs = int(getattr(cc, "block_size", 0) or 0)
+            if bs <= 0:
+                return
+            nvfp4_page = 2 * bs * 148
+            cur_padded = getattr(cc, "mamba_page_size_padded", None)
+            if cur_padded is not None and int(cur_padded) > nvfp4_page:
+                mamba_page = _compute_mamba_page_size(vllm_config, mc)
+                if mamba_page > 0 and nvfp4_page >= mamba_page:
+                    cc.mamba_page_size_padded = nvfp4_page
+                    log.info(
+                        "q4sfuse.qsa_nvfp4[v0.35]: aligned mamba_page_size_padded=%d B "
+                        "(matching NVFP4 QSA 2x%dx148, down from FP16 %d B; mamba=%d B)",
+                        nvfp4_page, bs, int(cur_padded), mamba_page,
+                    )
+                elif mamba_page > 0:
+                    cc.mamba_page_size_padded = None
+                    log.info(
+                        "q4sfuse.qsa_nvfp4[v0.35]: cleared FP16 mamba_page_size_padded=%d B "
+                        "(using unpadded mamba=%d B for packed BLHNC layout)",
+                        int(cur_padded), mamba_page,
+                    )
+
+        _nvfp4_align_hybrid_block_size.__func__._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+        _Platform._align_hybrid_block_size = _nvfp4_align_hybrid_block_size  # type: ignore[method-assign]
+    except Exception as exc:
+        log.debug("q4sfuse.qsa_nvfp4: _align_hybrid_block_size hook skipped (%s)", exc)
+
+
+def _install_v035_teardown_hook() -> None:
+    """Clear profiling-time NVFP4 KV views & registry during profiling teardown."""
+    try:
+        from vllm.v1.worker.gpu import cudagraph_utils as _cgu
+
+        if not hasattr(_cgu, "_teardown_profiling_state") or getattr(
+            _cgu._teardown_profiling_state, "_q4s_nvfp4_wrapped", False
+        ):
+            return
+        _orig_teardown = _cgu._teardown_profiling_state
+
+        def _nvfp4_teardown_profiling_state(runner: Any) -> None:
+            layers_iter: list[Any] = []
+            sfc = getattr(getattr(runner, "compilation_config", None), "static_forward_context", None)
+            if isinstance(sfc, dict):
+                layers_iter.extend(sfc.values())
+            model = getattr(runner, "model", None)
+            if model is not None:
+                layers_iter.extend(model.modules())
+            for layer in layers_iter:
+                st = getattr(layer, "_q4s_nvfp4", None)
+                if st is not None:
+                    st.host_kv16 = None
+                    Q4S_NVFP4_REGISTRY.pop(st.layer_id, None)
+                    layer._q4s_nvfp4 = None
+                if hasattr(layer, "_v035_tok_indices_buf"):
+                    layer._v035_tok_indices_buf = None
+            Q4S_NVFP4_REGISTRY.clear()
+            _V035_SPARSE_PREFILL_TOK_WS.clear()
+            _orig_teardown(runner)
+
+        _nvfp4_teardown_profiling_state._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+        _cgu._teardown_profiling_state = _nvfp4_teardown_profiling_state  # type: ignore[assignment]
+    except Exception as exc:
+        log.debug("q4sfuse.qsa_nvfp4: _teardown_profiling_state hook skipped (%s)", exc)
+
+
 def _install_v035(chunk64_ok: bool) -> None:
     """Install GPU-resident NVFP4 QSA KV + Host-UVA INT8 refinement for vendored vLLM 0.35.0+."""
     try:
-        from vllm.models.qwen4_exp.nvidia.qsa import (
-            Qwen4ExpQSAAttention,
-            Qwen4ExpQSAImpl,
-        )
+        from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention, Qwen4ExpQSAImpl
         from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
     except Exception as exc:
         log.debug("q4sfuse.qsa_nvfp4: vLLM 0.35+ Qwen4ExpQSAAttention unavailable (%s)", exc)
@@ -3320,30 +3493,7 @@ def _install_v035(chunk64_ok: bool) -> None:
     orig_do_kv_update = Qwen4ExpQSAImpl.do_kv_cache_update
 
     def _nvfp4_init_v035(self: Any, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        if _is_target_q4s_qsa_layer(self):
-            # Prevent fused qsa_prepare from writing FP16 K/V into our uint8 NVFP4 buffer.
-            self.use_fused_qsa_prepare = False
-            self.host_kv_enabled = False
-            self._qsa_kv_scales_finalized = True
-            vcfg = kwargs.get("vllm_config") or (args[0] if args else None)
-            if vcfg is None:
-                try:
-                    from vllm.config import get_current_vllm_config_or_none
-
-                    vcfg = get_current_vllm_config_or_none()
-                except Exception:
-                    vcfg = None
-            if vcfg is not None:
-                sc_cfg = getattr(vcfg, "scheduler_config", None)
-                sp_cfg = getattr(vcfg, "speculative_config", None)
-                mc_cfg = getattr(vcfg, "model_config", None)
-                mm_cfg = getattr(mc_cfg, "multimodal_config", None)
-                self._q4s_max_num_seqs = int(getattr(sc_cfg, "max_num_seqs", 16) or 16)
-                self._q4s_num_spec_tokens = int(getattr(sp_cfg, "num_speculative_tokens", 0) or 0)
-                self._q4s_language_model_only = bool(
-                    mm_cfg is None or getattr(mm_cfg, "language_model_only", False)
-                )
+        _init_v035_layer_impl(self, orig_init, args, kwargs)
 
     def _nvfp4_get_kv_cfg_v035(self: Any, vllm_config: Any) -> Any:
         cfg = orig_get_kv_cfg(self, vllm_config)
@@ -3351,450 +3501,36 @@ def _install_v035(chunk64_ok: bool) -> None:
             from dataclasses import replace
 
             new_spec = replace(
-                cfg.spec,
-                head_size=148,
-                head_size_v=148,
-                dtype=torch.uint8,
-                kv_quant_mode=KVQuantMode.NONE,
-                state_content_bytes=None,
+                cfg.spec, head_size=148, head_size_v=148, dtype=torch.uint8,
+                kv_quant_mode=KVQuantMode.NONE, state_content_bytes=None,
             )
             return replace(cfg, spec=new_spec)
         return cfg
 
     def _nvfp4_do_kv_update_v035(
-        self: Any,
-        layer: Any,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        self: Any, layer: Any, key: torch.Tensor, value: torch.Tensor,
+        kv_cache: torch.Tensor, slot_mapping: torch.Tensor,
     ) -> None:
         state: Q4SNvFp4LayerState | None = getattr(layer, "_q4s_nvfp4", None)
         if state is not None:
-            n = int(slot_mapping.shape[0])
-            if n > 0:
-                state.write(key[:n], value[:n], slot_mapping[:n])
+            _nvfp4_do_kv_update(state, key, value, slot_mapping)
             return
         orig_do_kv_update(self, layer, key, value, kv_cache, slot_mapping)
 
     def _nvfp4_bind_kv_cache_v035(self: Any, kv_cache: torch.Tensor) -> None:
-        global _LOGGED_SUMMARY
-        if not _is_target_q4s_qsa_layer(self):
-            orig_bind_kv_cache(self, kv_cache)
-            return
+        _bind_kv_cache_v035_impl(self, kv_cache, orig_bind_kv_cache, chunk64_ok)
 
-        # Release any prior profiling/dummy state cleanly before binding real KV pool.
-        old_state = getattr(self, "_q4s_nvfp4", None)
-        if old_state is not None:
-            old_state.host_kv16 = None
-            Q4S_NVFP4_REGISTRY.pop(old_state.layer_id, None)
-            self._q4s_nvfp4 = None
-
-        nvfp4_ext()
-        orig_bind_kv_cache(self, kv_cache)
-        if kv_cache.numel() == 0:
-            return
-
-        state = _allocate_layer_state(self, kv_cache)
-        self._q4s_nvfp4 = state
-        Q4S_NVFP4_REGISTRY[state.layer_id] = state
-
-        # Pre-allocate workspaces + CUDA-graph-safe token-index expansion buffer.
-        _get_split_workspace(kv_cache.device, state.num_heads)
-        max_num_seqs = int(getattr(self, "_q4s_max_num_seqs", 16) or 16)
-        num_spec_tokens = int(getattr(self, "_q4s_num_spec_tokens", 0) or 0)
-        max_cap = max(256, max_num_seqs * (1 + num_spec_tokens))
-        self._v035_tok_indices_buf = torch.full(
-            (max_cap, state.topk_width), -1, dtype=torch.int32, device=kv_cache.device
-        )
-        if state.host_kv16 is not None and state.host_kv16_planes > 0:
-            _get_refine_workspace(kv_cache.device, max_cap, state.num_heads, state.host_refine_max_k)
-            if _refine_score_sieve_enabled():
-                _get_refine_scores_workspace(
-                    kv_cache.device,
-                    min(_REFINE_SCORES_MAX_M, max_cap),
-                    min(_REFINE_SCORES_MAX_W, state.topk_width),
-                    state.num_heads,
-                )
-            if _refine_dedup_enabled() and state.host_slot_bytes > 0 and (state.host_slot_bytes & 15) == 0:
-                _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=0)
-                if pipe_refine_enabled():
-                    _get_refine_dedup_workspace(kv_cache.device, state.host_slot_bytes, slot_id=1)
-            if async_host_write_enabled() or pipe_refine_enabled():
-                _get_uva_async_state(kv_cache.device)
-
-        # Log summary once the real KV cache (not profiling dummy pool) binds.
-        if (not _LOGGED_SUMMARY or state.num_phys_blocks > 32) and state.num_phys_blocks > 16:
-            _LOGGED_SUMMARY = True
-            per_layer_mib = state.vram_bytes() / (1024.0 * 1024.0)
-            extra_mib = state.extra_vram_bytes() / (1024.0 * 1024.0)
-            max_deq_toks = _prefill_dequant_max_tokens()
-            href_str = "off"
-            if state.host_kv16 is not None and state.host_slot_bytes > 0:
-                h_mib = state.host_kv16.numel() / (1024.0 * 1024.0)
-                hk_n = _HOST_PREC_NAMES.get(state.host_k_prec, str(state.host_k_prec))
-                hv_n = _HOST_PREC_NAMES.get(state.host_v_prec, str(state.host_v_prec))
-                href_str = (
-                    f"{state.host_refine_mode}"
-                    f"[host={hk_n}/{hv_n}({state.host_slot_bytes}B/tok),"
-                    f"eps={state.host_refine_eps:g},max_k={state.host_refine_max_k},"
-                    f"{h_mib:.1f}MiB/L pinned,0B VRAM]"
-                )
-            log.info(
-                "q4sfuse.qsa_nvfp4[v0.35]: enabled GPU-resident NVFP4 QSA KV (%dx%d=%d tok, "
-                "%.1f MiB/layer [extra=%.1f MiB/layer], prefill_dequant_max_tokens=%d, native H=%d; "
-                "host_refine=%s; tap_layers=%s; indexer_chunk64=%s)",
-                state.gpu_blocks,
-                state.block_size,
-                state.gpu_blocks * state.block_size,
-                per_layer_mib,
-                extra_mib,
-                max_deq_toks,
-                state.num_heads,
-                href_str,
-                sorted(_tap_layers_set()),
-                chunk64_ok,
-            )
-
-    def _nvfp4_forward_v035(
-        self: Any,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
-        pos_ok = positions.ndim == 1
-        if not pos_ok and positions.ndim == 2 and positions.shape[0] in (1, 3):
-            if (
-                bool(getattr(self, "_q4s_language_model_only", False))
-                or positions.shape[0] == 1
-                or positions.stride(0) == 0
-                or not bool(getattr(self.rotary_emb, "mrope_section", None))
-            ):
-                pos_ok = True
-            elif torch.cuda.is_current_stream_capturing():
-                try:
-                    from vllm.config.compilation import CUDAGraphMode
-                    from vllm.forward_context import get_forward_context
-
-                    if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
-                        pos_ok = True
-                except Exception:
-                    pass
-        if (
-            state is None
-            or hidden_states.dtype != torch.float16
-            or self.head_dim != 256
-            or self.num_kv_heads != 1
-            or not pos_ok
-        ):
-            return orig_forward(self, positions, hidden_states)
-
-        qkv, _ = self.qkv_proj(hidden_states)
-        if self.fuse_indexer_projection:
-            qkv, projected_qk = qkv.split(
-                [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
-            )
-        else:
-            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
-        num_tokens = hidden_states.shape[0]
-        if qkv.stride(1) != 1:
-            qkv = qkv.contiguous()
-        # Zero-copy strided gate view; Q/K norm, RoPE, and NVFP4 KV store happen
-        # inside `_nvfp4_run_qsa_v035` via native CUDA `state.prep_write`.
-        gate = qkv[:, : 2 * self.q_size].unflatten(
-            -1, (self.num_heads, 2, self.head_dim)
-        )[:, :, 1, :]
-        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-        self._run_qsa(
-            projected_qk,
-            positions,
-            None,
-            None,
-            None,
-            attn_output,
-            gate,
-            qkv,
-        )
-        flat_output = attn_output.view(num_tokens, -1)
-        output, _ = self.o_proj(flat_output)
-        return output
+    def _nvfp4_forward_v035(self: Any, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        return _forward_v035_impl(self, positions, hidden_states, orig_forward)
 
     def _nvfp4_run_qsa_v035(
-        self: Any,
-        projected_qk: torch.Tensor,
-        positions: torch.Tensor,
-        query: torch.Tensor | None,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
-        output: torch.Tensor,
-        output_gate: torch.Tensor | None,
-        qkv: torch.Tensor,
+        self: Any, projected_qk: torch.Tensor, positions: torch.Tensor,
+        query: torch.Tensor | None, key: torch.Tensor | None, value: torch.Tensor | None,
+        output: torch.Tensor, output_gate: torch.Tensor | None, qkv: torch.Tensor,
     ) -> None:
-        state: Q4SNvFp4LayerState | None = getattr(self, "_q4s_nvfp4", None)
-        if state is None:
-            orig_run_qsa(self, projected_qk, positions, query, key, value, output, output_gate, qkv)
-            return
-
-        from vllm.forward_context import get_forward_context
-
-        fc = get_forward_context()
-        metadata = fc.attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
-            # Profiling / dummy run: let upstream reserve indexer scratch and zero output.
-            orig_run_qsa(self, projected_qk, positions, query, key, value, output, output_gate, qkv)
-            return
-
-        main_metadata = metadata[self.layer_name]
-        if self.kv_cache.numel() == 0:
-            raise RuntimeError("QSA main K/V cache is not bound")
-
-        num_tokens = int(main_metadata.num_actual_tokens)
-        if num_tokens == 0:
-            output.zero_()
-            return
-
-        indexer_metadata = metadata[self.indexer.raw_key_cache.prefix]
-        fused_raw_qkv = query is None
-        assert output_gate is not None
-        if not fused_raw_qkv:
-            assert key is not None and value is not None
-        slot_slice = main_metadata.slot_mapping[:num_tokens]
-        if not slot_slice.is_contiguous():
-            slot_slice = slot_slice.contiguous()
-
-        pos_slice_cached: torch.Tensor | None = None
-        if fused_raw_qkv:
-            text_positions = positions[0] if positions.ndim == 2 else positions
-            pos_slice_cached = text_positions[:num_tokens]
-            if not pos_slice_cached.is_contiguous():
-                pos_slice_cached = pos_slice_cached.contiguous()
-
-        is_capturing = torch.cuda.is_current_stream_capturing()
-        max_sl = int(getattr(main_metadata, "max_seq_len", 0) or 0)
-        max_dense_tokens = int(self.indexer.token_topk) + int(self.indexer.compress_ratio) - 1
-        dense = (not is_capturing) and (0 < max_sl <= max_dense_tokens)
-        dense_prefill = bool(dense and num_tokens > 64 and self.head_dim == 256)
-
-        pending_host_ev: Any = None
-        if (
-            async_host_write_enabled()
-            and num_tokens >= async_host_write_min_tokens()
-            and state.direct_mode
-            and state.host_kv16 is not None
-            and state.host_slot_bytes > 0
-        ):
-            if fused_raw_qkv:
-                assert pos_slice_cached is not None
-                pending_host_ev = state.start_async_host_write_prep(
-                    qkv[:num_tokens],
-                    pos_slice_cached,
-                    self.rotary_emb.cos_sin_cache,
-                    self.k_norm.weight,
-                    float(self.q_norm.variance_epsilon),
-                    slot_slice,
-                )
-            else:
-                assert key is not None and value is not None
-                pending_host_ev = state.start_async_host_write_kv(
-                    key[:num_tokens],
-                    value[:num_tokens],
-                    slot_slice,
-                )
-        state._pending_host_write_ev = pending_host_ev
-
-        try:
-            orig_skip_topk = bool(self.indexer.skip_topk)
-            if dense and not orig_skip_topk:
-                self.indexer.skip_topk = True
-            try:
-                selected, _ = self.indexer(
-                    projected_qk,
-                    positions,
-                    self.topk_indices_buffer[:num_tokens],
-                    attn=self,
-                )
-            finally:
-                self.indexer.skip_topk = orig_skip_topk
-            if selected.shape != (num_tokens, self.indexer.block_topk):
-                raise RuntimeError("QSA indexer returned an invalid selection shape")
-
-            tok_to_req = indexer_metadata.token_to_req[:num_tokens]
-            log_pos = indexer_metadata.logical_positions[:num_tokens]
-            seq_lens = indexer_metadata.seq_lens
-
-            if dense:
-                tok_indices = getattr(self, "_v035_tok_indices_buf", None)
-                if tok_indices is None or tok_indices.shape[0] < num_tokens:
-                    tok_indices = selected
-                else:
-                    tok_indices = tok_indices[:num_tokens]
-            else:
-                tok_indices = _expand_block_topk_to_tokens(
-                    selected,
-                    log_pos,
-                    int(self.indexer.compress_ratio),
-                    out_buf=getattr(self, "_v035_tok_indices_buf", None),
-                )
-            state.record_step(
-                tok_indices,
-                dense,
-                main_metadata.block_table,
-                seq_lens,
-                tok_to_req,
-                log_pos,
-                num_tokens,
-                query_start_loc=getattr(main_metadata, "query_start_loc", None),
-            )
-
-            skip_h = pending_host_ev is not None
-            if fused_raw_qkv:
-                assert pos_slice_cached is not None
-                prepared_q = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
-                state.prep_write(
-                    qkv[:num_tokens],
-                    pos_slice_cached,
-                    self.rotary_emb.cos_sin_cache,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    float(self.q_norm.variance_epsilon),
-                    prepared_q,
-                    slot_slice,
-                    block_table=main_metadata.block_table,
-                    lengths=seq_lens,
-                    skip_host_slab=skip_h,
-                )
-                query_act = prepared_q
-            else:
-                assert query is not None and key is not None and value is not None
-                state.write(
-                    key[:num_tokens],
-                    value[:num_tokens],
-                    slot_slice,
-                    block_table=main_metadata.block_table,
-                    lengths=seq_lens,
-                    skip_host_slab=skip_h,
-                )
-                query_act = query[:num_tokens]
-
-            # Transient HMMA FP16 prefill fast path (`M > 64` & `max_query_len > 32`, eager).
-            max_deq_blks = _prefill_dequant_max_tokens() // state.block_size
-            max_q_len = int(getattr(main_metadata, "max_query_len", 0) or 0)
-            if (
-                num_tokens > 64
-                and (max_q_len == 0 or max_q_len > 32)
-                and not is_capturing
-                and max_deq_blks > 0
-                and query_act.dtype == torch.float16
-            ):
-                bt_full = main_metadata.block_table
-                num_reqs = min(int(bt_full.shape[0]), int(seq_lens.shape[0]))
-                n_cols = (
-                    min(int(bt_full.shape[1]), (max_sl + state.block_size - 1) // state.block_size)
-                    if max_sl > 0
-                    else int(bt_full.shape[1])
-                )
-                if num_reqs > 0 and n_cols > 0:
-                    uniq_blks: torch.Tensor | None = None
-                    compact_bt: torch.Tensor | None = None
-                    u_cnt = 0
-                    if num_reqs == 1 and 1 <= n_cols <= max_deq_blks:
-                        uniq_blks = bt_full[0, :n_cols]
-                        compact_bt = _get_arange_i32(bt_full.device, n_cols).unsqueeze(0)
-                        u_cnt = n_cols
-                    else:
-                        step_key = (
-                            int(bt_full.data_ptr()),
-                            int(seq_lens.data_ptr()),
-                            num_reqs,
-                            n_cols,
-                            max_sl,
-                            state.gpu_blocks,
-                            max_deq_blks,
-                        )
-                        step_cache = getattr(fc, "_q4s_qsa_uniq_blk_cache", None)
-                        if step_cache is not None and step_cache[0] == step_key:
-                            _, uniq_blks, compact_bt, u_cnt = step_cache
-                        else:
-                            bt_sub = bt_full[:num_reqs, :n_cols]
-                            req_blks = (seq_lens[:num_reqs] + (state.block_size - 1)) // state.block_size
-                            col_ids = _get_arange_i32(bt_sub.device, n_cols).unsqueeze(0)
-                            valid_mask = (
-                                (col_ids < req_blks.unsqueeze(1))
-                                & (bt_sub >= 0)
-                                & (bt_sub < state.gpu_blocks)
-                            )
-                            valid_vals = bt_sub[valid_mask]
-                            if valid_vals.numel() > 0:
-                                uniq_blks, inv = torch.unique(
-                                    valid_vals, sorted=False, return_inverse=True
-                                )
-                                u_cnt = int(uniq_blks.numel())
-                                if 1 <= u_cnt <= max_deq_blks:
-                                    compact_bt = torch.zeros(
-                                        (num_reqs, n_cols), dtype=torch.int32, device=bt_sub.device
-                                    )
-                                    compact_bt[valid_mask] = inv.to(torch.int32)
-                                else:
-                                    uniq_blks = None
-                                    compact_bt = None
-                            try:
-                                fc._q4s_qsa_uniq_blk_cache = (step_key, uniq_blks, compact_bt, u_cnt)
-                            except Exception:
-                                pass
-
-                    if uniq_blks is not None and compact_bt is not None and 1 <= u_cnt <= max_deq_blks:
-                        tmp_kv = torch.empty(
-                            (u_cnt, 2, state.block_size, 1, 256),
-                            dtype=torch.float16,
-                            device=query_act.device,
-                        )
-                        state.dequant_blocks_fp16(
-                            uniq_blks if uniq_blks.dtype == torch.int32 else uniq_blks.to(torch.int32),
-                            tmp_kv,
-                        )
-                        if num_tokens < output.shape[0]:
-                            output[num_tokens:].zero_()
-                        _run_v035_hmma_prefill(
-                            self,
-                            state,
-                            query_act,
-                            tmp_kv,
-                            selected,
-                            tok_indices,
-                            compact_bt,
-                            main_metadata.block_table,
-                            tok_to_req,
-                            log_pos,
-                            seq_lens,
-                            main_metadata,
-                            output[:num_tokens],
-                            output_gate[:num_tokens],
-                            dense_prefill,
-                        )
-                        return
-
-            if num_tokens < output.shape[0]:
-                output[num_tokens:].zero_()
-
-            state.attend(
-                query_act,
-                None if dense else tok_indices,
-                main_metadata.block_table,
-                tok_to_req,
-                log_pos,
-                seq_lens,
-                output[:num_tokens],
-                gate=output_gate[:num_tokens],
-                lse=None,
-                scale=float(self.scaling),
-                dense_short_context=dense,
-            )
-        finally:
-            if state._pending_host_write_ev is not None:
-                torch.cuda.current_stream(output.device).wait_event(state._pending_host_write_ev)
-                state._pending_host_write_ev = None
+        _run_qsa_v035_impl(
+            self, projected_qk, positions, query, key, value, output, output_gate, qkv, orig_run_qsa
+        )
 
     try:
         from . import breakable_cg as _q4s_bcg
@@ -3810,12 +3546,11 @@ def _install_v035(chunk64_ok: bool) -> None:
         except Exception:
             pass
 
-    _nvfp4_init_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_get_kv_cfg_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_do_kv_update_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_bind_kv_cache_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_forward_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-    _nvfp4_run_qsa_v035._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
+    for fn in (
+        _nvfp4_init_v035, _nvfp4_get_kv_cfg_v035, _nvfp4_do_kv_update_v035,
+        _nvfp4_bind_kv_cache_v035, _nvfp4_forward_v035, _nvfp4_run_qsa_v035,
+    ):
+        fn._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
 
     Qwen4ExpQSAAttention.__init__ = _nvfp4_init_v035  # type: ignore[method-assign]
     Qwen4ExpQSAAttention.get_kv_cache_config = _nvfp4_get_kv_cfg_v035  # type: ignore[method-assign]
@@ -3824,141 +3559,8 @@ def _install_v035(chunk64_ok: bool) -> None:
     Qwen4ExpQSAAttention.forward = _nvfp4_forward_v035  # type: ignore[method-assign]
     Qwen4ExpQSAAttention._run_qsa = _nvfp4_run_qsa_v035  # type: ignore[method-assign]
 
-    # Align Mamba page_size_padded to our NVFP4 QSA page size (2 * block_size * 148 B)
-    # rather than FP16 QSA (2 * block_size * 512 B = 2.0 MiB at BS=2048), which otherwise
-    # pads every GDN layer by 271% and splits 30 GDN layers into 11 KV groups instead of 3.
-    try:
-        from vllm.platforms.interface import Platform as _Platform
-        from .profile import is_q4s_config as _is_q4s_cfg
-
-        if not getattr(_Platform._align_hybrid_block_size, "_q4s_nvfp4_wrapped", False):
-            _orig_align_hybrid = _Platform._align_hybrid_block_size.__func__  # type: ignore[attr-defined]
-
-            @classmethod  # type: ignore[misc]
-            def _nvfp4_align_hybrid_block_size(cls: Any, vllm_config: Any, backend_cls: Any) -> None:
-                mc = getattr(vllm_config, "model_config", None)
-                cc = getattr(vllm_config, "cache_config", None)
-                if mc is None or cc is None or not _is_q4s_cfg(getattr(mc, "hf_config", None)):
-                    _orig_align_hybrid(cls, vllm_config, backend_cls)
-                    return
-
-                # Temporarily override head size so _orig_align_hybrid computes the exact
-                # NVFP4 QSA per-token page size (2 * 148 B = 296 B/tok for 1B uint8 hs=148)
-                # without altering mc.dtype (which Mamba state sizing reads).
-                from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-
-                cache_dt_str = getattr(cc, "cache_dtype", "auto")
-                kv_dt = (
-                    mc.dtype
-                    if cache_dt_str == "auto"
-                    else STR_DTYPE_TO_TORCH_DTYPE.get(cache_dt_str, mc.dtype)
-                )
-                kv_bytes = max(1, int(kv_dt.itemsize))
-                eff_hs = 148 // kv_bytes
-                orig_get_hs = mc.get_head_size
-                spec_cfg = getattr(vllm_config, "speculative_config", None)
-                draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
-                orig_draft_hs = getattr(draft_mc, "get_head_size", None) if draft_mc is not None else None
-                mc.get_head_size = lambda: eff_hs
-                if draft_mc is not None and orig_draft_hs is not None:
-                    draft_mc.get_head_size = lambda: eff_hs
-                try:
-                    _orig_align_hybrid(cls, vllm_config, backend_cls)
-                finally:
-                    mc.get_head_size = orig_get_hs
-                    if draft_mc is not None and orig_draft_hs is not None:
-                        draft_mc.get_head_size = orig_draft_hs
-
-                bs = int(getattr(cc, "block_size", 0) or 0)
-                if bs <= 0:
-                    return
-                nvfp4_page = 2 * bs * 148
-                cur_padded = getattr(cc, "mamba_page_size_padded", None)
-                if cur_padded is not None and int(cur_padded) > nvfp4_page:
-                    mamba_page = 0
-                    try:
-                        from vllm.model_executor.models import ModelRegistry
-                        from vllm.v1.kv_cache_interface import MambaSpec
-
-                        mcls, _ = ModelRegistry.resolve_model_cls(mc.architecture, model_config=mc)
-                        if hasattr(mcls, "get_mamba_specs_from_config"):
-                            mamba_page = max(
-                                int(s.page_size_bytes)
-                                for s in mcls.get_mamba_specs_from_config(vllm_config)
-                            )
-                        elif hasattr(mcls, "get_mamba_state_shape_from_config"):
-                            mamba_page = int(
-                                MambaSpec(
-                                    shapes=mcls.get_mamba_state_shape_from_config(vllm_config),
-                                    dtypes=mcls.get_mamba_state_dtype_from_config(vllm_config),
-                                    block_size=-1,
-                                ).page_size_bytes
-                            )
-                    except Exception:
-                        mamba_page = 0
-                    if mamba_page > 0 and nvfp4_page >= mamba_page:
-                        cc.mamba_page_size_padded = nvfp4_page
-                        log.info(
-                            "q4sfuse.qsa_nvfp4[v0.35]: aligned mamba_page_size_padded=%d B "
-                            "(matching NVFP4 QSA 2x%dx148, down from FP16 %d B; mamba=%d B)",
-                            nvfp4_page,
-                            bs,
-                            int(cur_padded),
-                            mamba_page,
-                        )
-                    elif mamba_page > 0:
-                        cc.mamba_page_size_padded = None
-                        log.info(
-                            "q4sfuse.qsa_nvfp4[v0.35]: cleared FP16 mamba_page_size_padded=%d B "
-                            "(using unpadded mamba=%d B for packed BLHNC layout)",
-                            int(cur_padded),
-                            mamba_page,
-                        )
-
-            _nvfp4_align_hybrid_block_size.__func__._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-            _Platform._align_hybrid_block_size = _nvfp4_align_hybrid_block_size  # type: ignore[method-assign]
-    except Exception as exc:
-        log.debug("q4sfuse.qsa_nvfp4: _align_hybrid_block_size hook skipped (%s)", exc)
-
-    # Clear profiling-time NVFP4 KV views + registry entries during profiling teardown so
-    # determine_available_memory() does not leak the 112.5 MiB profiling KV pool.
-    try:
-        from vllm.v1.worker.gpu import cudagraph_utils as _cgu
-
-        if hasattr(_cgu, "_teardown_profiling_state") and not getattr(
-            _cgu._teardown_profiling_state, "_q4s_nvfp4_wrapped", False
-        ):
-            _orig_teardown = _cgu._teardown_profiling_state
-
-            def _nvfp4_teardown_profiling_state(runner: Any) -> None:
-                layers_iter: list[Any] = []
-                sfc = getattr(
-                    getattr(runner, "compilation_config", None),
-                    "static_forward_context",
-                    None,
-                )
-                if isinstance(sfc, dict):
-                    layers_iter.extend(sfc.values())
-                model = getattr(runner, "model", None)
-                if model is not None:
-                    layers_iter.extend(model.modules())
-                for layer in layers_iter:
-                    st = getattr(layer, "_q4s_nvfp4", None)
-                    if st is not None:
-                        st.host_kv16 = None
-                        Q4S_NVFP4_REGISTRY.pop(st.layer_id, None)
-                        layer._q4s_nvfp4 = None
-                    if hasattr(layer, "_v035_tok_indices_buf"):
-                        layer._v035_tok_indices_buf = None
-                Q4S_NVFP4_REGISTRY.clear()
-                _V035_SPARSE_PREFILL_TOK_WS.clear()
-                _orig_teardown(runner)
-
-            _nvfp4_teardown_profiling_state._q4s_nvfp4_wrapped = True  # type: ignore[attr-defined]
-            _cgu._teardown_profiling_state = _nvfp4_teardown_profiling_state  # type: ignore[assignment]
-    except Exception as exc:
-        log.debug("q4sfuse.qsa_nvfp4: _teardown_profiling_state hook skipped (%s)", exc)
-
+    _install_v035_align_hybrid_hook()
+    _install_v035_teardown_hook()
     if host_refine_planes() > 0:
         _install_copy_blocks_hook()
     log.info(
@@ -3971,498 +3573,17 @@ def _install_v035(chunk64_ok: bool) -> None:
 
 
 # =============================================================================
-# Standalone Verification & Parity Unit Test Suite (callable on GPU 0)
+# Standalone Verification & Parity Unit Test Suite (lazy forwarders)
 # =============================================================================
 
 
-def _ref_sparse_attention_fp32(
-    q_fp16: torch.Tensor,
-    k_all_fp32: torch.Tensor,
-    v_all_fp32: torch.Tensor,
-    indices: torch.Tensor | None,
-    positions: torch.Tensor,
-    lengths: torch.Tensor,
-    token_to_req: torch.Tensor,
-    scale: float,
-    *,
-    gate_fp16: torch.Tensor | None = None,
-    dense_short_context: bool = False,
-    lse_base2: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact PyTorch FP32 reference for sparse/dense QSA attention with sigmoid gate & LSE."""
-    m, h_q, d = q_fp16.shape
-    device = q_fp16.device
-    out = torch.zeros((m, h_q, d), dtype=torch.float32, device=device)
-    lse = torch.full((m, h_q), float("-inf"), dtype=torch.float32, device=device)
-    q_f = q_fp16.float()
-    g_f = gate_fp16.view(m, h_q, d).float() if gate_fp16 is not None else None
+def _ref_sparse_attention_fp32(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    from ._selftest import _ref_sparse_attention_fp32 as _impl
 
-    for row in range(m):
-        req = int(token_to_req[row].item())
-        pos = int(positions[row].item())
-        if req < 0 or req >= lengths.numel() or pos < 0:
-            continue
-        sl = int(lengths[req].item())
-        max_tok = min(sl - 1, pos)
-        if max_tok < 0:
-            continue
-        if dense_short_context:
-            toks = torch.arange(0, max_tok + 1, dtype=torch.long, device=device)
-        else:
-            assert indices is not None
-            raw_idx = indices[row].long()
-            toks = raw_idx[(raw_idx >= 0) & (raw_idx <= max_tok)]
-        if toks.numel() == 0:
-            continue
-        # k_all_fp32 / v_all_fp32: [num_reqs, max_len, D]
-        k_sel = k_all_fp32[req, toks]  # [N_sel, D]
-        v_sel = v_all_fp32[req, toks]  # [N_sel, D]
-        logits = torch.matmul(q_f[row], k_sel.t()) * scale  # [H_q, N_sel]
-        row_lse_e = torch.logsumexp(logits, dim=-1)  # [H_q]
-        lse[row] = row_lse_e / math.log(2.0) if lse_base2 else row_lse_e
-        probs = torch.softmax(logits, dim=-1)  # [H_q, N_sel]
-        o_row = torch.matmul(probs, v_sel)  # [H_q, D]
-        if g_f is not None:
-            o_row = o_row.half().float() * torch.sigmoid(g_f[row])
-        out[row] = o_row
-    return out, lse
+    return _impl(*args, **kwargs)
 
 
-def _sqnr_and_cos(ref: torch.Tensor, approx: torch.Tensor) -> tuple[float, float]:
-    r = ref.float().reshape(-1)
-    a = approx.float().reshape(-1)
-    sig_pow = float(torch.mean(r * r).item())
-    err_pow = float(torch.mean((r - a) ** 2).item())
-    sqnr_db = 10.0 * math.log10(sig_pow / max(err_pow, 1e-30))
-    cos = float(torch.nn.functional.cosine_similarity(r.unsqueeze(0), a.unsqueeze(0)).item())
-    return sqnr_db, cos
+def verify_parity_unit_test(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from ._selftest import verify_qsa_nvfp4_parity
 
-
-def verify_parity_unit_test(
-    device: str | torch.device = "cuda:0",
-    *,
-    verbose: bool = True,
-) -> dict[str, Any]:
-    """Run full NVFP4 SQNR, prep_write, sparse/dense attention, Pool Mode, and CUDA-graph tests.
-
-    Tests:
-      1. NVFP4 quantization round-trip SQNR & cosine similarity (> 0.995) on heavy-tailed K/V,
-         extreme dynamic ranges (`1e-4`..`1e3`), and padded `slot = -1` rows.
-      2. Fused `q4s_nvfp4_prep_write` vs PyTorch GemmaRMSNorm + NeoX RoPE (rotary_dim=64) + kv_write.
-      3. Sparse & dense QSA attention parity vs PyTorch FP32 reference across:
-         `M in {1, 4, 8, 16, 32, 64, 256}` and `L in {128, 4096, 20000}`,
-         both `H_q = 4` (with strided fused sigmoid gate) and `H_q = 8` (DCP=2 FP32 out + base-2 LSE),
-         including `-1` index padding, causal masking, and `pos = -1` padded rows.
-      4. Pool Mode eviction, zero-copy pinned host fallback, and GPU block promotion coherence.
-      5. CUDA-graph capture and replay bit-exactness (`M = 8`, Direct Mode & Pool Mode).
-    """
-    dev = torch.device(device)
-    ext = nvfp4_ext()
-    torch.manual_seed(42)
-    results: dict[str, Any] = {}
-
-    # ------------------------------------------------------------------
-    # 1. NVFP4 Quantization Round-Trip SQNR & Cosine Similarity
-    # ------------------------------------------------------------------
-    n_tok = 4096
-    block_size = 512
-    num_blocks = n_tok // block_size
-    kv_nvfp4 = torch.empty((num_blocks, 2, block_size, 144), dtype=torch.uint8, device=dev)
-    kv_gscale = torch.ones((num_blocks, block_size, 2), dtype=torch.float32, device=dev)
-
-    # Realistic post-RMSNorm K (with outliers) and heavy-tailed V + extreme scales.
-    k_orig = torch.randn((n_tok, 1, 256), dtype=torch.float16, device=dev) * 1.5
-    v_orig = torch.randn((n_tok, 1, 256), dtype=torch.float16, device=dev) * 2.5
-    # Inject outliers on random channels (like Q4S attention sinks / outlier channels).
-    k_orig[:, :, 0] *= 8.0
-    v_orig[:, :, 7] *= 15.0
-    # Extreme dynamic range tokens (small & huge magnitudes).
-    k_orig[0] = torch.randn((1, 256), dtype=torch.float16, device=dev) * 1e-3
-    v_orig[0] = torch.randn((1, 256), dtype=torch.float16, device=dev) * 500.0
-    k_orig[1].zero_()
-    v_orig[1].zero_()
-
-    slots = torch.arange(n_tok, dtype=torch.int64, device=dev)
-    # Verify slot = -1 is skipped cleanly.
-    slots_with_pad = torch.cat([slots, torch.tensor([-1, -1], dtype=torch.int64, device=dev)])
-    k_pad = torch.cat([k_orig, torch.ones((2, 1, 256), dtype=torch.float16, device=dev)], dim=0)
-    v_pad = torch.cat([v_orig, torch.ones((2, 1, 256), dtype=torch.float16, device=dev)], dim=0)
-    ext.q4s_nvfp4_kv_write(k_pad, v_pad, slots_with_pad, kv_nvfp4, kv_gscale)
-
-    k_deq = torch.empty((n_tok, 256), dtype=torch.float16, device=dev)
-    v_deq = torch.empty((n_tok, 256), dtype=torch.float16, device=dev)
-    ext.q4s_nvfp4_dequant_slots_fp16(slots, kv_nvfp4, kv_gscale, k_deq, v_deq)
-
-    k_sqnr, k_cos = _sqnr_and_cos(k_orig[:, 0], k_deq)
-    v_sqnr, v_cos = _sqnr_and_cos(v_orig[:, 0], v_deq)
-    assert k_cos > 0.995, f"NVFP4 K cosine similarity {k_cos:.6f} <= 0.995"
-    assert v_cos > 0.995, f"NVFP4 V cosine similarity {v_cos:.6f} <= 0.995"
-    assert torch.all(k_deq[1] == 0) and torch.all(v_deq[1] == 0), "Zero vector did not round-trip to 0"
-    results["quant"] = {
-        "k_sqnr_db": round(k_sqnr, 3),
-        "k_cos": round(k_cos, 6),
-        "v_sqnr_db": round(v_sqnr, 3),
-        "v_cos": round(v_cos, 6),
-    }
-    if verbose:
-        log.info(
-            "verify_parity[quant]: K SQNR=%.2f dB cos=%.6f | V SQNR=%.2f dB cos=%.6f",
-            k_sqnr,
-            k_cos,
-            v_sqnr,
-            v_cos,
-        )
-
-    # ------------------------------------------------------------------
-    # 2. Fused q4s_nvfp4_prep_write Parity vs PyTorch GemmaRMSNorm + NeoX RoPE
-    # ------------------------------------------------------------------
-    m_prep = 16
-    h_q = 4
-    rotary_dim = 64
-    raw_qkv = torch.randn((m_prep, (h_q + 1) * 512), dtype=torch.float16, device=dev)
-    q_w = torch.randn((256,), dtype=torch.float16, device=dev) * 0.2
-    k_w = torch.randn((256,), dtype=torch.float16, device=dev) * 0.2
-    pos_prep = torch.randint(0, 1024, (m_prep,), dtype=torch.int64, device=dev)
-    theta = torch.arange(0, rotary_dim // 2, device=dev, dtype=torch.float32)
-    inv_freq = 1.0 / (10000000.0 ** (2.0 * theta / rotary_dim))
-    freqs = torch.outer(torch.arange(1024, device=dev, dtype=torch.float32), inv_freq)
-    cos_sin_f32 = torch.cat([freqs.cos(), freqs.sin()], dim=-1).contiguous()
-    slots_prep = torch.arange(m_prep, dtype=torch.int64, device=dev)
-
-    # PyTorch reference
-    q_gate = raw_qkv[:, : h_q * 512].view(m_prep, h_q, 2, 256)
-    q_raw = q_gate[:, :, 0, :].float()
-    k_raw = raw_qkv[:, h_q * 512 : h_q * 512 + 256].float()
-    v_raw = raw_qkv[:, h_q * 512 + 256 : h_q * 512 + 512]
-
-    def _gemma_rms(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
-        return (x * inv * (1.0 + w.float())).half().float()
-
-    def _neox_rope(x: torch.Tensor, pos: torch.Tensor, cs: torch.Tensor) -> torch.Tensor:
-        hr = cs.shape[1] // 2
-        c = cs[pos, :hr]
-        s = cs[pos, hr:]
-        if x.ndim == 3:
-            c = c.unsqueeze(1)
-            s = s.unsqueeze(1)
-        x1 = x[..., :hr]
-        x2 = x[..., hr : 2 * hr]
-        return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x[..., 2 * hr :]], dim=-1).half()
-
-    q_ref = _neox_rope(_gemma_rms(q_raw, q_w), pos_prep, cos_sin_f32)
-    k_ref = _neox_rope(_gemma_rms(k_raw, k_w), pos_prep, cos_sin_f32).unsqueeze(1)
-
-    kv_nv_ref = torch.empty((1, 2, 64, 144), dtype=torch.uint8, device=dev)
-    kv_gs_ref = torch.ones((1, 64, 2), dtype=torch.float32, device=dev)
-    ext.q4s_nvfp4_kv_write(k_ref, v_raw.unsqueeze(1), slots_prep, kv_nv_ref, kv_gs_ref)
-
-    kv_nv_fused = torch.empty_like(kv_nv_ref)
-    kv_gs_fused = torch.ones_like(kv_gs_ref)
-    q_fused = torch.empty((m_prep, h_q, 256), dtype=torch.float16, device=dev)
-    ext.q4s_nvfp4_prep_write(
-        raw_qkv,
-        pos_prep,
-        cos_sin_f32,
-        q_w,
-        k_w,
-        1e-6,
-        q_fused,
-        slots_prep,
-        kv_nv_fused,
-        kv_gs_fused,
-    )
-    q_max_err = float((q_fused.float() - q_ref.float()).abs().max().item())
-    assert q_max_err < 3e-3, f"prep_write Q max abs err {q_max_err:.6f} >= 3e-3"
-    # Dequantized K/V from prep_write vs reference kv_write
-    kd1 = torch.empty((m_prep, 256), dtype=torch.float16, device=dev)
-    vd1 = torch.empty((m_prep, 256), dtype=torch.float16, device=dev)
-    kd2 = torch.empty((m_prep, 256), dtype=torch.float16, device=dev)
-    vd2 = torch.empty((m_prep, 256), dtype=torch.float16, device=dev)
-    ext.q4s_nvfp4_dequant_slots_fp16(slots_prep, kv_nv_ref, kv_gs_ref, kd1, vd1)
-    ext.q4s_nvfp4_dequant_slots_fp16(slots_prep, kv_nv_fused, kv_gs_fused, kd2, vd2)
-    assert torch.equal(vd1, vd2), "prep_write V did not bit-match kv_write"
-    _, k_prep_cos = _sqnr_and_cos(kd1, kd2)
-    assert k_prep_cos > 0.9999, f"prep_write K cosine {k_prep_cos:.6f} <= 0.9999"
-    results["prep_write"] = {"q_max_err": round(q_max_err, 6), "k_cos": round(k_prep_cos, 6)}
-
-    # ------------------------------------------------------------------
-    # 3. Sparse & Dense Attention Parity across M in {1,4,8,16,32,64,256} x L in {128,4096,20000}
-    # ------------------------------------------------------------------
-    page_size = 1024
-    max_L = 20000
-    n_blks_max = (max_L + page_size - 1) // page_size  # 20 blocks
-    # Allocate shuffled physical block mapping to test non-contiguous block_table!
-    perm_blks = torch.randperm(n_blks_max, dtype=torch.int32, device=dev)
-    kv_nv_attn = torch.empty((n_blks_max, 2, page_size, 144), dtype=torch.uint8, device=dev)
-    kv_gs_attn = torch.ones((n_blks_max, page_size, 2), dtype=torch.float32, device=dev)
-
-    k_full = torch.randn((1, max_L, 256), dtype=torch.float16, device=dev) * 0.8
-    v_full = torch.randn((1, max_L, 256), dtype=torch.float16, device=dev) * 0.8
-    # Map logical token t -> physical slot perm_blks[t // page_size] * page_size + (t % page_size)
-    t_all = torch.arange(max_L, dtype=torch.int64, device=dev)
-    phys_slots_all = perm_blks[t_all // page_size].to(torch.int64) * page_size + (t_all % page_size)
-    ext.q4s_nvfp4_kv_write(k_full[0].unsqueeze(1), v_full[0].unsqueeze(1), phys_slots_all, kv_nv_attn, kv_gs_attn)
-
-    # Dequantize all stored KV tokens once to build exact quantized-KV FP32 reference!
-    k_deq_all = torch.empty((max_L, 256), dtype=torch.float16, device=dev)
-    v_deq_all = torch.empty((max_L, 256), dtype=torch.float16, device=dev)
-    ext.q4s_nvfp4_dequant_slots_fp16(phys_slots_all, kv_nv_attn, kv_gs_attn, k_deq_all, v_deq_all)
-    k_deq_ref = k_deq_all.unsqueeze(0).float()
-    v_deq_ref = v_deq_all.unsqueeze(0).float()
-    k_unq_ref = k_full.float()
-    v_unq_ref = v_full.float()
-
-    part_o, part_ml = _get_split_workspace(dev)
-    scale = 1.0 / math.sqrt(256.0)
-    attn_cases: list[dict[str, Any]] = []
-
-    for L in (128, 4096, 20000):
-        nb_L = (L + page_size - 1) // page_size
-        bt = perm_blks[:nb_L].unsqueeze(0).contiguous()  # [1, nb_L]
-        lengths = torch.tensor([L], dtype=torch.int32, device=dev)
-        W = 2051
-
-        for M in (1, 4, 8, 16, 32, 64, 256):
-            # Test H=4 (with strided gate!) on all (M, L), plus H=8 (DCP=2 FP32 out + LSE) on M in {1, 8, 64}.
-            head_configs = [(4, True, False)]
-            if M in (1, 8, 64):
-                head_configs.append((8, False, True))
-
-            for H_q, use_gate, use_lse in head_configs:
-                q_t = torch.randn((M, H_q, 256), dtype=torch.float16, device=dev) * 0.5
-                # Strided gate view just like Q4S raw_qkv `q_gate[..., 256:]`!
-                gate_t = None
-                if use_gate:
-                    qkv_dummy = torch.randn((M, (H_q + 1) * 512), dtype=torch.float16, device=dev)
-                    gate_t = qkv_dummy[:, : H_q * 512].view(M, H_q, 2, 256)[:, :, 1, :]
-                tok_to_req = torch.zeros((M,), dtype=torch.int32, device=dev)
-                # Spread query positions near L-1, with last row padded pos=-1 when M >= 8 to test masking!
-                pos = torch.clamp(
-                    torch.arange(L - M, L, dtype=torch.int64, device=dev), min=0, max=L - 1
-                )
-                if M >= 8:
-                    pos[-1] = -1
-
-                # Build realistic QSA 4-token-block indices with valid tokens, causal-overflow tokens, and -1 tail.
-                if L <= 2048:
-                    # Include all 0..L-1 followed by -1 padding.
-                    base_idx = torch.full((W,), -1, dtype=torch.int32, device=dev)
-                    base_idx[:L] = torch.arange(L, dtype=torch.int32, device=dev)
-                    indices = base_idx.unsqueeze(0).expand(M, W).contiguous()
-                else:
-                    n_groups = L // 4
-                    blk_sel = torch.randint(0, n_groups, (M, 512), dtype=torch.int32, device=dev)
-                    expanded = (blk_sel.unsqueeze(-1) * 4 + torch.arange(4, dtype=torch.int32, device=dev)).reshape(M, 2048)
-                    tail = torch.full((M, 3), -1, dtype=torch.int32, device=dev)
-                    indices = torch.cat([expanded, tail], dim=-1).contiguous()
-
-                out_dtype = torch.float32 if use_lse else torch.float16
-                out_gpu = torch.empty((M, H_q, 256), dtype=out_dtype, device=dev)
-                lse_gpu = torch.empty((M, H_q), dtype=torch.float32, device=dev) if use_lse else None
-
-                ext.q4s_nvfp4_qsa_attn(
-                    q_t,
-                    indices,
-                    bt,
-                    tok_to_req,
-                    pos,
-                    lengths,
-                    kv_nv_attn,
-                    kv_gs_attn,
-                    out_gpu,
-                    gate_t,
-                    lse_gpu,
-                    scale,
-                    False,
-                    True,
-                    part_o,
-                    part_ml,
-                )
-
-                # Reference on exact quantized KV (tests kernel arithmetic & masking!)
-                ref_q_out, ref_q_lse = _ref_sparse_attention_fp32(
-                    q_t,
-                    k_deq_ref,
-                    v_deq_ref,
-                    indices,
-                    pos,
-                    lengths,
-                    tok_to_req,
-                    scale,
-                    gate_fp16=gate_t,
-                    dense_short_context=False,
-                    lse_base2=True,
-                )
-                max_err_q = float((out_gpu.float() - ref_q_out).abs().max().item())
-                assert max_err_q < 5e-3, (
-                    f"Sparse attn kernel mismatch at M={M}, L={L}, H={H_q}: max_err={max_err_q:.6f}"
-                )
-                if use_lse and lse_gpu is not None:
-                    valid_lse = torch.isfinite(ref_q_lse)
-                    lse_err = float((lse_gpu[valid_lse] - ref_q_lse[valid_lse]).abs().max().item())
-                    assert lse_err < 1e-3, f"LSE mismatch at M={M}, L={L}, H={H_q}: err={lse_err:.6f}"
-                    assert torch.all(torch.isneginf(lse_gpu[~valid_lse])), "Empty row LSE must be -inf"
-
-                # Reference on unquantized FP32 KV (end-to-end NVFP4 attention cosine similarity!)
-                ref_unq_out, _ = _ref_sparse_attention_fp32(
-                    q_t,
-                    k_unq_ref,
-                    v_unq_ref,
-                    indices,
-                    pos,
-                    lengths,
-                    tok_to_req,
-                    scale,
-                    gate_fp16=gate_t,
-                    dense_short_context=False,
-                    lse_base2=True,
-                )
-                active_rows = pos >= 0
-                _, cos_e2e = _sqnr_and_cos(ref_unq_out[active_rows], out_gpu.float()[active_rows])
-                assert cos_e2e > 0.990, (
-                    f"End-to-end NVFP4 attn cos={cos_e2e:.6f} <= 0.990 at M={M}, L={L}, H={H_q}"
-                )
-                attn_cases.append(
-                    {
-                        "M": M,
-                        "L": L,
-                        "H": H_q,
-                        "mode": "sparse",
-                        "max_err_vs_deq_fp32": round(max_err_q, 6),
-                        "cos_vs_fp32_kv": round(cos_e2e, 6),
-                    }
-                )
-
-                # Also verify Dense Short-Context Mode on L == 128!
-                if L == 128 and H_q == 4:
-                    out_dense = torch.empty((M, H_q, 256), dtype=torch.float16, device=dev)
-                    ext.q4s_nvfp4_qsa_attn(
-                        q_t,
-                        None,
-                        bt,
-                        tok_to_req,
-                        pos,
-                        lengths,
-                        kv_nv_attn,
-                        kv_gs_attn,
-                        out_dense,
-                        gate_t,
-                        None,
-                        scale,
-                        True,
-                        True,
-                        part_o,
-                        part_ml,
-                    )
-                    dense_diff = float((out_dense.float() - out_gpu.float()).abs().max().item())
-                    assert dense_diff < 2e-3, f"Dense vs sparse diff {dense_diff:.6f} at M={M}, L=128"
-
-    results["attn_cases_passed"] = len(attn_cases)
-    results["attn_worst_kernel_err"] = max(c["max_err_vs_deq_fp32"] for c in attn_cases)
-    results["attn_min_e2e_cos"] = min(c["cos_vs_fp32_kv"] for c in attn_cases)
-
-    # ------------------------------------------------------------------
-    # 4. Gather Helper Parity + Pool Mode (Eviction / Host Fallback / Promotion) + CUDA Graph Replay
-    # ------------------------------------------------------------------
-    # Pool Mode: 8 physical blocks, only 3 GPU blocks -> forces eviction + host fallback + promotion!
-    p_phys, p_gpu, p_bs = 8, 3, 256
-    p_gpu_nv = torch.empty((p_gpu, 2, p_bs, 144), dtype=torch.uint8, device=dev)
-    p_gpu_gs = torch.ones((p_gpu, p_bs, 2), dtype=torch.float32, device=dev)
-    p_host_nv = torch.empty((p_phys, 2, p_bs, 144), dtype=torch.uint8, device=dev)
-    p_host_gs = torch.ones((p_phys, p_bs, 2), dtype=torch.float32, device=dev)
-    p_map = torch.full((p_phys,), -1, dtype=torch.int32, device=dev)
-    p_g2p = torch.full((p_gpu,), -1, dtype=torch.int32, device=dev)
-    p_ep = torch.zeros((p_gpu,), dtype=torch.int32, device=dev)
-    p_clk = torch.zeros((2,), dtype=torch.int32, device=dev)
-    p_q = torch.zeros((2 * p_gpu + 1,), dtype=torch.int32, device=dev)
-
-    pool_state = Q4SNvFp4LayerState(
-        layer_id=39,
-        layer_name="test_pool",
-        num_heads=4,
-        head_dim=256,
-        block_size=p_bs,
-        num_phys_blocks=p_phys,
-        gpu_blocks=p_gpu,
-        direct_mode=False,
-        topk_width=2048,
-        kv_nvfp4=p_gpu_nv,
-        kv_gscale=p_gpu_gs,
-        phys_to_gpu=p_map,
-        gpu_to_phys=p_g2p,
-        gpu_epoch=p_ep,
-        clock_epoch=p_clk,
-        promote_queue=p_q,
-        host_nvfp4=p_host_nv,
-        host_gscale=p_host_gs,
-    )
-    k_pool = torch.randn((p_phys * p_bs, 1, 256), dtype=torch.float16, device=dev)
-    v_pool = torch.randn((p_phys * p_bs, 1, 256), dtype=torch.float16, device=dev)
-    # Write 1 block at a time to force multiple CLOCK evictions across 8 phys blocks into 3 GPU slots!
-    for b in range(p_phys):
-        s_b = torch.arange(b * p_bs, (b + 1) * p_bs, dtype=torch.int64, device=dev)
-        pool_state.write(k_pool[s_b], v_pool[s_b], s_b)
-
-    # Attend across ALL 8 physical blocks simultaneously (5 blocks read from host mirror, 3 from GPU!).
-    bt_pool = torch.arange(p_phys, dtype=torch.int32, device=dev).unsqueeze(0)
-    len_pool = torch.tensor([p_phys * p_bs], dtype=torch.int32, device=dev)
-    q_pool = torch.randn((8, 4, 256), dtype=torch.float16, device=dev) * 0.5
-    pos_pool = torch.full((8,), p_phys * p_bs - 1, dtype=torch.int64, device=dev)
-    req_pool = torch.zeros((8,), dtype=torch.int32, device=dev)
-    idx_pool = torch.arange(p_phys * p_bs, dtype=torch.int32, device=dev).unsqueeze(0).expand(8, -1).contiguous()
-    out_pool_eager = torch.empty((8, 4, 256), dtype=torch.float16, device=dev)
-    pool_state.attend(q_pool, idx_pool, bt_pool, req_pool, pos_pool, len_pool, out_pool_eager)
-
-    # Compare against gathered FP16 KV from Pool Mode!
-    gk, gv = pool_state.gather_kv_fp16(idx_pool[:1], bt_pool, req_pool[:1], pos_pool[:1], len_pool)
-    ref_pool, _ = _ref_sparse_attention_fp32(
-        q_pool,
-        gk.float(),
-        gv.float(),
-        idx_pool,
-        pos_pool,
-        len_pool,
-        req_pool,
-        scale,
-    )
-    pool_err = float((out_pool_eager.float() - ref_pool).abs().max().item())
-    assert pool_err < 5e-3, f"Pool Mode eviction+fallback attn err {pool_err:.6f} >= 5e-3"
-
-    # CUDA-graph capture & replay test (M = 8, Pool Mode: ensure_blocks + kv_write + attend)!
-    slots_cg = torch.arange(p_phys * p_bs - 8, p_phys * p_bs, dtype=torch.int64, device=dev)
-    out_pool_graph = torch.empty_like(out_pool_eager)
-    s_cap = torch.cuda.Stream(device=dev)
-    s_cap.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(s_cap):
-        # Warmup before capture
-        pool_state.write(
-            k_pool[slots_cg], v_pool[slots_cg], slots_cg, block_table=bt_pool, lengths=len_pool
-        )
-        pool_state.attend(q_pool, idx_pool, bt_pool, req_pool, pos_pool, len_pool, out_pool_graph)
-    torch.cuda.current_stream(dev).wait_stream(s_cap)
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        pool_state.write(
-            k_pool[slots_cg], v_pool[slots_cg], slots_cg, block_table=bt_pool, lengths=len_pool
-        )
-        pool_state.attend(q_pool, idx_pool, bt_pool, req_pool, pos_pool, len_pool, out_pool_graph)
-    out_pool_graph.zero_()
-    g.replay()
-    torch.cuda.synchronize(dev)
-    assert torch.equal(out_pool_eager, out_pool_graph), "CUDA-graph replay did not bit-match eager!"
-
-    results["pool_mode_max_err"] = round(pool_err, 6)
-    results["cuda_graph_bit_exact"] = True
-    results["passed"] = True
-    if verbose:
-        log.info(
-            "verify_parity[ALL PASS]: %d attn cases (worst_kernel_err=%.6f, min_e2e_cos=%.6f), "
-            "pool_err=%.6f, cuda_graph_bit_exact=True",
-            results["attn_cases_passed"],
-            results["attn_worst_kernel_err"],
-            results["attn_min_e2e_cos"],
-            results["pool_mode_max_err"],
-        )
-    return results
+    return verify_qsa_nvfp4_parity(*args, **kwargs)

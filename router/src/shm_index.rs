@@ -1,6 +1,6 @@
-//! Zero-lock read-only inspector for Honeycomb's binary `ring_g<gid>.idx` shared index.
+//! Zero-lock read-only inspector for NEUROMANCE's binary `ring_g<gid>.idx` shared index.
 //!
-//! Matches `honeycomb_kv/flash_ring.py`:
+//! Matches `neuromance_kv/flash_ring.py`:
 //! - Header (128 bytes, little-endian): `<8sIIQQQQQ32s40s`
 //!   magic = b"HCKVRNG1", version = 1, gid, num_slots, slot_stride,
 //!   raw_block_bytes, clock_hand, index_epoch, layout_hash[32], reserved[40]

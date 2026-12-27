@@ -1,49 +1,69 @@
 # SPDX-License-Identifier: Apache-2.0
 """Volta (sm_70) Hybrid TP4-Attention + EP4-MoE GGUF engine for Unsloth Qwen4-35B-A3B-GGUF (Q4S).
 
-Replaces 1Cat-vLLM's default TP4 skinny (`I_local=128`, 256 replicated experts) GGUF MoE on
-Q4S layers 0..39 (`UD-Q6_K_XL` = `Q6_K`, `UD-Q8_K_XL` & `Q8_0` = `Q8_0`) with exact native EP4
-(`E_local=64` local experts per TP rank at FULL width `I=512`, `H=2048`, `top_k=8`, stacked
-`[gate_0..511, up_0..511]`) and ZERO extra VRAM vs raw GGUF:
+Replaces default TP4 skinny (`I_local=128`, 256 replicated experts) GGUF MoE on
+Q4S layers 0..39 (`UD-Q6_K_XL` = `Q6_K`, `UD-Q8_K_XL` & `Q8_0` = `Q8_0`, plus VoltaQ68 `VQ6/VQ8`)
+with exact native EP4 (`E_local=64` local experts per TP rank at FULL width `I=512`, `H=2048`,
+`top_k=8`, stacked `[gate_0..511, up_0..511]`) and ZERO extra VRAM vs raw GGUF:
 
   - **M <= 8** (`csrc/q4s_ep4_gguf_fused.cu`): 1-launch persistent 80-CTA x 1024-thread kernel
     fusing router GEMV + exact FP32 softmax top-8 renormalize + EP4 local filter + stacked
-    W13/SwiGLU + W2 + slot-order token sum + optional fused `shared_expert` (supporting BOTH
-    FP16 `shared_expert` on `UD-Q8_K_XL` AND `Q8_0` `shared_expert` on `UD-Q6_K_XL` / `Q8_0`).
-    Zero host sync, zero memset, zero register spills, 100% CUDA-graph safe.
+    W13/SwiGLU + W2 + slot-order token sum + optional fused `shared_expert` (FP16 / Q8_0 / VQ8).
   - **M = 9..4096** (`csrc/q4s_ep4_route.cu` + `csrc/q4s_ep4_gguf_prefill.cu`):
     cuBLAS FP32 router logits -> fused zero-sync softmax top-8 EP4 bucket sort -> native Volta
-    `HMMA.884` GGUF (`Q8_0` & `Q6_K`) MoE (`BM=8/16/32/64`, stacked `[gate, up]` fused FP32
-    SwiGLU, zero `y13` HBM buffer, zero register spills) + optional direct-to-RS-IPC fused
+    `HMMA.884` GGUF (`Q8_0` / `Q6_K` / `VQ8` / `VQ6`) MoE + optional direct-to-RS-IPC fused
     combine epilogue (`+ shared_out [* sigmoid(gate)]`, `scale_0125`) + automatic large-M
-    dequant+cuBLAS crossover when faster.
+    dequant+cuBLAS crossover when configured.
   - **Zero-copy streaming GPU repack**: `Q4SEp4GgufExperts.load_weights` skips non-local experts
     with zero disk page fault and repacks each local expert on GPU straight into 16-byte-aligned
     split-plane parameters using a transient `< 4 MiB` staging buffer.
-  - **Clean chaining**: chains cleanly with `ep4_moe.install()` (never touches NVFP4 or MTP).
 
-Opt out with `Q4S_EP4_GGUF=0` (default ON when `tp_size == 4` on SM70 with GGUF quantization).
+Opt out with `Q4S_EP4_GGUF=0` (default ON when `tp_size == 4` on SM70 with GGUF/VQ68 quantization).
 """
 
 from __future__ import annotations
 
-import importlib.util
-import logging
 import os
 from collections.abc import Iterable
-from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import torch
 from torch import nn
 
-try:
-    from vllm.logger import init_logger
+from ._ep4_common import (
+    MAX_FUSED_TOKENS,
+    Q4S_E as _Q4S_E,
+    Q4S_E_LOCAL as _Q4S_E_LOCAL,
+    Q4S_H as _Q4S_H,
+    Q4S_I as _Q4S_I,
+    Q4S_SH_I as _Q4S_SH_I,
+    Q4S_TOPK as _Q4S_TOPK,
+    Ep4QuantMethod,
+    Ep4RunnerStub,
+    current_is_padding,
+    device_index as _device_index,
+    finalize_rs_ipc_view,
+    get_ep4_hot_deps,
+    get_fused_scratch,
+    get_prefill_scratch,
+    get_route_scratch,
+    import_ep4_block_vllm_syms,
+    init_ep4_moe_block_common,
+    is_fused_device_supported as _is_fused_device_supported,
+    load_ep4_ext,
+    load_ep4_route_ext,
+    maybe_all_reduce_partial,
+    register_vllm_custom_ops,
+    run_shared_expert_deferred_gate,
+    select_and_route_ep4_common,
+    should_activate_q4s_ep4_common,
+    try_acquire_rs_ipc_view,
+    use_sm70_decode_graph,
+)
+from ._utils import env_bool, get_logger, wait_hc_ag_peers_if_needed
 
-    log = init_logger("vllm.q4sfuse.ep4_moe_gguf")
-except Exception:
-    log = logging.getLogger("q4sfuse.ep4_moe_gguf")
+log = get_logger("ep4_moe_gguf")
 
 # ---------------------------------------------------------------------------
 # Constants & global state
@@ -60,24 +80,8 @@ SH_MODE_FP16 = 1
 SH_MODE_Q8_0 = 2
 SH_MODE_VQ8_G64 = 3
 
-_Q4S_E = 256
-_Q4S_E_LOCAL = 64
-_Q4S_TOPK = 8
-_Q4S_H = 2048
-_Q4S_I = 512
-_Q4S_N13 = 2 * _Q4S_I  # 1024
-_Q4S_TP = 4
-_Q4S_SH_I = 128        # TP4-sharded shared_expert intermediate width
-MAX_FUSED_TOKENS = 8
-_MIN_FUSED_SMS = 80
-
 _EXT_FUSED_NAME = "q4s_ep4_gguf_fused"
-_EXT_ROUTE_NAME = "q4s_ep4_route"
 _EXT_PREFILL_NAME = "q4s_ep4_gguf_prefill"
-
-_EXT_CACHE: dict[str, ModuleType] = {}
-_DEVICE_SM70: dict[int, bool] = {}
-_DEVICE_FUSED_OK: dict[int, bool] = {}
 
 # Per-device persistent scratch buffers (zero allocs during CUDA graph capture):
 _FUSED_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -95,30 +99,15 @@ _CUSTOM_OP_REGISTERED = False
 
 
 def is_ep4_gguf_enabled() -> bool:
-    return (os.environ.get("Q4S_EP4_GGUF", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_EP4_GGUF", True)
 
 
 def is_ep4_gguf_fused_enabled() -> bool:
-    return (os.environ.get("Q4S_EP4_GGUF_FUSED", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_EP4_GGUF_FUSED", True)
 
 
 def is_ep4_gguf_fuse_shared_enabled() -> bool:
-    return (os.environ.get("Q4S_EP4_GGUF_FUSE_SHARED", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_EP4_GGUF_FUSE_SHARED", True)
 
 
 def _prealloc_tokens() -> int:
@@ -130,143 +119,33 @@ def _chunk_cap() -> int:
 
 
 def _cublas_crossover_min_m(w13_type: int, w2_type: int) -> int:
-    """Minimum M for automatic dequant+cuBLAS (mode=5) crossover outside CUDA graph capture.
-
-    Returns 0 to keep pure HMMA.884 for all M, or a positive M threshold tuned on Tesla V100.
-    Override with `Q4S_EP4_GGUF_CUBLAS_MIN_M` (0 disables mode-5 auto-crossover).
-    """
+    """Minimum M for automatic dequant+cuBLAS (mode=5) crossover outside CUDA graph capture."""
     env = os.environ.get("Q4S_EP4_GGUF_CUBLAS_MIN_M")
     if env is not None:
         return int(env)
-    # Default tuned on Tesla V100-SXM2 (1053 MHz): updated after microbenchmarking HMMA vs mode=5.
     del w13_type, w2_type
     return 0
 
 
 # ---------------------------------------------------------------------------
-# CUDA extension compilation & atomic multi-rank caching (sm_70, zero spill)
+# CUDA extension loaders & scratch management
 # ---------------------------------------------------------------------------
 
 
-def _pkg_dir() -> Path:
-    return Path(__file__).resolve().parent
-
-
-def _default_ext_dir() -> Path:
-    env = os.environ.get("Q4S_EXT_DIR")
-    return Path(env) if env else (_pkg_dir() / "_ext")
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
-def _load_cuda_ext(
-    ext_name: str,
-    cu_filename: str,
-    *,
-    verbose: bool = False,
-    force_rebuild: bool = False,
-) -> ModuleType:
-    """Compile once (without --use_fast_math, exact sm_70 zero-spill launch bounds) and import."""
-    cached = _EXT_CACHE.get(ext_name)
-    if cached is not None and not force_rebuild:
-        return cached
-
-    csrc = _pkg_dir() / "csrc" / cu_filename
-    if not csrc.exists():
-        raise FileNotFoundError(f"q4sfuse.ep4_moe_gguf: CUDA source not found: {csrc}")
-
-    ext_dir = _default_ext_dir()
-    ext_dir.mkdir(parents=True, exist_ok=True)
-    rebuild = force_rebuild or os.environ.get("Q4S_REBUILD_EXT") == "1"
-    from .sm70_build import load_sm70_cuda_ext
-
-    mod = load_sm70_cuda_ext(
-        name=ext_name,
-        sources=[csrc],
-        build_dir=ext_dir / f"_build_{ext_name}",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
-        force_rebuild=rebuild,
-        verbose=verbose,
-    )
-    _EXT_CACHE[ext_name] = mod
-    return mod
-
-
 def load_ep4_gguf_fused_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
-    return _load_cuda_ext(
+    return load_ep4_ext(
         _EXT_FUSED_NAME, "q4s_ep4_gguf_fused.cu", verbose=verbose, force_rebuild=force_rebuild
     )
 
 
-def load_ep4_route_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
-    return _load_cuda_ext(
-        _EXT_ROUTE_NAME, "q4s_ep4_route.cu", verbose=verbose, force_rebuild=force_rebuild
-    )
-
-
 def load_ep4_gguf_prefill_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
-    return _load_cuda_ext(
-        _EXT_PREFILL_NAME, "q4s_ep4_gguf_prefill.cu", verbose=verbose, force_rebuild=force_rebuild
+    return load_ep4_ext(
+        _EXT_PREFILL_NAME,
+        "q4s_ep4_gguf_prefill.cu",
+        watch_headers=("q4s_ep4_prefill_common.cuh",),
+        verbose=verbose,
+        force_rebuild=force_rebuild,
     )
-
-
-# ---------------------------------------------------------------------------
-# Device helpers & scratch management (CUDA-graph safe after preallocation)
-# ---------------------------------------------------------------------------
-
-
-def _device_index(device: torch.device | str | int | None) -> tuple[torch.device, int]:
-    dev = torch.device("cuda") if device is None else torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
-    assert dev.type == "cuda" and dev.index is not None, f"Expected CUDA device, got {dev}"
-    return dev, int(dev.index)
-
-
-def _is_sm70_device(device: torch.device | int | None = None) -> bool:
-    if not torch.cuda.is_available():
-        return False
-    if device is None:
-        idx = torch.cuda.current_device()
-    elif isinstance(device, int):
-        idx = device
-    else:
-        idx = device.index if device.index is not None else torch.cuda.current_device()
-    ok = _DEVICE_SM70.get(idx)
-    if ok is None:
-        from .sm70_build import is_volta_device
-
-        ok = is_volta_device(idx)
-        _DEVICE_SM70[idx] = ok
-    return ok
-
-
-def _is_fused_device_supported(device: torch.device) -> bool:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    ok = _DEVICE_FUSED_OK.get(idx)
-    if ok is None:
-        from .sm70_build import is_volta_sm_at_least
-
-        ok = is_volta_sm_at_least(_MIN_FUSED_SMS, idx)
-        _DEVICE_FUSED_OK[idx] = ok
-    return ok
 
 
 def _get_repack_stage(device: torch.device, nbytes: int) -> torch.Tensor:
@@ -287,63 +166,31 @@ def _free_repack_stage(device: torch.device | None = None) -> None:
 
 
 def _get_fused_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dev, idx = _device_index(device)
-    buf = _FUSED_SCRATCH.get(idx)
-    if buf is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "q4s_ep4_gguf_fused scratch buffer was not pre-allocated before CUDA graph capture; "
-                "call preallocate_ep4_gguf_fused_scratch(device) first."
-            )
-        logits = torch.empty((MAX_FUSED_TOKENS * (_Q4S_E + 1),), dtype=torch.float32, device=dev)
-        act = torch.empty(
-            (MAX_FUSED_TOKENS * _Q4S_TOPK * _Q4S_I + MAX_FUSED_TOKENS * _Q4S_SH_I,),
-            dtype=torch.float16,
-            device=dev,
-        )
-        counters = torch.zeros((2,), dtype=torch.int32, device=dev)
-        buf = (logits, act, counters)
-        _FUSED_SCRATCH[idx] = buf
-    return buf
+    return get_fused_scratch(
+        _FUSED_SCRATCH,
+        device,
+        label="q4s_ep4_gguf_fused",
+        prealloc_hint="preallocate_ep4_gguf_fused_scratch",
+    )
 
 
 def preallocate_ep4_gguf_fused_scratch(device: torch.device | str | int | None = None) -> None:
     dev, idx = _device_index(device)
     _get_fused_scratch(dev)
     if _is_fused_device_supported(dev):
-        ext = load_ep4_gguf_fused_ext()
-        ext.init_q4s_ep4_gguf_fused(idx)
+        load_ep4_gguf_fused_ext().init_q4s_ep4_gguf_fused(idx)
 
 
 def _get_route_scratch(
     device: torch.device, min_slots: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dev, idx = _device_index(device)
-    entry = _ROUTE_SCRATCH.get(idx)
-    if entry is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "q4s_ep4_route scratch buffer was not pre-allocated before CUDA graph capture; "
-                "call preallocate_ep4_route_scratch(device) first."
-            )
-        init_slots = max(min_slots, _prealloc_tokens() * _Q4S_TOPK)
-        entry = {
-            "counts": torch.zeros((_Q4S_E_LOCAL,), dtype=torch.int32, device=dev),
-            "base": torch.empty((_Q4S_E_LOCAL,), dtype=torch.int32, device=dev),
-            "meta": torch.empty((2,), dtype=torch.int32, device=dev),
-            "rank": torch.empty((init_slots,), dtype=torch.int32, device=dev),
-        }
-        _ROUTE_SCRATCH[idx] = entry
-    elif entry["rank"].numel() < min_slots:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                f"q4s_ep4_route rank scratch ({entry['rank'].numel()}) < {min_slots} during "
-                "CUDA graph capture; increase Q4S_EP4_GGUF_PREALLOC_TOKENS."
-            )
-        # Never overwrite/free the persistent graph-captured buffer; return a transient eager buffer.
-        rank = torch.empty((min_slots,), dtype=torch.int32, device=dev)
-        return entry["counts"], entry["base"], entry["meta"], rank
-    return entry["counts"], entry["base"], entry["meta"], entry["rank"]
+    return get_route_scratch(
+        _ROUTE_SCRATCH,
+        device,
+        min_slots,
+        prealloc_tokens=_prealloc_tokens(),
+        env_var="Q4S_EP4_GGUF_PREALLOC_TOKENS",
+    )
 
 
 def preallocate_ep4_route_scratch(
@@ -364,62 +211,22 @@ def _get_prefill_scratch(
     num_slots: int,
     mode: int,
     combine: bool,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
-    dev, idx = _device_index(device)
-    entry = _PREFILL_SCRATCH.get(idx)
-    if entry is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "q4s_ep4_gguf_prefill scratch was not pre-allocated before CUDA graph capture; "
-                "call preallocate_ep4_gguf_prefill_scratch(device) first."
-            )
-        entry = {}
-        _PREFILL_SCRATCH[idx] = entry
-
-    def _ensure(key: str, need: int, dtype: torch.dtype, zero: bool = False) -> torch.Tensor:
-        buf = entry.get(key)
-        if buf is None or buf.numel() < need:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"q4s_ep4_gguf_prefill scratch {key!r} too small "
-                    f"({0 if buf is None else buf.numel()} < {need}) during CUDA graph capture; "
-                    "increase Q4S_EP4_GGUF_PREALLOC_TOKENS."
-                )
-            new_buf = (
-                torch.zeros((need,), dtype=dtype, device=dev)
-                if zero
-                else torch.empty((need,), dtype=dtype, device=dev)
-            )
-            # Only cache on first allocation; never overwrite/free a preallocated CUDA-graph buffer!
-            if buf is None:
-                entry[key] = new_buf
-            return new_buf
-        return buf
-
-    need_wb = (n13 * h) if mode == 5 else 1
-    wb0 = _ensure("w_buf0", need_wb, torch.float16)
-    need_tiles = max((num_slots // 8 + 2 * e_local + 4) * 4, 2048)
-    tile_desc = _ensure("tile_desc", need_tiles, torch.int32)
-    tile_count = _ensure("tile_count", 4, torch.int32)
-    need_inter = (num_slots * inter) if mode != 5 else 1
-    inter_buf = _ensure("inter_buf", need_inter, torch.float16)
-    need_y2 = (num_slots * h) if (mode != 5 and combine) else 1
-    y2_buf = _ensure("y2_buf", need_y2, torch.float16)
-    need_inv = num_slots if combine else 1
-    inv_perm = _ensure("inv_perm", need_inv, torch.int32)
-    need_e = max(e_local, _Q4S_E_LOCAL)
-    counts = _ensure("counts", need_e, torch.int32, zero=True)
-    base = _ensure("base", need_e, torch.int32)
-    return wb0, tile_desc, tile_count, inter_buf, y2_buf, inv_perm, counts, base
+):
+    return get_prefill_scratch(
+        _PREFILL_SCRATCH,
+        device,
+        n13,
+        h,
+        inter,
+        e_local,
+        num_slots,
+        mode,
+        combine,
+        label="q4s_ep4_gguf_prefill",
+        prealloc_hint="preallocate_ep4_gguf_prefill_scratch",
+        env_var="Q4S_EP4_GGUF_PREALLOC_TOKENS",
+        inv_perm_in_mode5=True,
+    )
 
 
 def preallocate_ep4_gguf_prefill_scratch(
@@ -452,13 +259,11 @@ def repack_q8_0_raw_to_split(
     n, row_bytes = int(raw_u8.shape[0]), int(raw_u8.shape[1])
     assert row_bytes % 34 == 0, f"Invalid Q8_0 row_bytes={row_bytes}"
     nblocks = row_bytes // 34
-    k = nblocks * 32
     if out_q is None:
-        out_q = torch.empty((n, k), dtype=torch.int8, device=raw_u8.device)
+        out_q = torch.empty((n, nblocks * 32), dtype=torch.int8, device=raw_u8.device)
     if out_d is None:
         out_d = torch.empty((n, nblocks), dtype=torch.float16, device=raw_u8.device)
-    ext = load_ep4_gguf_fused_ext()
-    ext.repack_q8_0_raw_to_split(raw_u8, out_q, out_d)
+    load_ep4_gguf_fused_ext().repack_q8_0_raw_to_split(raw_u8, out_q, out_d)
     return out_q, out_d
 
 
@@ -473,13 +278,11 @@ def repack_q8_0_raw_to_tiled(
     n, row_bytes = int(raw_u8.shape[0]), int(raw_u8.shape[1])
     assert n % 32 == 0 and row_bytes % 34 == 0, f"Invalid Q8_0 shape ({n}, {row_bytes})"
     nblocks = row_bytes // 34
-    k = nblocks * 32
     if out_q is None:
-        out_q = torch.empty((n, k), dtype=torch.int8, device=raw_u8.device)
+        out_q = torch.empty((n, nblocks * 32), dtype=torch.int8, device=raw_u8.device)
     if out_d is None:
         out_d = torch.empty((n, nblocks), dtype=torch.float16, device=raw_u8.device)
-    ext = load_ep4_gguf_fused_ext()
-    ext.repack_q8_0_raw_to_tiled(raw_u8, out_q, out_d)
+    load_ep4_gguf_fused_ext().repack_q8_0_raw_to_tiled(raw_u8, out_q, out_d)
     return out_q, out_d
 
 
@@ -505,8 +308,7 @@ def repack_q6_k_raw_to_tiled(
         out_sc = torch.empty((n, k // 16), dtype=torch.int8, device=raw_u8.device)
     if out_d is None:
         out_d = torch.empty((n, nsb), dtype=torch.float16, device=raw_u8.device)
-    ext = load_ep4_gguf_fused_ext()
-    ext.repack_q6_k_raw_to_tiled(raw_u8, out_ql, out_qh, out_sc, out_d)
+    load_ep4_gguf_fused_ext().repack_q6_k_raw_to_tiled(raw_u8, out_ql, out_qh, out_sc, out_d)
     return out_ql, out_qh, out_sc, out_d
 
 
@@ -524,8 +326,7 @@ def repack_vq8_split_to_tiled(
         out_q = torch.empty((n, k), dtype=torch.int8, device=q_c.device)
     if out_d is None:
         out_d = torch.empty((n, k // 64), dtype=torch.float16, device=q_c.device)
-    ext = load_ep4_gguf_fused_ext()
-    ext.repack_vq8_split_to_tiled(q_c, d_c, out_q, out_d)
+    load_ep4_gguf_fused_ext().repack_vq8_split_to_tiled(q_c, d_c, out_q, out_d)
     return out_q, out_d
 
 
@@ -541,16 +342,14 @@ def repack_vq6_split_to_tiled(
     q4_c = q4.contiguous()
     q2_c = q2.contiguous()
     dm_c = dm_f16.contiguous()
-    n = int(q4_c.shape[0])
-    k = int(q4_c.shape[1]) * 2
+    n, k = int(q4_c.shape[0]), int(q4_c.shape[1]) * 2
     if out_ql is None:
         out_ql = torch.empty((n, k // 2), dtype=torch.uint8, device=q4_c.device)
     if out_qh is None:
         out_qh = torch.empty((n, k // 4), dtype=torch.uint8, device=q4_c.device)
     if out_dm is None:
         out_dm = torch.empty((n, (k // 64) * 2), dtype=torch.float16, device=q4_c.device)
-    ext = load_ep4_gguf_fused_ext()
-    ext.repack_vq6_split_to_tiled(q4_c, q2_c, dm_c, out_ql, out_qh, out_dm)
+    load_ep4_gguf_fused_ext().repack_vq6_split_to_tiled(q4_c, q2_c, dm_c, out_ql, out_qh, out_dm)
     return out_ql, out_qh, out_dm
 
 
@@ -572,53 +371,16 @@ def select_and_route_ep4_cuda(
     torch.Tensor | None,
 ]:
     """Fused FP32 softmax + top-k + renormalize + zero-sync EP=4 bucket sort (`q4s_ep4_route.cu`)."""
-    ext = load_ep4_route_ext()
-    if logits.dtype != torch.float32:
-        logits = logits.float()
-    logits = logits.contiguous()
-
-    tokens = int(logits.shape[0])
-    e_local = int(expert_hi - expert_lo)
-    s_total = tokens * int(topk)
-    g_cap = min(s_total, e_local) if tokens > 0 else 0
-    dev = logits.device
-
-    ids = torch.empty((tokens, topk), dtype=torch.int32, device=dev)
-    weights = torch.empty((s_total,), dtype=torch.float32, device=dev)
-    src2dst = torch.empty((s_total,), dtype=torch.int32, device=dev)
-    perm = torch.empty((s_total,), dtype=torch.int32, device=dev)
-    gids = torch.empty((max(g_cap, 1),), dtype=torch.int32, device=dev)
-    goff = torch.empty((max(g_cap, 1) + 1,), dtype=torch.int32, device=dev)
-    local_counts = (
-        torch.zeros((e_local,), dtype=torch.int32, device=dev) if return_local_counts else None
-    )
-    if tokens == 0:
-        goff.zero_()
-        return ids, weights, src2dst, perm, gids[:0], goff[:1], local_counts
-
-    need_rank = not (tokens <= 32 and topk == 8)
-    counts, base, meta, rank_buf = _get_route_scratch(dev, s_total if need_rank else 1)
-    pad = is_padding.contiguous() if is_padding is not None else None
-
-    ext.q4s_ep4_select_and_route(
+    return select_and_route_ep4_common(
         logits,
-        pad,
-        ids,
-        weights,
-        src2dst,
-        perm,
-        gids,
-        goff,
-        local_counts,
-        counts,
-        base,
-        meta,
-        rank_buf,
-        int(topk),
-        int(expert_lo),
-        int(expert_hi),
+        expert_lo,
+        expert_hi,
+        topk,
+        is_padding,
+        return_local_counts=return_local_counts,
+        small_m_max=32,
+        get_route_scratch_fn=_get_route_scratch,
     )
-    return ids, weights, src2dst, perm, gids, goff, local_counts
 
 
 def is_ep4_gguf_fused_eligible(
@@ -677,7 +439,7 @@ def ep4_gguf_moe_fused_cuda(
     sh_gt_w: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run 1-launch persistent Volta sm_70 Q4S EP=4 GGUF MoE (+ optional FP16/Q8_0 shared_expert) for `M <= 8`."""
+    """Run 1-launch persistent Volta sm_70 Q4S EP=4 GGUF MoE (+ optional shared_expert) for `M <= 8`."""
     m = int(x.shape[0])
     if out is None:
         out = torch.empty((m, _Q4S_H), dtype=torch.float16, device=x.device)
@@ -757,10 +519,9 @@ def run_gguf_experts_prefill_cuda(
 
     if mode is None:
         cb_min = _cublas_crossover_min_m(w13_type, w2_type)
-        if cb_min > 0 and num_tokens >= cb_min and not torch.cuda.is_current_stream_capturing():
-            exec_mode = 5
-        else:
-            exec_mode = 0
+        exec_mode = (
+            5 if (cb_min > 0 and num_tokens >= cb_min and not torch.cuda.is_current_stream_capturing()) else 0
+        )
     else:
         exec_mode = int(mode)
 
@@ -823,92 +584,10 @@ def run_gguf_experts_prefill_cuda(
 
 
 def _get_gguf_prefill_hot_deps() -> dict[str, Any]:
-    """Lazily resolve vLLM prefill hot-path symbols once (avoids 240+ imports/step across 40 layers)."""
     global _GGUF_PREFILL_HOT_DEPS
-    if _GGUF_PREFILL_HOT_DEPS is not None:
-        return _GGUF_PREFILL_HOT_DEPS
-
-    from vllm.distributed import tensor_model_parallel_all_reduce
-    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
-        HCX_BATCH_M,
-        can_defer_ll_allreduce,
-        hc_prefill_sequence_parallel_active,
-    )
-
-    wait_hc_ag = None
-    pop_pending_gl = None
-    try:
-        from vllm._sm70_flashnext_prefill_ops import (
-            pop_pending_shared_gate_logits as _pop_gl,
-            wait_hc_ag_peers_if_needed as _wait_ag,
-        )
-
-        wait_hc_ag = _wait_ag
-        pop_pending_gl = _pop_gl
-    except Exception:
-        pass
-
-    unquant_cls = None
-    try:
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod as _ulm
-
-        unquant_cls = _ulm
-    except Exception:
-        pass
-
-    cur_rt_res = None
-    try:
-        from vllm.runtime_resources import current_runtime_resources as _crr
-
-        cur_rt_res = _crr
-    except Exception:
-        pass
-
-    skip_padding = False
-    get_fc = None
-    is_fc_avail = None
-    try:
-        import vllm.envs as envs
-        from vllm.forward_context import get_forward_context, is_forward_context_available
-
-        skip_padding = bool(getattr(envs, "VLLM_MOE_SKIP_PADDING", False))
-        get_fc = get_forward_context
-        is_fc_avail = is_forward_context_available
-    except Exception:
-        pass
-
-    _GGUF_PREFILL_HOT_DEPS = {
-        "tp_all_reduce": tensor_model_parallel_all_reduce,
-        "hcx_batch_m": int(HCX_BATCH_M),
-        "can_defer_ll_ar": can_defer_ll_allreduce,
-        "hc_sp_active": hc_prefill_sequence_parallel_active,
-        "wait_hc_ag": wait_hc_ag,
-        "pop_pending_gl": pop_pending_gl,
-        "unquant_cls": unquant_cls,
-        "cur_rt_res": cur_rt_res,
-        "skip_padding": skip_padding,
-        "get_fc": get_fc,
-        "is_fc_avail": is_fc_avail,
-        "chunk_cap": _chunk_cap(),
-    }
+    if _GGUF_PREFILL_HOT_DEPS is None:
+        _GGUF_PREFILL_HOT_DEPS = {**get_ep4_hot_deps(), "chunk_cap": _chunk_cap()}
     return _GGUF_PREFILL_HOT_DEPS
-
-
-def _current_is_padding(deps: dict[str, Any] | None = None) -> torch.Tensor | None:
-    d = _GGUF_PREFILL_HOT_DEPS if deps is None else deps
-    if d is not None:
-        if d["skip_padding"] and d["is_fc_avail"] is not None and d["is_fc_avail"]():
-            return getattr(d["get_fc"](), "is_padding", None)
-        return None
-    try:
-        import vllm.envs as envs
-        from vllm.forward_context import get_forward_context, is_forward_context_available
-
-        if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
-            return getattr(get_forward_context(), "is_padding", None)
-    except Exception:
-        pass
-    return None
 
 
 def _run_q4s_ep4_gguf_chunk(
@@ -988,6 +667,24 @@ def _run_q4s_ep4_gguf_chunk(
     )
 
 
+def _match_split_shared_pair(
+    gu_q: Any, gu_d: Any, dn_q: Any, dn_d: Any, group_size: int
+) -> bool:
+    return (
+        isinstance(gu_q, torch.Tensor)
+        and isinstance(gu_d, torch.Tensor)
+        and isinstance(dn_q, torch.Tensor)
+        and isinstance(dn_d, torch.Tensor)
+        and gu_q.is_cuda
+        and gu_q.dtype == dn_q.dtype == torch.int8
+        and gu_d.dtype == dn_d.dtype == torch.float16
+        and tuple(gu_q.shape) == (2 * _Q4S_SH_I, _Q4S_H)
+        and tuple(gu_d.shape) == (2 * _Q4S_SH_I, _Q4S_H // group_size)
+        and tuple(dn_q.shape) == (_Q4S_H, _Q4S_SH_I)
+        and tuple(dn_d.shape) == (_Q4S_H, _Q4S_SH_I // group_size)
+    )
+
+
 def _extract_fused_shared_weights(
     block: Any,
 ) -> tuple[
@@ -998,7 +695,7 @@ def _extract_fused_shared_weights(
     torch.Tensor | None,
     torch.Tensor,
 ] | None:
-    """Return `(sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w)` if FP16 or Q8_0 fusable."""
+    """Return `(sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w)` if FP16/Q8_0/VQ8 fusable."""
     if not is_ep4_gguf_fuse_shared_enabled():
         return None
     sh = getattr(block, "shared_expert", None)
@@ -1038,68 +735,75 @@ def _extract_fused_shared_weights(
     ):
         return SH_MODE_FP16, gu_w, None, dn_w, None, gt_w
 
-    # Case 2: Split-plane Q8_0 shared_expert (zero-copy from q4sfuse.gguf_dense when active,
-    # or captured before GGUFLinearMethod postprocessing when Q4S_GGUF_DENSE=0).
+    # Case 2: Split-plane Q8_0 shared_expert (from gguf_dense or captured pre-postprocess).
     gu_q = getattr(gu_proj, "_q4s_q8_0_q", None)
     gu_d = getattr(gu_proj, "_q4s_q8_0_d", None)
     dn_q = getattr(dn_proj, "_q4s_q8_0_q", None)
     dn_d = getattr(dn_proj, "_q4s_q8_0_d", None)
     if gu_q is None:
-        gu_q = getattr(block, "_q4s_sh_gu_q", None)
-        gu_d = getattr(block, "_q4s_sh_gu_d", None)
+        gu_q, gu_d = getattr(block, "_q4s_sh_gu_q", None), getattr(block, "_q4s_sh_gu_d", None)
     if dn_q is None:
-        dn_q = getattr(block, "_q4s_sh_dn_q", None)
-        dn_d = getattr(block, "_q4s_sh_dn_d", None)
-    if (
-        isinstance(gu_q, torch.Tensor)
-        and isinstance(gu_d, torch.Tensor)
-        and isinstance(dn_q, torch.Tensor)
-        and isinstance(dn_d, torch.Tensor)
-        and gu_q.is_cuda
-        and gu_q.dtype == dn_q.dtype == torch.int8
-        and gu_d.dtype == dn_d.dtype == torch.float16
-        and tuple(gu_q.shape) == (2 * _Q4S_SH_I, _Q4S_H)
-        and tuple(gu_d.shape) == (2 * _Q4S_SH_I, _Q4S_H // 32)
-        and tuple(dn_q.shape) == (_Q4S_H, _Q4S_SH_I)
-        and tuple(dn_d.shape) == (_Q4S_H, _Q4S_SH_I // 32)
-    ):
+        dn_q, dn_d = getattr(block, "_q4s_sh_dn_q", None), getattr(block, "_q4s_sh_dn_d", None)
+    if _match_split_shared_pair(gu_q, gu_d, dn_q, dn_d, 32):
         return SH_MODE_Q8_0, gu_q, gu_d, dn_q, dn_d, gt_w
 
-    # Case 3: Split-plane VoltaQ68 VQ8 G=64 shared_expert (zero-copy from VoltaQ68LinearMethod).
-    vgu_q = getattr(gu_proj, "vq_q8", None)
-    vgu_d = getattr(gu_proj, "vq_d", None)
-    vdn_q = getattr(dn_proj, "vq_q8", None)
-    vdn_d = getattr(dn_proj, "vq_d", None)
-    if (
-        isinstance(vgu_q, torch.Tensor)
-        and isinstance(vgu_d, torch.Tensor)
-        and isinstance(vdn_q, torch.Tensor)
-        and isinstance(vdn_d, torch.Tensor)
-        and vgu_q.is_cuda
-        and vgu_q.dtype == vdn_q.dtype == torch.int8
-        and vgu_d.dtype == vdn_d.dtype == torch.float16
-        and tuple(vgu_q.shape) == (2 * _Q4S_SH_I, _Q4S_H)
-        and tuple(vgu_d.shape) == (2 * _Q4S_SH_I, _Q4S_H // 64)
-        and tuple(vdn_q.shape) == (_Q4S_H, _Q4S_SH_I)
-        and tuple(vdn_d.shape) == (_Q4S_H, _Q4S_SH_I // 64)
-    ):
+    # Case 3: Split-plane VoltaQ68 VQ8 G=64 shared_expert.
+    vgu_q, vgu_d = getattr(gu_proj, "vq_q8", None), getattr(gu_proj, "vq_d", None)
+    vdn_q, vdn_d = getattr(dn_proj, "vq_q8", None), getattr(dn_proj, "vq_d", None)
+    if _match_split_shared_pair(vgu_q, vgu_d, vdn_q, vdn_d, 64):
         return SH_MODE_VQ8_G64, vgu_q, vgu_d, vdn_q, vdn_d, gt_w
 
     return None
 
 
-def _q4s_ep4_gguf_moe_impl(
-    x: torch.Tensor,
-    gate_weight: torch.Tensor,
-    experts_key: str,
-) -> torch.Tensor:
+def _try_run_fused_gguf_m8(
+    block: Any, x_c: torch.Tensor, is_padding: torch.Tensor | None
+) -> torch.Tensor | None:
+    experts: Q4SEp4GgufExperts = block.experts
+    sh_info = _extract_fused_shared_weights(block)
+    if sh_info is None or not is_ep4_gguf_fused_eligible(
+        x_c,
+        block.gate.weight,
+        experts.w13_qtype,
+        experts.w2_qtype,
+        experts.expert_lo,
+        experts.expert_hi,
+    ):
+        return None
+    sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w = sh_info
+    return ep4_gguf_moe_fused_cuda(
+        x_c,
+        block.gate.weight,
+        experts.w13_qtype,
+        experts.w13_p0,
+        experts.w13_p1,
+        experts.w13_p2,
+        experts.w13_d,
+        experts.w2_qtype,
+        experts.w2_p0,
+        experts.w2_p1,
+        experts.w2_p2,
+        experts.w2_d,
+        experts.expert_lo,
+        experts.expert_hi,
+        is_padding=is_padding,
+        sh_mode=sh_mode,
+        sh_gu_w=sh_gu_w,
+        sh_gu_d=sh_gu_d,
+        sh_dn_w=sh_dn_w,
+        sh_dn_d=sh_dn_d,
+        sh_gt_w=sh_gt_w,
+    )
+
+
+def _q4s_ep4_gguf_moe_impl(x: torch.Tensor, gate_weight: torch.Tensor, experts_key: str) -> torch.Tensor:
     experts = _EP4_GGUF_EXPERTS[experts_key]
     x_c = x if x.is_contiguous() else x.contiguous()
     num_tokens = int(x_c.shape[0])
     if num_tokens == 0:
         return x_c.new_empty(x_c.shape)
 
-    is_padding = _current_is_padding()
+    is_padding = current_is_padding()
     cap = _chunk_cap()
     if num_tokens <= cap:
         return _run_q4s_ep4_gguf_chunk(x_c, gate_weight, experts, is_padding)
@@ -1108,17 +812,11 @@ def _q4s_ep4_gguf_moe_impl(
     for t0 in range(0, num_tokens, cap):
         t1 = min(t0 + cap, num_tokens)
         pad_c = None if is_padding is None else is_padding[t0:t1]
-        out[t0:t1] = _run_q4s_ep4_gguf_chunk(
-            x_c[t0:t1].contiguous(), gate_weight, experts, pad_c
-        )
+        out[t0:t1] = _run_q4s_ep4_gguf_chunk(x_c[t0:t1].contiguous(), gate_weight, experts, pad_c)
     return out
 
 
-def _q4s_ep4_gguf_moe_fake(
-    x: torch.Tensor,
-    gate_weight: torch.Tensor,
-    experts_key: str,
-) -> torch.Tensor:
+def _q4s_ep4_gguf_moe_fake(x: torch.Tensor, gate_weight: torch.Tensor, experts_key: str) -> torch.Tensor:
     del gate_weight, experts_key
     return x.new_empty(x.shape)
 
@@ -1131,71 +829,29 @@ def _q4s_ep4_gguf_partial_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
     if m == 0:
         return x_c.new_empty(x_c.shape)
 
+    is_padding = current_is_padding()
+    fused = _try_run_fused_gguf_m8(block, x_c, is_padding)
+    if fused is not None:
+        return fused
+
     experts: Q4SEp4GgufExperts = block.experts
-    is_padding = _current_is_padding()
-    sh_info = _extract_fused_shared_weights(block)
-    if sh_info is not None and is_ep4_gguf_fused_eligible(
-        x_c,
-        block.gate.weight,
-        experts.w13_qtype,
-        experts.w2_qtype,
-        experts.expert_lo,
-        experts.expert_hi,
-    ):
-        sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w = sh_info
-        return ep4_gguf_moe_fused_cuda(
-            x_c,
-            block.gate.weight,
-            experts.w13_qtype,
-            experts.w13_p0,
-            experts.w13_p1,
-            experts.w13_p2,
-            experts.w13_d,
-            experts.w2_qtype,
-            experts.w2_p0,
-            experts.w2_p1,
-            experts.w2_p2,
-            experts.w2_d,
-            experts.expert_lo,
-            experts.expert_hi,
-            is_padding=is_padding,
-            sh_mode=sh_mode,
-            sh_gu_w=sh_gu_w,
-            sh_gu_d=sh_gu_d,
-            sh_dn_w=sh_dn_w,
-            sh_dn_d=sh_dn_d,
-            sh_gt_w=sh_gt_w,
-        )
-
     cap = _chunk_cap()
-    if m <= cap:
-        sh_out = (
-            block.shared_expert(x_c)
-            if (block.shared_expert is not None and x_c.dtype == torch.float16)
-            else None
-        )
-        return _run_q4s_ep4_gguf_chunk(
-            x_c,
-            block.gate.weight,
-            experts,
-            is_padding,
-            shared_out=sh_out,
-        )
-
-    out = torch.empty_like(x_c)
     sh_full = (
         block.shared_expert(x_c)
         if (block.shared_expert is not None and x_c.dtype == torch.float16)
         else None
     )
+    if m <= cap:
+        return _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding, shared_out=sh_full)
+
     if sh_full is not None and not sh_full.is_contiguous():
         sh_full = sh_full.contiguous()
+    out = torch.empty_like(x_c)
     for t0 in range(0, m, cap):
         t1 = min(t0 + cap, m)
-        xc = x_c[t0:t1]
         pad_c = None if is_padding is None else is_padding[t0:t1]
         _run_q4s_ep4_gguf_chunk(
-            xc,
+            x_c[t0:t1],
             block.gate.weight,
             experts,
             pad_c,
@@ -1210,79 +866,25 @@ def _q4s_ep4_gguf_partial_fake(x: torch.Tensor, block_key: str) -> torch.Tensor:
     return x.new_empty(x.shape)
 
 
-def _q4s_ep4_gguf_moe_block_fused_impl(
-    x: torch.Tensor,
-    block_key: str,
-) -> torch.Tensor:
-    """Dynamo-opaque decode EP4 GGUF MoE + fused FP16/Q8_0 shared_expert partial for LL HCX.
-
-    Contract with 1Cat-vLLM `hyperconnection.py` (matching `sm70_hcx._fused_moe_decode`):
-      - `0 < m <= HCX_BATCH_M` (8), `can_defer_ll_allreduce(m)` (`9..64` with `hc_ll_comm`),
-        or `hc_prefill_sequence_parallel_active()`: return unreduced local partial so HCX /
-        LL `allreduce_combine_norm` fuses the TP4 AllReduce.
-      - Otherwise (notably FULL decode CUDA graphs with `m > 64`, e.g. `m = 96, 128, 256`
-        when `B = 9..16` with `K=7` DFly2-KV): `hyperconnection.py` assumes single-tensor
-        MoE outputs are already reduced, so we MUST run `tensor_model_parallel_all_reduce` here.
-    """
+def _q4s_ep4_gguf_moe_block_fused_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
+    """Dynamo-opaque decode EP4 GGUF MoE + fused FP16/Q8_0/VQ8 shared_expert partial for LL HCX."""
     block = _EP4_GGUF_BLOCKS[block_key]
     x_c = x if x.is_contiguous() else x.contiguous()
     m = int(x_c.shape[0])
     if m == 0:
         return x_c.new_empty(x_c.shape)
 
+    is_padding = current_is_padding()
+    fused = _try_run_fused_gguf_m8(block, x_c, is_padding)
+    if fused is not None:
+        return fused
+
     experts: Q4SEp4GgufExperts = block.experts
-    sh_info = _extract_fused_shared_weights(block)
-    if sh_info is not None and is_ep4_gguf_fused_eligible(
-        x_c,
-        block.gate.weight,
-        experts.w13_qtype,
-        experts.w2_qtype,
-        experts.expert_lo,
-        experts.expert_hi,
-    ):
-        sh_mode, sh_gu_w, sh_gu_d, sh_dn_w, sh_dn_d, sh_gt_w = sh_info
-        return ep4_gguf_moe_fused_cuda(
-            x_c,
-            block.gate.weight,
-            experts.w13_qtype,
-            experts.w13_p0,
-            experts.w13_p1,
-            experts.w13_p2,
-            experts.w13_d,
-            experts.w2_qtype,
-            experts.w2_p0,
-            experts.w2_p1,
-            experts.w2_p2,
-            experts.w2_d,
-            experts.expert_lo,
-            experts.expert_hi,
-            is_padding=_current_is_padding(),
-            sh_mode=sh_mode,
-            sh_gu_w=sh_gu_w,
-            sh_gu_d=sh_gu_d,
-            sh_dn_w=sh_dn_w,
-            sh_dn_d=sh_dn_d,
-            sh_gt_w=sh_gt_w,
-        )
-
-    from vllm.distributed import tensor_model_parallel_all_reduce
-    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
-        HCX_BATCH_M,
-        can_defer_ll_allreduce,
-        hc_prefill_sequence_parallel_active,
-    )
-
     if block.shared_expert is not None and MAX_FUSED_TOKENS < m <= _chunk_cap():
         sh = block.shared_expert(x_c)
         if not sh.is_contiguous():
             sh = sh.contiguous()
-        combined = _run_q4s_ep4_gguf_chunk(
-            x_c,
-            block.gate.weight,
-            experts,
-            _current_is_padding(),
-            shared_out=sh,
-        )
+        combined = _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding, shared_out=sh)
     else:
         routed_partial = experts(x_c, block.gate.weight)
         combined = (
@@ -1290,14 +892,7 @@ def _q4s_ep4_gguf_moe_block_fused_impl(
             if block.shared_expert is not None
             else routed_partial
         )
-
-    if (
-        0 < m <= HCX_BATCH_M
-        or hc_prefill_sequence_parallel_active()
-        or can_defer_ll_allreduce(m)
-    ):
-        return combined
-    return tensor_model_parallel_all_reduce(combined)
+    return maybe_all_reduce_partial(combined, m, _get_gguf_prefill_hot_deps())
 
 
 def _q4s_ep4_gguf_moe_block_fused_fake(x: torch.Tensor, block_key: str) -> torch.Tensor:
@@ -1306,27 +901,38 @@ def _q4s_ep4_gguf_moe_block_fused_fake(x: torch.Tensor, block_key: str) -> torch
 
 
 def _q4s_ep4_gguf_moe_block_pair_impl(
-    x: torch.Tensor,
-    block_key: str,
+    x: torch.Tensor, block_key: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block = _EP4_GGUF_BLOCKS[block_key]
-    routed_partial = block.experts(x, block.gate.weight)
-    shared_partial = block.shared_expert(x)
-    return routed_partial, shared_partial
+    return block.experts(x, block.gate.weight), block.shared_expert(x)
 
 
 def _q4s_ep4_gguf_moe_block_pair_fake(
-    x: torch.Tensor,
-    block_key: str,
+    x: torch.Tensor, block_key: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del block_key
     return torch.empty_like(x), torch.empty_like(x)
 
 
-def _q4s_ep4_gguf_moe_block_prefill_impl(
-    x: torch.Tensor,
-    block_key: str,
-) -> torch.Tensor:
+def _shared_expert_handles_ag(block: Any, shared_mlp: Any, unquant_cls: Any) -> bool:
+    cached_ag = getattr(block, "_q4s_shared_handles_ag", None)
+    if cached_ag is None:
+        gu_proj = getattr(shared_mlp, "gate_up_proj", None)
+        dn_proj = getattr(shared_mlp, "down_proj", None)
+        if getattr(gu_proj, "_q4s_q8_0_ready", False):
+            cached_ag = True
+        elif unquant_cls is not None:
+            cached_ag = (
+                type(getattr(dn_proj, "quant_method", None)) is unquant_cls
+                and type(getattr(gu_proj, "quant_method", None)) is unquant_cls
+            )
+        else:
+            cached_ag = False
+        block._q4s_shared_handles_ag = cached_ag
+    return bool(cached_ag)
+
+
+def _q4s_ep4_gguf_moe_block_prefill_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
     """Dynamo-opaque prefill/general EP4 GGUF MoE + shared_expert partial (with HC RS-IPC)."""
     global _LOGGED_GGUF_RS_IPC
     d = _get_gguf_prefill_hot_deps()
@@ -1339,57 +945,20 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
         return x_c.new_empty(x_c.shape)
 
     wait_hc_ag = d["wait_hc_ag"]
-    pop_pending_gl = d["pop_pending_gl"]
-
-    # 1. Synchronize async HC AllGather peers BEFORE running shared_expert unless shared_expert
-    #    takes an AG-overlap-aware path (FP16 `qwen38_fn_shared_expert_prefill` or our `q4s_q8_0`
-    #    dense engine which overlaps weight dequant and syncs right before reading `x_c`).
-    sh: torch.Tensor | None = None
-    pending_gl: torch.Tensor | None = None
     shared_mlp = block.shared_expert
-    shared_handles_ag = False
-    if shared_mlp is not None and rows > 64:
-        cached_ag = getattr(block, "_q4s_shared_handles_ag", None)
-        if cached_ag is None:
-            gu_proj = getattr(shared_mlp, "gate_up_proj", None)
-            dn_proj = getattr(shared_mlp, "down_proj", None)
-            if getattr(gu_proj, "_q4s_q8_0_ready", False):
-                cached_ag = True
-            elif d["unquant_cls"] is not None:
-                cached_ag = (
-                    type(getattr(dn_proj, "quant_method", None)) is d["unquant_cls"]
-                    and type(getattr(gu_proj, "quant_method", None)) is d["unquant_cls"]
-                )
-            else:
-                cached_ag = False
-            block._q4s_shared_handles_ag = cached_ag
-        shared_handles_ag = bool(cached_ag)
+    shared_handles_ag = (
+        shared_mlp is not None
+        and rows > 64
+        and _shared_expert_handles_ag(block, shared_mlp, d["unquant_cls"])
+    )
     if not shared_handles_ag and wait_hc_ag is not None:
         wait_hc_ag(x_c)
 
-    if shared_mlp is not None:
-        prev_defer = bool(getattr(shared_mlp, "_fn_defer_gate_to_moe", False))
-        shared_mlp._fn_defer_gate_to_moe = True
-        try:
-            sh = shared_mlp(x_c)
-        finally:
-            shared_mlp._fn_defer_gate_to_moe = prev_defer
-        if isinstance(sh, torch.Tensor):
-            if not sh.is_contiguous():
-                sh = sh.contiguous()
-            if pop_pending_gl is not None:
-                down_w = getattr(getattr(shared_mlp, "down_proj", None), "weight", None)
-                if isinstance(down_w, torch.Tensor):
-                    pending_gl = pop_pending_gl(
-                        x_c.device.index or 0, int(down_w.data_ptr())
-                    )
-                    if pending_gl is not None and not pending_gl.is_contiguous():
-                        pending_gl = pending_gl.contiguous()
-
+    sh, pending_gl = run_shared_expert_deferred_gate(shared_mlp, x_c, d["pop_pending_gl"])
     if wait_hc_ag is not None:
         wait_hc_ag(x_c)
 
-    is_padding = _current_is_padding(d)
+    is_padding = current_is_padding(d)
     cap = d["chunk_cap"]
 
     def _run_prefill_chunks(dst: torch.Tensor, padded_end: int, scale_0125: bool) -> None:
@@ -1408,51 +977,30 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
                 out=dst[t0:out_end],
             )
 
-    # 2. Zero-copy direct-to-RS-IPC prestaging when HC sequence-parallel prefill is active!
-    if (
-        rows >= 320
-        and not torch.cuda.is_current_stream_capturing()
-        and getattr(experts, "_hc_prefill_peer_consumer", False)
-        and d["cur_rt_res"] is not None
-    ):
-        if d["hc_sp_active"]():
-            resources = d["cur_rt_res"]()
-            owner = resources.get("hc_prefill_peer") if resources is not None else None
-            if owner is not None and getattr(owner, "p2p_enabled", False):
-                padded_rows = ((rows + 3) // 4) * 4
-                ipc_view = owner.get_next_rs_view(padded_rows)
-                if ipc_view is not None:
-                    _run_prefill_chunks(ipc_view, padded_rows, scale_0125=True)
-                    out = ipc_view[:rows]
-                    owner.mark_rs_prestaged(
-                        int(out.data_ptr()),
-                        0,
-                        True,
-                        int(ipc_view.data_ptr()),
-                        False,
-                    )
-                    if not _LOGGED_GGUF_RS_IPC:
-                        _LOGGED_GGUF_RS_IPC = True
-                        log.info(
-                            "q4sfuse.ep4_moe_gguf: SM70 EP4 GGUF prefill MoE direct-to-RS-IPC "
-                            "(E_local=64, I=512, fused shared+routed*0.125f) enabled."
-                        )
-                    return out
+    # Zero-copy direct-to-RS-IPC prestaging when HC sequence-parallel prefill is active.
+    if not torch.cuda.is_current_stream_capturing():
+        rs_acq = try_acquire_rs_ipc_view(
+            rows, bool(getattr(experts, "_hc_prefill_peer_consumer", False)), d
+        )
+        if rs_acq is not None:
+            owner, ipc_view, padded_rows = rs_acq
+            _run_prefill_chunks(ipc_view, padded_rows, scale_0125=True)
+            out = finalize_rs_ipc_view(owner, ipc_view, rows)
+            if not _LOGGED_GGUF_RS_IPC:
+                _LOGGED_GGUF_RS_IPC = True
+                log.info(
+                    "q4sfuse.ep4_moe_gguf: SM70 EP4 GGUF prefill MoE direct-to-RS-IPC "
+                    "(E_local=64, I=512, fused shared+routed*0.125f) enabled."
+                )
+            return out
 
-    # 3. Standard prefill path with fused combine (+ shared_out).
     if rows <= MAX_FUSED_TOKENS and sh is None:
         combined = _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding)
     else:
         combined = torch.empty((rows, _Q4S_H), dtype=torch.float16, device=x_c.device)
         _run_prefill_chunks(combined, rows, scale_0125=False)
 
-    if (
-        0 < rows <= d["hcx_batch_m"]
-        or d["hc_sp_active"]()
-        or d["can_defer_ll_ar"](rows)
-    ):
-        return combined
-    return d["tp_all_reduce"](combined)
+    return maybe_all_reduce_partial(combined, rows, d)
 
 
 def _q4s_ep4_gguf_moe_block_prefill_fake(x: torch.Tensor, block_key: str) -> torch.Tensor:
@@ -1465,123 +1013,40 @@ def _ensure_custom_op() -> None:
     if _CUSTOM_OP_REGISTERED:
         return
     _CUSTOM_OP_REGISTERED = True
-    try:
-        from vllm.utils.torch_utils import direct_register_custom_op
-
-        if not (hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe")):
-            direct_register_custom_op(
-                op_name="q4s_ep4_gguf_moe",
-                op_func=_q4s_ep4_gguf_moe_impl,
-                fake_impl=_q4s_ep4_gguf_moe_fake,
-            )
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_fused")
-        ):
-            direct_register_custom_op(
-                op_name="q4s_ep4_gguf_moe_block_fused",
-                op_func=_q4s_ep4_gguf_moe_block_fused_impl,
-                fake_impl=_q4s_ep4_gguf_moe_block_fused_fake,
-            )
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_pair")
-        ):
-            direct_register_custom_op(
-                op_name="q4s_ep4_gguf_moe_block_pair",
-                op_func=_q4s_ep4_gguf_moe_block_pair_impl,
-                fake_impl=_q4s_ep4_gguf_moe_block_pair_fake,
-            )
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_prefill")
-        ):
-            direct_register_custom_op(
-                op_name="q4s_ep4_gguf_moe_block_prefill",
-                op_func=_q4s_ep4_gguf_moe_block_prefill_impl,
-                fake_impl=_q4s_ep4_gguf_moe_block_prefill_fake,
-            )
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_partial")
-        ):
-            direct_register_custom_op(
-                op_name="q4s_ep4_gguf_partial",
-                op_func=_q4s_ep4_gguf_partial_impl,
-                fake_impl=_q4s_ep4_gguf_partial_fake,
-            )
-    except Exception:
-        lib = torch.library.Library("vllm", "FRAGMENT")
-        if not (hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe")):
-            lib.define("q4s_ep4_gguf_moe(Tensor x, Tensor gate_weight, str experts_key) -> Tensor")
-            lib.impl("q4s_ep4_gguf_moe", _q4s_ep4_gguf_moe_impl, "CUDA")
-            lib.impl("q4s_ep4_gguf_moe", _q4s_ep4_gguf_moe_fake, "Meta")
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_fused")
-        ):
-            lib.define("q4s_ep4_gguf_moe_block_fused(Tensor x, str block_key) -> Tensor")
-            lib.impl("q4s_ep4_gguf_moe_block_fused", _q4s_ep4_gguf_moe_block_fused_impl, "CUDA")
-            lib.impl("q4s_ep4_gguf_moe_block_fused", _q4s_ep4_gguf_moe_block_fused_fake, "Meta")
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_pair")
-        ):
-            lib.define("q4s_ep4_gguf_moe_block_pair(Tensor x, str block_key) -> (Tensor, Tensor)")
-            lib.impl("q4s_ep4_gguf_moe_block_pair", _q4s_ep4_gguf_moe_block_pair_impl, "CUDA")
-            lib.impl("q4s_ep4_gguf_moe_block_pair", _q4s_ep4_gguf_moe_block_pair_fake, "Meta")
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_moe_block_prefill")
-        ):
-            lib.define("q4s_ep4_gguf_moe_block_prefill(Tensor x, str block_key) -> Tensor")
-            lib.impl(
-                "q4s_ep4_gguf_moe_block_prefill", _q4s_ep4_gguf_moe_block_prefill_impl, "CUDA"
-            )
-            lib.impl(
-                "q4s_ep4_gguf_moe_block_prefill", _q4s_ep4_gguf_moe_block_prefill_fake, "Meta"
-            )
-        if not (
-            hasattr(torch.ops, "vllm")
-            and hasattr(torch.ops.vllm, "q4s_ep4_gguf_partial")
-        ):
-            lib.define("q4s_ep4_gguf_partial(Tensor x, str block_key) -> Tensor")
-            lib.impl("q4s_ep4_gguf_partial", _q4s_ep4_gguf_partial_impl, "CUDA")
-            lib.impl("q4s_ep4_gguf_partial", _q4s_ep4_gguf_partial_fake, "Meta")
-
-
-class _Ep4RunnerStub:
-    """Minimal runner shim so 1Cat-vLLM v1.6.0 `enable_sm70_ll_partial_hc` wires all HC4 modules."""
-
-    def __init__(self) -> None:
-        self.output_transform: Any = None
-        self._fused_output_is_reduced: bool = False
-
-
-try:
-    from vllm.model_executor.layers.quantization.base_config import (
-        QuantizeMethodBase as _QuantizeMethodBase,
+    register_vllm_custom_ops(
+        [
+            (
+                "q4s_ep4_gguf_moe",
+                "q4s_ep4_gguf_moe(Tensor x, Tensor gate_weight, str experts_key) -> Tensor",
+                _q4s_ep4_gguf_moe_impl,
+                _q4s_ep4_gguf_moe_fake,
+            ),
+            (
+                "q4s_ep4_gguf_moe_block_fused",
+                "q4s_ep4_gguf_moe_block_fused(Tensor x, str block_key) -> Tensor",
+                _q4s_ep4_gguf_moe_block_fused_impl,
+                _q4s_ep4_gguf_moe_block_fused_fake,
+            ),
+            (
+                "q4s_ep4_gguf_moe_block_pair",
+                "q4s_ep4_gguf_moe_block_pair(Tensor x, str block_key) -> (Tensor, Tensor)",
+                _q4s_ep4_gguf_moe_block_pair_impl,
+                _q4s_ep4_gguf_moe_block_pair_fake,
+            ),
+            (
+                "q4s_ep4_gguf_moe_block_prefill",
+                "q4s_ep4_gguf_moe_block_prefill(Tensor x, str block_key) -> Tensor",
+                _q4s_ep4_gguf_moe_block_prefill_impl,
+                _q4s_ep4_gguf_moe_block_prefill_fake,
+            ),
+            (
+                "q4s_ep4_gguf_partial",
+                "q4s_ep4_gguf_partial(Tensor x, str block_key) -> Tensor",
+                _q4s_ep4_gguf_partial_impl,
+                _q4s_ep4_gguf_partial_fake,
+            ),
+        ]
     )
-except Exception:
-
-    class _QuantizeMethodBase:  # type: ignore[no-redef]
-        uses_meta_device: bool = False
-
-
-class _Q4SEp4GgufQuantMethod(_QuantizeMethodBase):
-    """Bridges Q4SEp4GgufExperts into vLLM's `process_weights_after_loading` lifecycle."""
-
-    uses_meta_device: bool = False
-
-    def create_weights(self, layer: nn.Module, *weight_args: Any, **extra_weight_attrs: Any) -> None:
-        return
-
-    def apply(self, layer: nn.Module, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return layer(*args, **kwargs)
-
-    def process_weights_after_loading(self, layer: nn.Module) -> None:
-        if isinstance(layer, Q4SEp4GgufExperts):
-            layer.process_weights_after_loading()
 
 
 # ---------------------------------------------------------------------------
@@ -1590,18 +1055,7 @@ class _Q4SEp4GgufQuantMethod(_QuantizeMethodBase):
 
 
 class Q4SEp4GgufExperts(nn.Module):
-    """EP=4 GGUF (`Q8_0` type=8 & `Q6_K` type=14) routed experts on Volta sm_70.
-
-    Holds `E_local = 64` full-width (`I = 512`) experts per TP rank (`[ep_rank*64 .. +64)`) in
-    16-byte-aligned split-plane GPU storage (0 extra bytes vs raw GGUF):
-      - Q8_0: `p0 = q [64, N, K] i8`, `d [64, N, K/32] f16`
-      - Q6_K: `p0 = ql [64, N, K/2] u8`, `p1 = qh [64, N, K/4] u8`,
-              `p2 = sc [64, N, K/16] i8`, `d [64, N, K/256] f16`
-
-    Dynamically detects `w13_qtype` and `w2_qtype` during `load_weights`, skips non-local experts
-    with zero disk page fault, and repacks each local expert directly on GPU via a transient
-    `< 4 MiB` staging buffer.
-    """
+    """EP=4 GGUF (`Q8_0`/`Q6_K`) & VoltaQ68 (`VQ8`/`VQ6`) routed experts on Volta sm_70."""
 
     def __init__(
         self,
@@ -1638,17 +1092,12 @@ class Q4SEp4GgufExperts(nn.Module):
         self.expert_hi = self.expert_lo + self.num_experts
         self.layer_name = prefix
 
-        if device is not None:
-            self._target_device = torch.device(device)
-        else:
-            # Capture the active torch device context (set by `with target_device:` in GGUFModelLoader).
-            self._target_device = torch.empty(0).device
+        self._target_device = torch.device(device) if device is not None else torch.empty(0).device
 
-        # Compatibility attributes inspected by Qwen4ExpModel / enable_sm70_ll_partial_hc.
         self.is_internal_router = False
-        self.runner = _Ep4RunnerStub()
+        self.runner = Ep4RunnerStub()
         self.expert_mapping: list[tuple[str, str, int, str]] = []
-        self.quant_method = _Q4SEp4GgufQuantMethod()
+        self.quant_method = Ep4QuantMethod(Q4SEp4GgufExperts)
         self._hc_prefill_peer_consumer = True
 
         self.w13_qtype: int = 0
@@ -1656,7 +1105,6 @@ class Q4SEp4GgufExperts(nn.Module):
         self._proj_types: dict[str, int] = {}
         self._vq_pending: dict[str, dict[str, torch.Tensor]] = {}
 
-        # Split-plane parameters allocated lazily once qweight_type is observed (zero wasted VRAM).
         self.w13_p0: nn.Parameter | None = None
         self.w13_p1: nn.Parameter | None = None
         self.w13_p2: nn.Parameter | None = None
@@ -1674,125 +1122,55 @@ class Q4SEp4GgufExperts(nn.Module):
     def update_expert_map(self) -> None:
         return
 
-    def _alloc_w13_planes(self, qtype: int) -> None:
-        if self.w13_p0 is not None:
-            if self.w13_qtype != qtype:
+    def _alloc_planes(self, which: str, qtype: int) -> None:
+        p0_attr = f"{which}_p0"
+        qtype_attr = f"{which}_qtype"
+        if getattr(self, p0_attr) is not None:
+            cur_qt = getattr(self, qtype_attr)
+            if cur_qt != qtype:
                 raise ValueError(
-                    f"Q4SEp4GgufExperts ({self.layer_name}): mixed gate/up qtypes "
-                    f"{self.w13_qtype} vs {qtype} are not supported"
+                    f"Q4SEp4GgufExperts ({self.layer_name}): mixed {which} qtypes "
+                    f"{cur_qt} vs {qtype}"
                 )
             return
         if qtype not in _SUPPORTED_QTYPES:
-            raise ValueError(f"Q4SEp4GgufExperts ({self.layer_name}): unsupported w13 qtype {qtype}")
-        self.w13_qtype = qtype
+            raise ValueError(
+                f"Q4SEp4GgufExperts ({self.layer_name}): unsupported {which} qtype {qtype}"
+            )
+        setattr(self, qtype_attr, qtype)
         dev = self._target_device
-        e_loc, n13, h = self.num_experts, 2 * self.intermediate_size, self.hidden_size
-        if qtype == QTYPE_Q8_0:
-            self.w13_p0 = nn.Parameter(
-                torch.empty((e_loc, n13, h), dtype=torch.int8, device=dev), requires_grad=False
-            )
-            self.w13_d = nn.Parameter(
-                torch.empty((e_loc, n13, h // 32), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
-        elif qtype == QTYPE_VQ8_G64:
-            self.w13_p0 = nn.Parameter(
-                torch.empty((e_loc, n13, h), dtype=torch.int8, device=dev), requires_grad=False
-            )
-            self.w13_d = nn.Parameter(
-                torch.empty((e_loc, n13, h // 64), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
-        elif qtype == QTYPE_VQ6_G64:
-            self.w13_p0 = nn.Parameter(
-                torch.empty((e_loc, n13, h // 2), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w13_p1 = nn.Parameter(
-                torch.empty((e_loc, n13, h // 4), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w13_d = nn.Parameter(
-                torch.empty((e_loc, n13, (h // 64) * 2), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
+        e_loc = self.num_experts
+        if which == "w13":
+            n_out, k_in = 2 * self.intermediate_size, self.hidden_size
         else:
-            self.w13_p0 = nn.Parameter(
-                torch.empty((e_loc, n13, h // 2), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w13_p1 = nn.Parameter(
-                torch.empty((e_loc, n13, h // 4), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w13_p2 = nn.Parameter(
-                torch.empty((e_loc, n13, h // 16), dtype=torch.int8, device=dev),
-                requires_grad=False,
-            )
-            self.w13_d = nn.Parameter(
-                torch.empty((e_loc, n13, h // 256), dtype=torch.float16, device=dev),
-                requires_grad=False,
+            n_out, k_in = self.hidden_size, self.intermediate_size
+
+        def _mk(cols: int, dtype: torch.dtype) -> nn.Parameter:
+            return nn.Parameter(
+                torch.empty((e_loc, n_out, cols), dtype=dtype, device=dev), requires_grad=False
             )
 
-    def _alloc_w2_planes(self, qtype: int) -> None:
-        if self.w2_p0 is not None:
-            if self.w2_qtype != qtype:
-                raise ValueError(
-                    f"Q4SEp4GgufExperts ({self.layer_name}): mixed w2 qtypes "
-                    f"{self.w2_qtype} vs {qtype}"
-                )
-            return
-        if qtype not in _SUPPORTED_QTYPES:
-            raise ValueError(f"Q4SEp4GgufExperts ({self.layer_name}): unsupported w2 qtype {qtype}")
-        self.w2_qtype = qtype
-        dev = self._target_device
-        e_loc, h, inter = self.num_experts, self.hidden_size, self.intermediate_size
         if qtype == QTYPE_Q8_0:
-            self.w2_p0 = nn.Parameter(
-                torch.empty((e_loc, h, inter), dtype=torch.int8, device=dev), requires_grad=False
-            )
-            self.w2_d = nn.Parameter(
-                torch.empty((e_loc, h, inter // 32), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
+            setattr(self, f"{which}_p0", _mk(k_in, torch.int8))
+            setattr(self, f"{which}_d", _mk(k_in // 32, torch.float16))
         elif qtype == QTYPE_VQ8_G64:
-            self.w2_p0 = nn.Parameter(
-                torch.empty((e_loc, h, inter), dtype=torch.int8, device=dev), requires_grad=False
-            )
-            self.w2_d = nn.Parameter(
-                torch.empty((e_loc, h, inter // 64), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
+            setattr(self, f"{which}_p0", _mk(k_in, torch.int8))
+            setattr(self, f"{which}_d", _mk(k_in // 64, torch.float16))
         elif qtype == QTYPE_VQ6_G64:
-            self.w2_p0 = nn.Parameter(
-                torch.empty((e_loc, h, inter // 2), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w2_p1 = nn.Parameter(
-                torch.empty((e_loc, h, inter // 4), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w2_d = nn.Parameter(
-                torch.empty((e_loc, h, (inter // 64) * 2), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
+            setattr(self, f"{which}_p0", _mk(k_in // 2, torch.uint8))
+            setattr(self, f"{which}_p1", _mk(k_in // 4, torch.uint8))
+            setattr(self, f"{which}_d", _mk((k_in // 64) * 2, torch.float16))
         else:
-            self.w2_p0 = nn.Parameter(
-                torch.empty((e_loc, h, inter // 2), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w2_p1 = nn.Parameter(
-                torch.empty((e_loc, h, inter // 4), dtype=torch.uint8, device=dev),
-                requires_grad=False,
-            )
-            self.w2_p2 = nn.Parameter(
-                torch.empty((e_loc, h, inter // 16), dtype=torch.int8, device=dev),
-                requires_grad=False,
-            )
-            self.w2_d = nn.Parameter(
-                torch.empty((e_loc, h, inter // 256), dtype=torch.float16, device=dev),
-                requires_grad=False,
-            )
+            setattr(self, f"{which}_p0", _mk(k_in // 2, torch.uint8))
+            setattr(self, f"{which}_p1", _mk(k_in // 4, torch.uint8))
+            setattr(self, f"{which}_p2", _mk(k_in // 16, torch.int8))
+            setattr(self, f"{which}_d", _mk(k_in // 256, torch.float16))
+
+    def _alloc_w13_planes(self, qtype: int) -> None:
+        self._alloc_planes("w13", qtype)
+
+    def _alloc_w2_planes(self, qtype: int) -> None:
+        self._alloc_planes("w2", qtype)
 
     def _infer_qtype_from_shape(self, row_bytes: int, k_dim: int) -> int:
         if row_bytes == (k_dim // 32) * 34:
@@ -1820,112 +1198,72 @@ class Q4SEp4GgufExperts(nn.Module):
         raw_tensor: torch.Tensor,
         qtype: int,
     ) -> set[str]:
-        inter = self.intermediate_size
         raw_gpu = self._stage_to_gpu(raw_tensor)
-        if proj in ("gate_proj", "w1", "up_proj", "w3"):
-            self._alloc_w13_planes(qtype)
-            r0, r1 = (0, inter) if proj in ("gate_proj", "w1") else (inter, 2 * inter)
-            assert self.w13_p0 is not None and self.w13_d is not None
-            if qtype == QTYPE_Q8_0:
-                repack_q8_0_raw_to_tiled(
-                    raw_gpu, self.w13_p0.data[le, r0:r1], self.w13_d.data[le, r0:r1]
-                )
-                return {"w13_p0", "w13_d"}
-            assert self.w13_p1 is not None and self.w13_p2 is not None
-            repack_q6_k_raw_to_tiled(
-                raw_gpu,
-                self.w13_p0.data[le, r0:r1],
-                self.w13_p1.data[le, r0:r1],
-                self.w13_p2.data[le, r0:r1],
-                self.w13_d.data[le, r0:r1],
-            )
-            return {"w13_p0", "w13_p1", "w13_p2", "w13_d"}
+        is_w13 = proj in ("gate_proj", "w1", "up_proj", "w3")
+        which = "w13" if is_w13 else "w2"
+        self._alloc_planes(which, qtype)
+        p0 = getattr(self, f"{which}_p0")
+        p1 = getattr(self, f"{which}_p1")
+        p2 = getattr(self, f"{which}_p2")
+        d = getattr(self, f"{which}_d")
+        assert p0 is not None and d is not None
 
-        self._alloc_w2_planes(qtype)
-        assert self.w2_p0 is not None and self.w2_d is not None
+        if is_w13:
+            inter = self.intermediate_size
+            sl = slice(0, inter) if proj in ("gate_proj", "w1") else slice(inter, 2 * inter)
+            idx = (le, sl)
+        else:
+            idx = le
+
         if qtype == QTYPE_Q8_0:
-            repack_q8_0_raw_to_tiled(raw_gpu, self.w2_p0.data[le], self.w2_d.data[le])
-            return {"w2_p0", "w2_d"}
-        assert self.w2_p1 is not None and self.w2_p2 is not None
-        repack_q6_k_raw_to_tiled(
-            raw_gpu,
-            self.w2_p0.data[le],
-            self.w2_p1.data[le],
-            self.w2_p2.data[le],
-            self.w2_d.data[le],
-        )
-        return {"w2_p0", "w2_p1", "w2_p2", "w2_d"}
+            repack_q8_0_raw_to_tiled(raw_gpu, p0.data[idx], d.data[idx])
+            return {f"{which}_p0", f"{which}_d"}
+        assert p1 is not None and p2 is not None
+        repack_q6_k_raw_to_tiled(raw_gpu, p0.data[idx], p1.data[idx], p2.data[idx], d.data[idx])
+        return {f"{which}_p0", f"{which}_p1", f"{which}_p2", f"{which}_d"}
 
     def _maybe_flush_vq_proj(self, proj: str) -> set[str]:
         bucket = self._vq_pending.get(proj)
         if not bucket:
             return set()
-        is_w13 = proj == "gate_up_proj"
+        which = "w13" if proj == "gate_up_proj" else "w2"
         dev = self._target_device
         if "vq_q8" in bucket and "vq_d" in bucket:
-            q_cpu = bucket.pop("vq_q8")
-            d_cpu = bucket.pop("vq_d")
+            q_cpu, d_cpu = bucket.pop("vq_q8"), bucket.pop("vq_d")
             self._vq_pending.pop(proj, None)
-            if is_w13:
-                self._alloc_w13_planes(QTYPE_VQ8_G64)
-                assert self.w13_p0 is not None and self.w13_d is not None
-                for le in range(self.num_experts):
-                    repack_vq8_split_to_tiled(
-                        q_cpu[le].to(device=dev, non_blocking=False),
-                        d_cpu[le].to(device=dev, non_blocking=False),
-                        self.w13_p0.data[le],
-                        self.w13_d.data[le],
-                    )
-                return {"w13_p0", "w13_d"}
-            self._alloc_w2_planes(QTYPE_VQ8_G64)
-            assert self.w2_p0 is not None and self.w2_d is not None
+            self._alloc_planes(which, QTYPE_VQ8_G64)
+            p0, d = getattr(self, f"{which}_p0"), getattr(self, f"{which}_d")
+            assert p0 is not None and d is not None
             for le in range(self.num_experts):
                 repack_vq8_split_to_tiled(
                     q_cpu[le].to(device=dev, non_blocking=False),
                     d_cpu[le].to(device=dev, non_blocking=False),
-                    self.w2_p0.data[le],
-                    self.w2_d.data[le],
+                    p0.data[le],
+                    d.data[le],
                 )
-            return {"w2_p0", "w2_d"}
+            return {f"{which}_p0", f"{which}_d"}
         if "vq_q4" in bucket and "vq_q2" in bucket and "vq_dm" in bucket:
-            q4_cpu = bucket.pop("vq_q4")
-            q2_cpu = bucket.pop("vq_q2")
-            dm_cpu = bucket.pop("vq_dm")
+            q4_cpu, q2_cpu, dm_cpu = bucket.pop("vq_q4"), bucket.pop("vq_q2"), bucket.pop("vq_dm")
             self._vq_pending.pop(proj, None)
-            if is_w13:
-                self._alloc_w13_planes(QTYPE_VQ6_G64)
-                assert self.w13_p0 is not None and self.w13_p1 is not None and self.w13_d is not None
-                for le in range(self.num_experts):
-                    repack_vq6_split_to_tiled(
-                        q4_cpu[le].to(device=dev, non_blocking=False),
-                        q2_cpu[le].to(device=dev, non_blocking=False),
-                        dm_cpu[le].to(device=dev, non_blocking=False),
-                        self.w13_p0.data[le],
-                        self.w13_p1.data[le],
-                        self.w13_d.data[le],
-                    )
-                return {"w13_p0", "w13_p1", "w13_d"}
-            self._alloc_w2_planes(QTYPE_VQ6_G64)
-            assert self.w2_p0 is not None and self.w2_p1 is not None and self.w2_d is not None
+            self._alloc_planes(which, QTYPE_VQ6_G64)
+            p0 = getattr(self, f"{which}_p0")
+            p1 = getattr(self, f"{which}_p1")
+            d = getattr(self, f"{which}_d")
+            assert p0 is not None and p1 is not None and d is not None
             for le in range(self.num_experts):
                 repack_vq6_split_to_tiled(
                     q4_cpu[le].to(device=dev, non_blocking=False),
                     q2_cpu[le].to(device=dev, non_blocking=False),
                     dm_cpu[le].to(device=dev, non_blocking=False),
-                    self.w2_p0.data[le],
-                    self.w2_p1.data[le],
-                    self.w2_d.data[le],
+                    p0.data[le],
+                    p1.data[le],
+                    d.data[le],
                 )
-            return {"w2_p0", "w2_p1", "w2_d"}
+            return {f"{which}_p0", f"{which}_p1", f"{which}_d"}
         return set()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Consume all GGUF or VoltaQ68 checkpoint tensors under `...mlp.experts.*` from `AutoWeightsLoader`.
-
-        Skips non-local experts `e not in [expert_lo, expert_hi)` without reading their mmap
-        pages, detects `qweight_type` dynamically (`8` = Q8_0, `14` = Q6_K, `106` = VQ6_G64,
-        `108` = VQ8_G64), and repacks each local expert directly on GPU into split-plane storage.
-        """
+        """Consume GGUF or VoltaQ68 tensors under `...mlp.experts.*`, skipping non-local experts."""
         loaded: set[str] = set()
         lo, hi = self.expert_lo, self.expert_hi
 
@@ -1933,22 +1271,17 @@ class Q4SEp4GgufExperts(nn.Module):
             parts = weight_name.split(".")
             if len(parts) == 2 and parts[0] in ("gate_up_proj", "down_proj") and parts[1].startswith("vq_"):
                 proj, suffix = parts[0], parts[1]
-                # Slice ONLY local EP4 experts [lo:hi] before staging/repacking.
-                local_slice = tensor[lo:hi].contiguous()
-                self._vq_pending.setdefault(proj, {})[suffix] = local_slice
+                self._vq_pending.setdefault(proj, {})[suffix] = tensor[lo:hi].contiguous()
                 loaded.update(self._maybe_flush_vq_proj(proj))
                 continue
             if len(parts) == 3 and parts[0].isdigit():
                 e = int(parts[0])
                 proj, suffix = parts[1], parts[2]
                 if suffix == "qweight_type":
-                    # Record type from any expert (e.g. expert 0 in whole-bank or local experts),
-                    # tiny scalar tensor with zero mmap cost.
                     if proj not in self._proj_types:
                         self._proj_types[proj] = int(tensor.reshape(()).item())
                     continue
                 if not (lo <= e < hi):
-                    # Critical: do NOT touch `tensor` for non-local experts (zero disk page fault).
                     continue
                 if suffix != "qweight":
                     raise ValueError(
@@ -1966,8 +1299,7 @@ class Q4SEp4GgufExperts(nn.Module):
                 if qtype is None:
                     qtype = self._infer_qtype_from_shape(int(tensor.shape[1]), k_dim)
                     self._proj_types[proj] = qtype
-                le = e - lo
-                loaded.update(self._repack_expert_slice(proj, le, tensor, qtype))
+                loaded.update(self._repack_expert_slice(proj, e - lo, tensor, qtype))
             else:
                 raise ValueError(
                     f"Q4SEp4GgufExperts ({self.layer_name}): unexpected weight key {weight_name!r}"
@@ -1981,17 +1313,11 @@ class Q4SEp4GgufExperts(nn.Module):
             return
         self._postprocessed = True
 
-        # Dummy-loader safety: if load_weights wasn't run, allocate finite Q8_0 defaults.
-        if self.w13_p0 is None:
-            self._alloc_w13_planes(QTYPE_Q8_0)
-            assert self.w13_p0 is not None and self.w13_d is not None
-            self.w13_p0.data.zero_()
-            self.w13_d.data.fill_(1e-3)
-        if self.w2_p0 is None:
-            self._alloc_w2_planes(QTYPE_Q8_0)
-            assert self.w2_p0 is not None and self.w2_d is not None
-            self.w2_p0.data.zero_()
-            self.w2_d.data.fill_(1e-3)
+        for which in ("w13", "w2"):
+            if getattr(self, f"{which}_p0") is None:
+                self._alloc_planes(which, QTYPE_Q8_0)
+                getattr(self, f"{which}_p0").data.zero_()
+                getattr(self, f"{which}_d").data.fill_(1e-3)
 
         dev = self.w13_d.device
         _free_repack_stage(dev)
@@ -2012,11 +1338,7 @@ class Q4SEp4GgufExperts(nn.Module):
                 preallocate_ep4_gguf_fused_scratch(dev)
 
     def forward(self, hidden_states: torch.Tensor, gate_weight: torch.Tensor) -> torch.Tensor:
-        return torch.ops.vllm.q4s_ep4_gguf_moe(
-            hidden_states,
-            gate_weight,
-            self._experts_key,
-        )
+        return torch.ops.vllm.q4s_ep4_gguf_moe(hidden_states, gate_weight, self._experts_key)
 
 
 # ---------------------------------------------------------------------------
@@ -2038,26 +1360,27 @@ def _capture_shared_q8_0(block: Any, proj: nn.Module, is_gate_up: bool) -> None:
             if not types or any(t != QTYPE_Q8_0 for t in types):
                 return
             dev = qweight.device
-            parts = [dc[qweight.shard_id_map[i]].to(device=dev) for i in shard_ids]
-            raw = torch.cat(parts, dim=0).contiguous()
+            raw = torch.cat(
+                [dc[qweight.shard_id_map[i]].to(device=dev) for i in shard_ids], dim=0
+            ).contiguous()
         else:
             if int(getattr(qweight_type, "weight_type", -1)) != QTYPE_Q8_0:
                 return
             raw = qweight.data.contiguous()
         if not (raw.is_cuda and raw.dtype == torch.uint8 and raw.ndim == 2):
             return
+        expected = (
+            (2 * _Q4S_SH_I, (_Q4S_H // 32) * 34)
+            if is_gate_up
+            else (_Q4S_H, (_Q4S_SH_I // 32) * 34)
+        )
+        if tuple(raw.shape) != expected:
+            return
+        q, d = repack_q8_0_raw_to_split(raw)
         if is_gate_up:
-            if tuple(raw.shape) != (2 * _Q4S_SH_I, (_Q4S_H // 32) * 34):
-                return
-            gu_q, gu_d = repack_q8_0_raw_to_split(raw)
-            block._q4s_sh_gu_q = gu_q
-            block._q4s_sh_gu_d = gu_d
+            block._q4s_sh_gu_q, block._q4s_sh_gu_d = q, d
         else:
-            if tuple(raw.shape) != (_Q4S_H, (_Q4S_SH_I // 32) * 34):
-                return
-            dn_q, dn_d = repack_q8_0_raw_to_split(raw)
-            block._q4s_sh_dn_q = dn_q
-            block._q4s_sh_dn_d = dn_d
+            block._q4s_sh_dn_q, block._q4s_sh_dn_d = q, d
     except Exception as exc:
         log.debug("q4sfuse.ep4_moe_gguf: Q8_0 shared_expert capture skipped (%s)", exc)
 
@@ -2071,8 +1394,6 @@ def _attach_shared_q8_capture_hook(block: Any, proj: nn.Module | None, is_gate_u
     orig_proc = qm.process_weights_after_loading
 
     def _wrapped_proc(layer: nn.Module) -> Any:
-        # When q4sfuse.gguf_dense is active, orig_proc will populate layer._q4s_q8_0_{q,d}
-        # directly, which _extract_fused_shared_weights zero-copy shares (0 duplicate VRAM).
         try:
             from . import gguf_dense as _gd
 
@@ -2100,56 +1421,9 @@ def _is_gguf_quant_config(quant_config: Any) -> bool:
 
 
 def _should_activate_q4s_ep4_gguf(vllm_config: Any, prefix: str) -> bool:
-    if not is_ep4_gguf_enabled():
+    if not should_activate_q4s_ep4_common(vllm_config, prefix, enabled=is_ep4_gguf_enabled()):
         return False
-    if prefix.startswith("mtp.") or ".mtp." in prefix:
-        return False
-
-    try:
-        from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.distributed import get_tensor_model_parallel_world_size
-
-        if rocm_aiter_ops.is_fusion_moe_shared_experts_enabled():
-            return False
-        tp_size = get_tensor_model_parallel_world_size()
-    except Exception:
-        return False
-
-    if tp_size != _Q4S_TP:
-        return False
-    if not _is_sm70_device():
-        return False
-
-    model_config = getattr(vllm_config, "model_config", None)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    quant_config = getattr(vllm_config, "quant_config", None)
-    config = getattr(model_config, "hf_text_config", None)
-    if config is None or parallel_config is None:
-        return False
-
-    if getattr(parallel_config, "enable_expert_parallel", False):
-        return False
-    if getattr(model_config, "dtype", None) != torch.float16:
-        return False
-    if getattr(parallel_config, "use_sequence_parallel_moe", False):
-        return False
-    if getattr(parallel_config, "enable_eplb", False):
-        return False
-    eplb_cfg = getattr(parallel_config, "eplb_config", None)
-    if int(getattr(eplb_cfg, "num_redundant_experts", 0) or 0) != 0:
-        return False
-
-    if not (
-        int(getattr(config, "num_experts", 0) or 0) == _Q4S_E
-        and int(getattr(config, "num_experts_per_tok", 0) or 0) == _Q4S_TOPK
-        and int(getattr(config, "hidden_size", 0) or 0) == _Q4S_H
-        and int(getattr(config, "moe_intermediate_size", 0) or 0) == _Q4S_I
-        and str(getattr(config, "hidden_act", "silu") or "silu").lower() == "silu"
-        and getattr(config, "norm_topk_prob", None) is not False
-    ):
-        return False
-
-    return _is_gguf_quant_config(quant_config)
+    return _is_gguf_quant_config(getattr(vllm_config, "quant_config", None))
 
 
 def install() -> None:
@@ -2159,36 +1433,20 @@ def install() -> None:
         return
     _INSTALLED = True
 
-    try:
-        from vllm.distributed import (
-            get_ep_group,
-            get_tensor_model_parallel_rank,
-            get_tensor_model_parallel_world_size,
-            tensor_model_parallel_all_reduce,
-        )
-        from vllm.model_executor.layers.linear import ReplicatedLinear
-        try:
-            from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
-        except ImportError:
-            from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
-        from vllm.model_executor.models.utils import extract_layer_index
-        from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpSparseMoeBlock
-    except Exception as exc:
-        log.debug("q4sfuse.ep4_moe_gguf: vllm Qwen4ExpSparseMoeBlock unavailable (%s)", exc)
+    syms = import_ep4_block_vllm_syms()
+    if syms is None:
+        log.debug("q4sfuse.ep4_moe_gguf: vllm Qwen4ExpSparseMoeBlock unavailable")
         return
-    try:
-        from vllm.config.execution_policy import layer_policy
-    except ImportError:
-        layer_policy = None  # type: ignore[assignment]
 
+    Qwen4ExpSparseMoeBlock = syms["Qwen4ExpSparseMoeBlock"]
     if getattr(Qwen4ExpSparseMoeBlock.__init__, "_q4s_ep4_gguf_wrapped", False):
         return
 
     _ensure_custom_op()
-
     orig_init = Qwen4ExpSparseMoeBlock.__init__
     orig_forward = Qwen4ExpSparseMoeBlock.forward
     orig_forward_partials = getattr(Qwen4ExpSparseMoeBlock, "forward_partials", None)
+    tp_all_reduce = syms["tp_all_reduce"]
     activated_layers = [0]
 
     def _wrapped_init(
@@ -2200,80 +1458,19 @@ def install() -> None:
         if not _should_activate_q4s_ep4_gguf(vllm_config, prefix):
             self._q4s_ep4_gguf_active = False
             try:
-                orig_init(
-                    self,
-                    vllm_config=vllm_config,
-                    prefix=prefix,
-                    reduce_results=reduce_results,
-                )
+                orig_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
             except TypeError:
                 orig_init(self, vllm_config=vllm_config, prefix=prefix)
             return
 
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_text_config
-        quant_config = vllm_config.quant_config
-
-        self.layer_idx = extract_layer_index(prefix)
-        self.tp_size = get_tensor_model_parallel_world_size()
-        self.ep_group = get_ep_group().device_group
-        self.ep_rank = get_ep_group().rank_in_group
-        self.ep_size = self.ep_group.size()
-        self.n_routed_experts = config.num_experts
-        self.is_sequence_parallel = False
-        self.enable_eplb = False
-
-        self.n_logical_experts = self.n_routed_experts
-        self.n_redundant_experts = 0
-        self.n_physical_experts = self.n_logical_experts
-        self.n_local_physical_experts = self.n_physical_experts // self.tp_size
-        tp_rank = get_tensor_model_parallel_rank()
-        self.physical_expert_start = tp_rank * self.n_local_physical_experts
-        self.physical_expert_end = self.physical_expert_start + self.n_local_physical_experts
-        self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
-
-        self.gate = ReplicatedLinear(
-            config.hidden_size,
-            config.num_experts,
-            bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.gate",
-        )
-        self.shared_expert_gate = ReplicatedLinear(
-            config.hidden_size,
-            1,
-            bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.shared_expert_gate",
-        )
-
+        # Mirrors ep4_moe.py: set self._sm70_partial_output = not reduce_results in shared init.
+        config, tp_rank = init_ep4_moe_block_common(self, vllm_config, prefix, reduce_results, syms)
+        self._sm70_partial_output = not reduce_results
         self._q4s_sh_gu_q = None
         self._q4s_sh_gu_d = None
         self._q4s_sh_dn_q = None
         self._q4s_sh_dn_d = None
-
-        if config.shared_expert_intermediate_size <= 0:
-            self.shared_expert = None
-        else:
-            import inspect
-
-            sh_kwargs: dict[str, Any] = {
-                "hidden_size": config.hidden_size,
-                "intermediate_size": config.shared_expert_intermediate_size,
-                "hidden_act": config.hidden_act,
-                "quant_config": quant_config,
-                "reduce_results": False,
-                "expert_gate": self.shared_expert_gate,
-                "prefix": f"{prefix}.shared_expert",
-            }
-            if "is_sequence_parallel" in inspect.signature(Qwen3NextMLP.__init__).parameters:
-                sh_kwargs["is_sequence_parallel"] = False
-            self.shared_expert = Qwen3NextMLP(**sh_kwargs)
-            if layer_policy is not None and (
-                layer_policy().value("disable_shared_moe_overlap")
-                or not layer_policy().shared_moe_overlap
-            ):
-                self.shared_expert._vllm_disable_shared_experts_stream = True
+        if self.shared_expert is not None:
             _attach_shared_q8_capture_hook(
                 self, getattr(self.shared_expert, "gate_up_proj", None), is_gate_up=True
             )
@@ -2317,22 +1514,16 @@ def install() -> None:
         orig_shape = hidden_states.shape
         x = hidden_states.view(-1, orig_shape[-1])
         if not torch.compiler.is_compiling():
-            try:
-                from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
-
-                wait_hc_ag_peers_if_needed(x)
-            except Exception:
-                pass
+            wait_hc_ag_peers_if_needed(x)
         if getattr(self, "_sm70_partial_output", False):
-            partial = torch.ops.vllm.q4s_ep4_gguf_partial(x, self._ep4_gguf_block_key)
-            return partial.view(orig_shape)
+            return torch.ops.vllm.q4s_ep4_gguf_partial(x, self._ep4_gguf_block_key).view(orig_shape)
         routed_partial = self.experts(x, self.gate.weight)
-        if self.shared_expert is not None:
-            combined_partial = routed_partial + self.shared_expert(x)
-        else:
-            combined_partial = routed_partial
-        final_hidden_states = tensor_model_parallel_all_reduce(combined_partial)
-        return final_hidden_states.view(orig_shape)
+        combined_partial = (
+            routed_partial + self.shared_expert(x)
+            if self.shared_expert is not None
+            else routed_partial
+        )
+        return tp_all_reduce(combined_partial).view(orig_shape)
 
     def _wrapped_forward_partials(
         self: Any,
@@ -2346,27 +1537,11 @@ def install() -> None:
                 return orig_forward_partials(self, hidden_states, hc_sequence_parallel=True)
             return orig_forward_partials(self, hidden_states)
         x = hidden_states.view(-1, hidden_states.shape[-1])
-        if not hc_sequence_parallel:
-            try:
-                from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
-
-                if use_sm70_decode_graph_semantics():
-                    if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
-                        return torch.ops.vllm.q4s_ep4_gguf_moe_block_pair(
-                            x, self._ep4_gguf_block_key
-                        )
-                    return (
-                        torch.ops.vllm.q4s_ep4_gguf_moe_block_fused(
-                            x, self._ep4_gguf_block_key
-                        ),
-                        None,
-                    )
-            except Exception:
-                pass
-        return (
-            torch.ops.vllm.q4s_ep4_gguf_moe_block_prefill(x, self._ep4_gguf_block_key),
-            None,
-        )
+        if not hc_sequence_parallel and use_sm70_decode_graph():
+            if self.shared_expert is not None and _extract_fused_shared_weights(self) is None:
+                return torch.ops.vllm.q4s_ep4_gguf_moe_block_pair(x, self._ep4_gguf_block_key)
+            return torch.ops.vllm.q4s_ep4_gguf_moe_block_fused(x, self._ep4_gguf_block_key), None
+        return torch.ops.vllm.q4s_ep4_gguf_moe_block_prefill(x, self._ep4_gguf_block_key), None
 
     _wrapped_init._q4s_ep4_gguf_wrapped = True  # type: ignore[attr-defined]
     Qwen4ExpSparseMoeBlock.__init__ = _wrapped_init  # type: ignore[method-assign]

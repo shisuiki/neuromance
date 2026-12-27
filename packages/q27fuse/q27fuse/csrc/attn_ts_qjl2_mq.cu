@@ -3594,7 +3594,6 @@ void ts_qjl2_unrot_gate(torch::Tensor attn_rot, torch::Tensor qkv, torch::Tensor
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init, "Initialize TS-QJL2 kernel attributes and occupancy cache");
   m.def("alloc_mapped_pinned_u8", &alloc_mapped_pinned_u8, "Allocate zero-initialized mapped pinned host RAM slab");
-  m.def("ts_qjl2_splits", &ts_qjl2_splits, "Plan resident split count S");
   m.def("ts_qjl2_workspace", &ts_qjl2_workspace, "Required (po, pml) workspace floats");
   m.def("ts_qjl2_prep_write", &ts_qjl2_prep_write,
         "Fused Q/K norm + M-RoPE + Tier-0 VRAM index + single unified Tier-2 host slab + Tier-1 write-through",
@@ -3630,23 +3629,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("host_k_prec") = HOST_PREC_K6V4, py::arg("host_v_prec") = HOST_PREC_K6V4);
   m.def("ts_qjl2_host_refine", &ts_qjl2_host_refine,
         "Selective Host-UVA V or K+V precision-recovery refinement (INT8/FP16) on top of TS-QJL2 Stage-2a",
-        py::arg("q"), py::arg("hot_k6v4"), py::arg("host_slab"),
-        py::arg("page_slot"), py::arg("block_table"), py::arg("seq_lens"),
-        py::arg("lse"), py::arg("out"),
-        py::arg("ref_meta"), py::arg("ref_p"), py::arg("ref_cnt"),
-        py::arg("ref_stats"),
-        py::arg("page_size"), py::arg("scale"), py::arg("k_scale"), py::arg("v_scale"),
-        py::arg("Q"), py::arg("eps_thresh"), py::arg("seed_k"), py::arg("seed_v"),
-        py::arg("qkv_gate") = py::none(),
-        py::arg("host_k_prec") = HOST_PREC_FP16, py::arg("host_v_prec") = HOST_PREC_FP16,
-        py::arg("refine_k") = false,
-        py::arg("dedup_ht_keys") = py::none(),
-        py::arg("dedup_ht_vals") = py::none(),
-        py::arg("dedup_uniq_idx") = py::none(),
-        py::arg("dedup_uniq_cnt") = py::none(),
-        py::arg("dedup_gpu_cache") = py::none());
-  m.def("ts_qjl2_fp16v_refine", &ts_qjl2_host_refine,
-        "Alias for ts_qjl2_host_refine",
         py::arg("q"), py::arg("hot_k6v4"), py::arg("host_slab"),
         py::arg("page_slot"), py::arg("block_table"), py::arg("seq_lens"),
         py::arg("lse"), py::arg("out"),

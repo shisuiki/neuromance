@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,53 @@ pub struct AppState {
     pub sched: Arc<Mutex<ElasticScheduler>>,
     pub client: reqwest::Client,
     pub short_client: reqwest::Client,
+}
+
+fn lock_sched(sched: &Mutex<ElasticScheduler>) -> MutexGuard<'_, ElasticScheduler> {
+    sched.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({"error": msg.into()}))).into_response()
+}
+
+fn forward_headers(
+    mut rb: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for (k, v) in headers {
+        if !is_hop_by_hop(k.as_str()) {
+            rb = rb.header(k.as_str(), v.as_bytes());
+        }
+    }
+    rb
+}
+
+fn copy_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
+    let mut dst = HeaderMap::new();
+    for (k, v) in src {
+        if !is_hop_by_hop(k.as_str()) {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_str().as_bytes()),
+                HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                dst.append(hn, hv);
+            }
+        }
+    }
+    dst
+}
+
+fn extract_max_tokens(
+    map: &serde_json::Map<String, Value>,
+    default_field: &'static str,
+) -> (&'static str, Option<i64>) {
+    for field in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+        if let Some(v) = map.get(field) {
+            return (field, v.as_i64());
+        }
+    }
+    (default_field, None)
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -109,7 +156,7 @@ where
 }
 
 pub async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
-    let ok = state.sched.lock().unwrap().any_healthy();
+    let ok = lock_sched(&state.sched).any_healthy();
     if ok {
         (StatusCode::OK, "").into_response()
     } else {
@@ -118,7 +165,7 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn handle_dp_status(State(state): State<Arc<AppState>>) -> Response {
-    let sched = state.sched.lock().unwrap();
+    let sched = lock_sched(&state.sched);
     let backends: Vec<Value> = sched
         .backends
         .iter()
@@ -159,7 +206,7 @@ pub async fn handle_dp_status(State(state): State<Arc<AppState>>) -> Response {
 
 pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
     let targets: Vec<(usize, String, bool)> = {
-        let s = state.sched.lock().unwrap();
+        let s = lock_sched(&state.sched);
         s.backends
             .iter()
             .map(|b| (b.spec.id, b.spec.url.clone(), b.healthy))
@@ -193,7 +240,7 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
     }
 
     let body = {
-        let s = state.sched.lock().unwrap();
+        let s = lock_sched(&state.sched);
         aggregate_metrics(&valid_texts, &s)
     };
     let mut headers = HeaderMap::new();
@@ -216,7 +263,7 @@ pub async fn handle_reset_prefix_cache(
         .unwrap_or_default();
 
     let targets: Vec<(String, bool)> = {
-        let mut s = state.sched.lock().unwrap();
+        let mut s = lock_sched(&state.sched);
         s.clear_prefix_cache();
         s.backends
             .iter()
@@ -248,41 +295,34 @@ pub async fn handle_reset_prefix_cache(
     (status, Json(json!({"statuses": codes}))).into_response()
 }
 
+/// Validate prompt+output length against `lan_max_model_len`, mutating `data` in place
+/// with an explicit `max_tokens` cap when needed. Returns `Ok(true)` iff `data` was modified.
 async fn enforce_lan_context_cap(
     state: &Arc<AppState>,
     backend_url: &str,
     path: &str,
-    body: Bytes,
     data: Option<&mut Value>,
     text_bytes: usize,
     img_count: usize,
-) -> Result<Bytes, Response> {
+) -> Result<bool, Response> {
     let (lan_max, max_vis_per_img) = {
-        let s = state.sched.lock().unwrap();
+        let s = lock_sched(&state.sched);
         (
             s.config.lan_max_model_len,
             s.config.max_visual_tokens_per_img,
         )
     };
     if lan_max == 0 {
-        return Ok(body);
+        return Ok(false);
     }
     let Some(val) = data else {
-        return Ok(body);
+        return Ok(false);
     };
     let Some(map) = val.as_object_mut() else {
-        return Ok(body);
+        return Ok(false);
     };
 
-    let (max_field, req_max_opt) = if let Some(v) = map.get("max_completion_tokens") {
-        ("max_completion_tokens", v.as_i64())
-    } else if let Some(v) = map.get("max_tokens") {
-        ("max_tokens", v.as_i64())
-    } else if let Some(v) = map.get("max_output_tokens") {
-        ("max_output_tokens", v.as_i64())
-    } else {
-        ("max_output_tokens", None)
-    };
+    let (max_field, req_max_opt) = extract_max_tokens(map, "max_output_tokens");
 
     if let Some(rm) = req_max_opt {
         if rm > lan_max as i64 {
@@ -306,8 +346,8 @@ async fn enforce_lan_context_cap(
     let eff_req_max = req_max_opt.filter(|&v| v > 0).unwrap_or(0) as usize;
     let est_prompt_tokens = (text_bytes * 6) / 10 + img_count * max_vis_per_img + 512;
     if est_prompt_tokens + eff_req_max <= lan_max {
-        state.sched.lock().unwrap().stats.tokenize_bypasses += 1;
-        return Ok(body);
+        lock_sched(&state.sched).stats.tokenize_bypasses += 1;
+        return Ok(false);
     }
 
     let mut tok_payload = serde_json::Map::new();
@@ -335,11 +375,11 @@ async fn enforce_lan_context_cap(
                 tok_payload.insert("tools".into(), tools.clone());
             }
         } else {
-            return Ok(body);
+            return Ok(false);
         }
     } else if path == "/v1/completions" {
         let Some(p_val) = map.get("prompt") else {
-            return Ok(body);
+            return Ok(false);
         };
         let p_str = match p_val {
             Value::String(s) => s.clone(),
@@ -353,7 +393,7 @@ async fn enforce_lan_context_cap(
         tok_payload.insert("prompt".into(), Value::String(p_str));
     } else if path == "/v1/responses" {
         let Some(inp) = map.get("input") else {
-            return Ok(body);
+            return Ok(false);
         };
         let mut inp_txt = match inp {
             Value::String(s) => s.clone(),
@@ -368,10 +408,10 @@ async fn enforce_lan_context_cap(
         }
         tok_payload.insert("prompt".into(), Value::String(inp_txt));
     } else {
-        return Ok(body);
+        return Ok(false);
     }
 
-    state.sched.lock().unwrap().stats.tokenize_calls += 1;
+    lock_sched(&state.sched).stats.tokenize_calls += 1;
     let prompt_tokens = match state
         .short_client
         .post(format!("{}/tokenize", backend_url))
@@ -390,7 +430,7 @@ async fn enforce_lan_context_cap(
     };
 
     let Some(pt) = prompt_tokens else {
-        return Ok(body);
+        return Ok(false);
     };
 
     let needed = pt + eff_req_max.max(1);
@@ -420,12 +460,15 @@ async fn enforce_lan_context_cap(
         let rem = lan_max.saturating_sub(pt);
         if rem > 0 {
             map.insert("max_tokens".into(), Value::from(rem));
-            if let Ok(rewritten) = serde_json::to_vec(val) {
-                return Ok(Bytes::from(rewritten));
-            }
+            return Ok(true);
         }
     }
-    Ok(body)
+    Ok(false)
+}
+
+enum InferRoute {
+    Pd(crate::scheduler::RouteDecision, crate::scheduler::RouteDecision),
+    Single(crate::scheduler::RouteDecision),
 }
 
 pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -447,11 +490,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
     let body = match to_bytes(req.into_body(), MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
-            return (
+            return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({"error": format!("Request body read error: {}", e)})),
-            )
-                .into_response();
+                format!("Request body read error: {}", e),
+            );
         }
     };
 
@@ -461,25 +503,39 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         parsed_json = serde_json::from_slice::<Value>(&body).ok();
     }
 
-    // --- 2-Stage Disaggregated Prefill (P) -> Decode (D) Orchestration ---
-    if is_infer && matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions") {
-        if parsed_json.as_ref().and_then(|v| v.as_object()).is_some() {
-            let probe = extract_prefix_probe(parsed_json.as_ref());
-            let needs_vision = probe.img_count > 0 || has_multimodal_bytes(&body);
-            let tb = probe.text_bytes;
-            let ic = probe.img_count;
-            let pd_pair = {
-                let mut s = state.sched.lock().unwrap();
-                s.choose_pd_pair(&probe, needs_vision, Instant::now())
-            };
-            if let Some((p_dec, d_dec)) = pd_pair {
+    let (backend_id, backend_url, prefix_hit, est_prefill_tokens, text_bytes, img_count) = if is_infer {
+        // Compute prefix probe & multimodal check ONCE for both PD and single-backend paths.
+        let probe = extract_prefix_probe(parsed_json.as_ref());
+        let needs_vision = probe.img_count > 0 || has_multimodal_bytes(&body);
+        let tb = probe.text_bytes;
+        let ic = probe.img_count;
+        let can_pd = matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions")
+            && parsed_json.as_ref().and_then(|v| v.as_object()).is_some();
+
+        let route = {
+            let now = Instant::now();
+            let mut s = lock_sched(&state.sched);
+            if can_pd && s.is_pd_active() {
+                if let Some((p_dec, d_dec)) = s.choose_pd_pair(&probe, needs_vision, now) {
+                    Some(InferRoute::Pd(p_dec, d_dec))
+                } else {
+                    s.choose_backend(&probe, needs_vision, now)
+                        .map(InferRoute::Single)
+                }
+            } else {
+                s.choose_backend(&probe, needs_vision, now)
+                    .map(InferRoute::Single)
+            }
+        };
+
+        match route {
+            Some(InferRoute::Pd(p_dec, d_dec)) => {
                 return handle_pd_disagg(
                     state,
                     &method,
                     &path,
                     &qs,
                     req_headers,
-                    body,
                     parsed_json.unwrap(),
                     is_extended,
                     needs_vision,
@@ -490,47 +546,34 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                 )
                 .await;
             }
+            Some(InferRoute::Single(dec)) => (
+                dec.backend_id,
+                dec.backend_url,
+                dec.prefix_hit,
+                dec.est_prefill_tokens,
+                tb,
+                ic,
+            ),
+            None => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No healthy DP backends available",
+                );
+            }
         }
-    }
-
-    let (backend_id, backend_url, prefix_hit, est_prefill_tokens, text_bytes, img_count) = if is_infer {
-        let probe = extract_prefix_probe(parsed_json.as_ref());
-        let needs_vision = probe.img_count > 0 || has_multimodal_bytes(&body);
-        let tb = probe.text_bytes;
-        let ic = probe.img_count;
-        let decision = {
-            let mut s = state.sched.lock().unwrap();
-            s.choose_backend(&probe, needs_vision, Instant::now())
-        };
-        let Some(dec) = decision else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "No healthy DP backends available"})),
-            )
-                .into_response();
-        };
-        (
-            dec.backend_id,
-            dec.backend_url,
-            dec.prefix_hit,
-            dec.est_prefill_tokens,
-            tb,
-            ic,
-        )
     } else {
-        let first = state.sched.lock().unwrap().first_healthy();
+        let first = lock_sched(&state.sched).first_healthy();
         let Some((id, url)) = first else {
-            return (
+            return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "No healthy DP backends available"})),
-            )
-                .into_response();
+                "No healthy DP backends available",
+            );
         };
         (id, url, false, 0usize, 0usize, 0usize)
     };
 
     // Clamp max_model_len on GET /v1/models for non-extended LAN callers
-    let lan_max = state.sched.lock().unwrap().config.lan_max_model_len;
+    let lan_max = lock_sched(&state.sched).config.lan_max_model_len;
     if method == Method::GET
         && (path == "/v1/models" || path.starts_with("/v1/models/"))
         && !is_extended
@@ -587,11 +630,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
             }
             Err(e) => {
                 eprintln!("[neuromance-router] Models proxy error to backend {}: {}", backend_id, e);
-                return (
+                return json_error(
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": format!("Upstream backend {} error: {}", backend_id, e)})),
-                )
-                    .into_response();
+                    format!("Upstream backend {} error: {}", backend_id, e),
+                );
             }
         }
     }
@@ -601,14 +643,18 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
             &state,
             &backend_url,
             &path,
-            body,
             parsed_json.as_mut(),
             text_bytes,
             img_count,
         )
         .await
         {
-            Ok(b) => b,
+            Ok(true) => parsed_json
+                .as_ref()
+                .and_then(|v| serde_json::to_vec(v).ok())
+                .map(Bytes::from)
+                .unwrap_or(body),
+            Ok(false) => body,
             Err(err_resp) => return err_resp,
         }
     } else {
@@ -626,12 +672,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
     };
 
     let url = format!("{}{}{}", backend_url, path, qs);
-    let mut rb = state.client.request(method, &url);
-    for (k, v) in &req_headers {
-        if !is_hop_by_hop(k.as_str()) {
-            rb = rb.header(k.as_str(), v.as_bytes());
-        }
-    }
+    let mut rb = forward_headers(state.client.request(method, &url), &req_headers);
     if !body.is_empty() {
         rb = rb.body(body);
     }
@@ -640,17 +681,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         Ok(up) => {
             let status =
                 StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut resp_headers = HeaderMap::new();
-            for (k, v) in up.headers() {
-                if !is_hop_by_hop(k.as_str()) {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::from_bytes(k.as_str().as_bytes()),
-                        HeaderValue::from_bytes(v.as_bytes()),
-                    ) {
-                        resp_headers.append(hn, hv);
-                    }
-                }
-            }
+            let mut resp_headers = copy_response_headers(up.headers());
             if let Ok(hv) = HeaderValue::from_str(&backend_id.to_string()) {
                 resp_headers.insert(HeaderName::from_static("x-dp-replica"), hv);
             }
@@ -675,11 +706,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                 "[neuromance-router] Proxy error to backend {} ({}): {}",
                 backend_id, url, e
             );
-            (
+            json_error(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Upstream backend {} error: {}", backend_id, e)})),
+                format!("Upstream backend {} error: {}", backend_id, e),
             )
-                .into_response()
         }
     }
 }
@@ -691,7 +721,6 @@ async fn handle_pd_disagg(
     path: &str,
     qs: &str,
     req_headers: HeaderMap,
-    raw_body: Bytes,
     mut orig_json: Value,
     is_extended: bool,
     needs_vision: bool,
@@ -700,22 +729,20 @@ async fn handle_pd_disagg(
     p_dec: crate::scheduler::RouteDecision,
     d_dec: crate::scheduler::RouteDecision,
 ) -> Response {
-    let pd_shm_dir = state.sched.lock().unwrap().config.pd_shm_dir.clone();
+    let pd_shm_dir = lock_sched(&state.sched).config.pd_shm_dir.clone();
 
     if !is_extended {
-        match enforce_lan_context_cap(
+        if let Err(err_resp) = enforce_lan_context_cap(
             &state,
             &p_dec.backend_url,
             path,
-            raw_body,
             Some(&mut orig_json),
             text_bytes,
             img_count,
         )
         .await
         {
-            Ok(_) => {}
-            Err(err_resp) => return err_resp,
+            return err_resp;
         }
     }
 
@@ -725,13 +752,7 @@ async fn handle_pd_disagg(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let (max_field, orig_max) = if let Some(v) = orig_obj.get("max_completion_tokens") {
-        ("max_completion_tokens", v.as_i64())
-    } else if let Some(v) = orig_obj.get("max_tokens") {
-        ("max_tokens", v.as_i64())
-    } else {
-        ("max_tokens", None)
-    };
+    let (max_field, orig_max) = extract_max_tokens(&orig_obj, "max_tokens");
 
     // --- Stage 1: Prefill on P (max_tokens=1, non-streaming, export KV+GDN to /dev/shm) ---
     let mut p_obj = orig_obj.clone();
@@ -746,11 +767,10 @@ async fn handle_pd_disagg(
     let p_bytes = match serde_json::to_vec(&Value::Object(p_obj)) {
         Ok(b) => Bytes::from(b),
         Err(e) => {
-            return (
+            return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("PD Stage 1 serialize error: {}", e)})),
-            )
-                .into_response();
+                format!("PD Stage 1 serialize error: {}", e),
+            );
         }
     };
 
@@ -761,14 +781,9 @@ async fn handle_pd_disagg(
         p_dec.est_prefill_tokens,
     );
     let p_url = format!("{}{}{}", p_dec.backend_url, path, qs);
-    let mut p_rb = state.client.request(method.clone(), &p_url);
-    for (k, v) in &req_headers {
-        if !is_hop_by_hop(k.as_str()) {
-            p_rb = p_rb.header(k.as_str(), v.as_bytes());
-        }
-    }
-    p_rb = p_rb.header(http::header::CONTENT_TYPE, "application/json");
-    p_rb = p_rb.body(p_bytes);
+    let p_rb = forward_headers(state.client.request(method.clone(), &p_url), &req_headers)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(p_bytes);
 
     let p_resp = match p_rb.send().await {
         Ok(r) => r,
@@ -779,11 +794,7 @@ async fn handle_pd_disagg(
                 "[neuromance-router] PD Stage 1 error to P {} ({}): {}",
                 p_dec.backend_id, p_url, e
             );
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("PD Stage 1 error: {}", e)})),
-            )
-                .into_response();
+            return json_error(StatusCode::BAD_GATEWAY, format!("PD Stage 1 error: {}", e));
         }
     };
 
@@ -806,11 +817,10 @@ async fn handle_pd_disagg(
         Ok(v) => v,
         Err(e) => {
             cleanup_pd_slot(&pd_shm_dir, &pd_id);
-            return (
+            return json_error(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("PD Stage 1 invalid JSON: {}", e)})),
-            )
-                .into_response();
+                format!("PD Stage 1 invalid JSON: {}", e),
+            );
         }
     };
 
@@ -826,7 +836,7 @@ async fn handle_pd_disagg(
     if single_tok_done {
         cleanup_pd_slot(&pd_shm_dir, &pd_id);
         {
-            let mut s = state.sched.lock().unwrap();
+            let mut s = lock_sched(&state.sched);
             s.stats.pd_requests_total += 1;
             s.stats.pd_stage1_only_total += 1;
             s.stats.pd_prefill_ms_sum += p_ms;
@@ -879,7 +889,7 @@ async fn handle_pd_disagg(
 
     // --- Stage 2: Decode on D (PP2-D loads KV+GDN from /dev/shm & decodes from token 1) ---
     {
-        let mut s = state.sched.lock().unwrap();
+        let mut s = lock_sched(&state.sched);
         s.stats.pd_requests_total += 1;
         s.stats.pd_prefill_ms_sum += p_ms;
     }
@@ -905,24 +915,18 @@ async fn handle_pd_disagg(
         Ok(b) => Bytes::from(b),
         Err(e) => {
             cleanup_pd_slot(&pd_shm_dir, &pd_id);
-            return (
+            return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("PD Stage 2 serialize error: {}", e)})),
-            )
-                .into_response();
+                format!("PD Stage 2 serialize error: {}", e),
+            );
         }
     };
 
     let d_guard = InFlightGuard::acquire(Arc::clone(&state.sched), d_dec.backend_id, 1);
     let d_url = format!("{}{}{}", d_dec.backend_url, path, qs);
-    let mut d_rb = state.client.request(method.clone(), &d_url);
-    for (k, v) in &req_headers {
-        if !is_hop_by_hop(k.as_str()) {
-            d_rb = d_rb.header(k.as_str(), v.as_bytes());
-        }
-    }
-    d_rb = d_rb.header(http::header::CONTENT_TYPE, "application/json");
-    d_rb = d_rb.body(d_bytes);
+    let d_rb = forward_headers(state.client.request(method.clone(), &d_url), &req_headers)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(d_bytes);
 
     match d_rb.send().await {
         Ok(up) => {
@@ -931,17 +935,7 @@ async fn handle_pd_disagg(
             if !status.is_success() {
                 cleanup_pd_slot(&pd_shm_dir, &pd_id);
             }
-            let mut resp_headers = HeaderMap::new();
-            for (k, v) in up.headers() {
-                if !is_hop_by_hop(k.as_str()) {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::from_bytes(k.as_str().as_bytes()),
-                        HeaderValue::from_bytes(v.as_bytes()),
-                    ) {
-                        resp_headers.append(hn, hv);
-                    }
-                }
-            }
+            let mut resp_headers = copy_response_headers(up.headers());
             resp_headers.insert(HeaderName::from_static("x-pd-mode"), HeaderValue::from_static("disagg"));
             if let Ok(hv) = HeaderValue::from_str(&p_dec.backend_id.to_string()) {
                 resp_headers.insert(HeaderName::from_static("x-pd-prefill-replica"), hv);
@@ -970,11 +964,7 @@ async fn handle_pd_disagg(
                 "[neuromance-router] PD Stage 2 error to D {} ({}): {}",
                 d_dec.backend_id, d_url, e
             );
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("PD Stage 2 error: {}", e)})),
-            )
-                .into_response()
+            json_error(StatusCode::BAD_GATEWAY, format!("PD Stage 2 error: {}", e))
         }
     }
 }

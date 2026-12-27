@@ -1,6 +1,7 @@
-"""Fixed-size bounded O_DIRECT Flash/NVMe Ring Pool secondary tier.
+"""NEUROMANCE fixed-size bounded O_DIRECT Flash/NVMe & SHM Ring Pool secondary tier.
 
-Implements ``HoneycombFlashRingTier(SecondaryTierManager)`` for 1Cat-vLLM:
+Implements ``NeuromanceFlashRingTier`` (compat alias ``HoneycombFlashRingTier``) and
+``NeuromanceShmRingTier`` (compat alias ``HoneycombShmRingTier``) for vLLM / 1Cat-vLLM:
   - Single preallocated fixed-size data file per KV cache group
     (``ring_g<gid>.dat``), strictly bounded by ``max_bytes`` with zero inode
     churn during serving.
@@ -21,6 +22,7 @@ Implements ``HoneycombFlashRingTier(SecondaryTierManager)`` for 1Cat-vLLM:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -121,6 +123,37 @@ except Exception:
     _LIBC_MEMCPY = None
 
 
+def _resize_fd(fd: int, target_bytes: int, group_idx: int | None = None) -> None:
+    cur_size = os.fstat(fd).st_size
+    if cur_size == target_bytes:
+        return
+    if cur_size > target_bytes:
+        os.ftruncate(fd, target_bytes)
+        return
+    falloc = getattr(os, "posix_fallocate", None)
+    if falloc is not None:
+        try:
+            falloc(fd, 0, target_bytes)
+            return
+        except OSError as exc:
+            if group_idx is not None:
+                logger.debug(
+                    "honeycomb_flash_ring[g%d]: posix_fallocate fallback (%s)",
+                    group_idx,
+                    exc,
+                )
+    os.ftruncate(fd, target_bytes)
+
+
+def _close_fd(fd: int) -> int:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return -1
+
+
 def _buf_addr(mv: memoryview) -> int | None:
     try:
         return ctypes.addressof(ctypes.c_char.from_buffer(mv))
@@ -215,24 +248,7 @@ class ODirectFileBackend(RingStorageBackend):
         return os.fstat(self._fd).st_size
 
     def ensure_size(self, ring_bytes: int) -> None:
-        cur_size = os.fstat(self._fd).st_size
-        if cur_size == ring_bytes:
-            return
-        if cur_size > ring_bytes:
-            os.ftruncate(self._fd, ring_bytes)
-            return
-        falloc = getattr(os, "posix_fallocate", None)
-        if falloc is not None:
-            try:
-                falloc(self._fd, 0, ring_bytes)
-                return
-            except OSError as exc:
-                logger.debug(
-                    "honeycomb_flash_ring[g%d]: posix_fallocate fallback (%s)",
-                    self._group_idx,
-                    exc,
-                )
-        os.ftruncate(self._fd, ring_bytes)
+        _resize_fd(self._fd, ring_bytes, self._group_idx)
 
     def write_slot(self, buf: memoryview, file_off: int) -> None:
         nbytes = len(buf)
@@ -270,12 +286,7 @@ class ODirectFileBackend(RingStorageBackend):
             read_total += n
 
     def close(self) -> None:
-        if self._fd >= 0:
-            try:
-                os.close(self._fd)
-            except OSError:
-                pass
-            self._fd = -1
+        self._fd = _close_fd(self._fd)
 
 
 class MmapShmBackend(RingStorageBackend):
@@ -326,21 +337,7 @@ class MmapShmBackend(RingStorageBackend):
         return cur_size
 
     def ensure_size(self, ring_bytes: int) -> None:
-        cur_size = os.fstat(self._fd).st_size
-        if cur_size != ring_bytes:
-            if cur_size > ring_bytes:
-                os.ftruncate(self._fd, ring_bytes)
-            else:
-                falloc = getattr(os, "posix_fallocate", None)
-                ok = False
-                if falloc is not None:
-                    try:
-                        falloc(self._fd, 0, ring_bytes)
-                        ok = True
-                    except OSError:
-                        ok = False
-                if not ok:
-                    os.ftruncate(self._fd, ring_bytes)
+        _resize_fd(self._fd, ring_bytes)
         if self._mm is None or len(self._mm) != ring_bytes:
             self._map(ring_bytes)
 
@@ -378,12 +375,7 @@ class MmapShmBackend(RingStorageBackend):
             except Exception:
                 pass
             self._mm = None
-        if self._fd >= 0:
-            try:
-                os.close(self._fd)
-            except OSError:
-                pass
-            self._fd = -1
+        self._fd = _close_fd(self._fd)
 
 
 class ReadOnlyRingIndex:
@@ -523,25 +515,23 @@ class _PriorityIOPool:
         with self._finished_lock:
             self._finished_q.append((job_id, success))
 
-    def enqueue_load(self, job_id: JobId, tasks: list[Any]) -> None:
+    def _enqueue(
+        self, queue: deque[tuple[Any, _JobCounter]], job_id: JobId, tasks: list[Any]
+    ) -> None:
         if not tasks:
             self.complete_immediately(job_id, True)
             return
         ctr = _JobCounter(job_id, len(tasks))
         with self._cond:
             for fn in tasks:
-                self._load_q.append((fn, ctr))
+                queue.append((fn, ctr))
             self._cond.notify(len(tasks))
 
+    def enqueue_load(self, job_id: JobId, tasks: list[Any]) -> None:
+        self._enqueue(self._load_q, job_id, tasks)
+
     def enqueue_store(self, job_id: JobId, tasks: list[Any]) -> None:
-        if not tasks:
-            self.complete_immediately(job_id, True)
-            return
-        ctr = _JobCounter(job_id, len(tasks))
-        with self._cond:
-            for fn in tasks:
-                self._store_q.append((fn, ctr))
-            self._cond.notify(len(tasks))
+        self._enqueue(self._store_q, job_id, tasks)
 
     def get_finished(self) -> list[tuple[JobId, bool]]:
         out: list[tuple[JobId, bool]] = []
@@ -755,6 +745,14 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         finally:
             self._thread_lock.release()
 
+    @contextlib.contextmanager
+    def _locked(self, exclusive: bool = True):
+        self._meta_lock(exclusive=exclusive)
+        try:
+            yield
+        finally:
+            self._meta_unlock()
+
     # ------------------------------------------------------------------
     # Initialization & mmap index layout
     # ------------------------------------------------------------------
@@ -777,8 +775,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
 
     def _open_and_init(self, want_direct: bool) -> None:
         idx_bytes = _HEADER_SIZE + self._num_slots * _SLOT_SIZE
-        self._meta_lock(exclusive=True)
-        try:
+        with self._locked(exclusive=True):
             self._backend = self._create_backend(want_direct)
             existing_dat_size = self._backend.open(
                 self._dat_path, self._ring_bytes, preallocate=False
@@ -880,8 +877,6 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                     self._direct_io_active,
                     self._shared_index,
                 )
-        finally:
-            self._meta_unlock()
 
     # ------------------------------------------------------------------
     # Index slot helpers (caller MUST hold _meta_lock)
@@ -1027,29 +1022,52 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     # ------------------------------------------------------------------
     # Storage backend dispatch (O_DIRECT file, /dev/shm mmap, or future DMA)
     # ------------------------------------------------------------------
-    def _pwrite_exact(self, buf: memoryview, file_off: int) -> None:
-        assert self._backend is not None
-        self._backend.write_slot(buf, file_off)
+    def _refresh_ready_slot_locked(
+        self, digest: bytes, entry: tuple[int, int] | None, now: int
+    ) -> bool:
+        if entry is None:
+            return False
+        s, gen = entry
+        cur_d, cur_st, cur_ref, _pad, pins, pid, cur_gen, _ts, _r = self._read_slot_locked(s)
+        if cur_gen != gen or cur_st != _STATE_READY or cur_d != digest:
+            return False
+        if cur_ref == 0:
+            self._write_slot_locked(s, cur_d, cur_st, 1, pins, pid, cur_gen, now)
+        return True
 
-    def _pread_exact(self, buf: memoryview, file_off: int) -> None:
-        assert self._backend is not None
-        self._backend.read_slot(buf, file_off)
+    def _unpin_slot_locked(
+        self, slot_idx: int, gen: int, *, mark_ref: bool = False, now: int | None = None
+    ) -> None:
+        cur_d, cur_st, cur_ref, _pad, cur_pins, cur_pid, cur_gen, cur_ts, _r = (
+            self._read_slot_locked(slot_idx)
+        )
+        if cur_gen == gen and cur_pins > 0:
+            self._write_slot_locked(
+                slot_idx,
+                cur_d,
+                cur_st,
+                1 if mark_ref else cur_ref,
+                cur_pins - 1,
+                cur_pid,
+                cur_gen,
+                now if now is not None else cur_ts,
+            )
 
     def _exec_store_task(
         self, digest: bytes, slot_idx: int, gen: int, primary_bid: int
     ) -> None:
+        assert self._backend is not None
         raw_off = primary_bid * self._raw_block_bytes
         buf = self._flat_view[raw_off : raw_off + self._raw_block_bytes]
         file_off = slot_idx * self._slot_stride
         t0 = time.perf_counter()
         ok = False
         try:
-            self._pwrite_exact(buf, file_off)
+            self._backend.write_slot(buf, file_off)
             ok = True
         finally:
             dt = time.perf_counter() - t0
-            self._meta_lock(exclusive=True)
-            try:
+            with self._locked(exclusive=True):
                 self._sync_if_stale_locked()
                 cur_d, cur_st, _ref, _pad, _pins, _pid, cur_gen, _ts, _r = (
                     self._read_slot_locked(slot_idx)
@@ -1067,15 +1085,12 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                             _now_ms(),
                         )
                         self._ready_map[digest] = (slot_idx, gen)
-                        self._writing_map.pop(digest, None)
                     else:
                         self._write_slot_locked(
                             slot_idx, b"\x00" * 32, _STATE_EMPTY, 0, 0, 0, gen + 1, 0
                         )
-                        self._writing_map.pop(digest, None)
+                    self._writing_map.pop(digest, None)
                     self._bump_epoch_locked()
-            finally:
-                self._meta_unlock()
             if ok:
                 with self._stats_lock:
                     self._stats_stores += 1
@@ -1085,35 +1100,22 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     def _exec_load_task(
         self, slot_idx: int, gen: int, primary_bid: int
     ) -> None:
+        assert self._backend is not None
         raw_off = primary_bid * self._raw_block_bytes
         buf = self._flat_view[raw_off : raw_off + self._raw_block_bytes]
         file_off = slot_idx * self._slot_stride
         t0 = time.perf_counter()
         ok = False
         try:
-            self._pread_exact(buf, file_off)
+            self._backend.read_slot(buf, file_off)
             ok = True
         finally:
             dt = time.perf_counter() - t0
             # ALWAYS release pin even if read failed
-            self._meta_lock(exclusive=True)
-            try:
-                cur_d, cur_st, cur_ref, _pad, cur_pins, cur_pid, cur_gen, cur_ts, _r = (
-                    self._read_slot_locked(slot_idx)
+            with self._locked(exclusive=True):
+                self._unpin_slot_locked(
+                    slot_idx, gen, mark_ref=ok, now=_now_ms() if ok else None
                 )
-                if cur_gen == gen and cur_pins > 0:
-                    self._write_slot_locked(
-                        slot_idx,
-                        cur_d,
-                        cur_st,
-                        1 if ok else cur_ref,
-                        cur_pins - 1,
-                        cur_pid,
-                        cur_gen,
-                        _now_ms() if ok else cur_ts,
-                    )
-            finally:
-                self._meta_unlock()
             if ok:
                 with self._stats_lock:
                     self._stats_loads += 1
@@ -1133,11 +1135,8 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     ) -> Any:
         # Zero-syscall fast path: single 8-byte mmap read!
         if self._read_epoch() != self._local_epoch:
-            self._meta_lock(exclusive=False)
-            try:
+            with self._locked(exclusive=False):
                 self._sync_if_stale_locked()
-            finally:
-                self._meta_unlock()
 
         digest = _key_digest(key)
         hit = digest in self._ready_map
@@ -1161,24 +1160,10 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         if not any(d in self._ready_map for d in digests):
             return
         now = _now_ms()
-        self._meta_lock(exclusive=True)
-        try:
+        with self._locked(exclusive=True):
             self._sync_if_stale_locked()
             for d in digests:
-                entry = self._ready_map.get(d)
-                if entry is None:
-                    continue
-                s, gen = entry
-                cur_d, cur_st, cur_ref, _pad, cur_pins, cur_pid, cur_gen, _ts, _r = (
-                    self._read_slot_locked(s)
-                )
-                if cur_gen == gen and cur_st == _STATE_READY and cur_d == d:
-                    if cur_ref == 0:
-                        self._write_slot_locked(
-                            s, cur_d, cur_st, 1, cur_pins, cur_pid, cur_gen, now
-                        )
-        finally:
-            self._meta_unlock()
+                self._refresh_ready_slot_locked(d, self._ready_map.get(d), now)
 
     def submit_store(self, job_metadata: _TransferJob) -> None:
         if hasattr(job_metadata, "materialize"):
@@ -1189,27 +1174,16 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         evicted_count = 0
         dedup_count = 0
 
-        self._meta_lock(exclusive=True)
-        try:
+        with self._locked(exclusive=True):
             self._sync_if_stale_locked()
             mutated = False
             now = _now_ms()
             for key, bid in zip(job_metadata.keys, _job_block_ids(job_metadata)):
                 digest = _key_digest(key)
-                ready_entry = self._ready_map.get(digest)
-                if ready_entry is not None:
-                    # Already stored in ring — refresh clock bit, skip redundant write
-                    s, gen = ready_entry
-                    cur_d, cur_st, cur_ref, _p, pins, pid, cur_gen, _ts, _r = (
-                        self._read_slot_locked(s)
-                    )
-                    if cur_gen == gen and cur_st == _STATE_READY and cur_d == digest:
-                        if cur_ref == 0:
-                            self._write_slot_locked(
-                                s, cur_d, cur_st, 1, pins, pid, cur_gen, now
-                            )
-                        dedup_count += 1
-                        continue
+                if self._refresh_ready_slot_locked(digest, self._ready_map.get(digest), now):
+                    # Already stored in ring — refreshed clock bit, skip redundant write
+                    dedup_count += 1
+                    continue
                 if digest in self._writing_map:
                     dedup_count += 1
                     continue
@@ -1252,8 +1226,6 @@ class HoneycombFlashRingTier(SecondaryTierManager):
 
             if mutated:
                 self._bump_epoch_locked()
-        finally:
-            self._meta_unlock()
 
         if evicted_count or dedup_count:
             with self._stats_lock:
@@ -1272,8 +1244,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
         pinned: list[tuple[int, int, int]] = []  # (slot_idx, gen, primary_bid)
         missing = False
 
-        self._meta_lock(exclusive=True)
-        try:
+        with self._locked(exclusive=True):
             self._sync_if_stale_locked()
             now = _now_ms()
             for key, bid in zip(job_metadata.keys, _job_block_ids(job_metadata)):
@@ -1305,15 +1276,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
             if missing and pinned:
                 # Roll back pins acquired for this aborted job
                 for slot_idx, gen, _bid in pinned:
-                    cur_d, cur_st, cur_ref, _p, pins, pid, cur_gen, ts, _r = (
-                        self._read_slot_locked(slot_idx)
-                    )
-                    if cur_gen == gen and pins > 0:
-                        self._write_slot_locked(
-                            slot_idx, cur_d, cur_st, cur_ref, pins - 1, pid, cur_gen, ts
-                        )
-        finally:
-            self._meta_unlock()
+                    self._unpin_slot_locked(slot_idx, gen)
 
         if missing:
             self._pool.complete_immediately(job_metadata.job_id, False)
@@ -1406,8 +1369,7 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 pass
             self._flat_view = None  # type: ignore[assignment]
         self._primary_kv_view = None  # type: ignore[assignment]
-        self._meta_lock(exclusive=True)
-        try:
+        with self._locked(exclusive=True):
             if self._idx_mm is not None:
                 try:
                     self._idx_mm.flush()
@@ -1415,23 +1377,11 @@ class HoneycombFlashRingTier(SecondaryTierManager):
                 except Exception:
                     pass
                 self._idx_mm = None
-            if self._idx_fd >= 0:
-                try:
-                    os.close(self._idx_fd)
-                except OSError:
-                    pass
-                self._idx_fd = -1
+            self._idx_fd = _close_fd(self._idx_fd)
             if self._backend is not None:
                 self._backend.close()
                 self._backend = None
-        finally:
-            self._meta_unlock()
-        if self._lock_fd >= 0:
-            try:
-                os.close(self._lock_fd)
-            except OSError:
-                pass
-            self._lock_fd = -1
+        self._lock_fd = _close_fd(self._lock_fd)
 
 
 class HoneycombShmRingTier(HoneycombFlashRingTier):

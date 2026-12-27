@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Launch the full Honeycomb Disaggregated Prefill (SM89 RTX 4090-48G) + PP2 Decode (8x V100) cluster:
+# Launch the full NEUROMANCE Disaggregated Prefill (SM89 RTX 4090-48G) + PP2 Decode (8x V100) cluster:
 #   - Prefill Node P  (GPU 8, :8031): serve_q4s_p_sm89.sh
 #   - Decode Pool PP2-D (GPUs 0..7, :8021): serve_q4s_pp2d.sh
 #   - Rust 2-Stage PD Router (:8020): neuromance-router --pd-disagg
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 LOG_DIR="${LOG_DIR:-/tmp/honeycomb_pd_cluster}"
-ROUTER_BIN="${ROUTER_BIN:-/data/neuromance/repo/router/target/release/neuromance-router}"
+ROUTER_BIN="${ROUTER_BIN:-${REPO_ROOT}/router/target/release/neuromance-router}"
 ROUTER_HOST="${ROUTER_HOST:-127.0.0.1}"
 ROUTER_PORT="${ROUTER_PORT:-8020}"
 P_PORT="${P_PORT:-8031}"
 D_PORT="${D_PORT:-8021}"
 SHM_DIR="${HONEYCOMB_PD_SHM_DIR:-/dev/shm/honeycomb_pd}"
+export DP_LAN_MAX_MODEL_LEN="${DP_LAN_MAX_MODEL_LEN:-163840}"
 
 mkdir -p "$LOG_DIR" "$SHM_DIR"
 find "$SHM_DIR" -maxdepth 1 -name 'pd_*' -exec rm -rf {} +

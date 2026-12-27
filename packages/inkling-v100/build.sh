@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXT_DIR="${1:-${INKLING_V100_EXT_DIR:-$SCRIPT_DIR/inkling_v100/_ext}}"
 
 if [ -z "${CUDA_HOME:-}" ]; then
-  for cand in /usr/local/cuda /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12; do
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12 /usr/local/cuda; do
     if [ -x "$cand/bin/nvcc" ]; then
       export CUDA_HOME="$cand"
       export PATH="$cand/bin:$PATH"
@@ -28,16 +28,13 @@ from inkling_v100.ops import (
     attn_rel_pf_cuda,
     attn_rel_pf_wmma_cuda,
     attn_rel_ts_qjl2_cuda,
-    dfly2_ops_cuda,
-    dfly2_screen_cuda,
-    dfly2_w4_cuda,
+    dfly2_cuda,
     ep4_moe_fused_cuda,
     ep4_route_cuda,
     fp8_dense_cuda,
     loop_blend_cuda,
     mxfp8_moe_cuda,
     nvfp4_prefill_cuda,
-    tp4_dp_cuda,
 )
 
 t = time.time()
@@ -57,10 +54,10 @@ exts = [
     ("ep4_route", ep4_route_cuda.load_ep4_route_ext),
     ("loop_blend", loop_blend_cuda.load_loop_blend_ext),
     ("all_reduce_conv_mix", allreduce_conv_mix_cuda.load_ar_conv_mix_ext),
-    ("dfly2_ops", dfly2_ops_cuda.load_dfly2_ops_ext),
-    ("dfly2_w4", dfly2_w4_cuda.load_dfly2_w4_ext),
-    ("dfly2_screen", dfly2_screen_cuda.load_dfly2_screen_ext),
-    ("tp4_dp", tp4_dp_cuda.load_tp4_dp_ext),
+    ("dfly2_ops", dfly2_cuda.load_dfly2_ops_ext),
+    ("dfly2_w4", dfly2_cuda.load_dfly2_w4_ext),
+    ("dfly2_screen", dfly2_cuda.load_dfly2_screen_ext),
+    ("tp4_dp", dfly2_cuda.load_tp4_dp_ext),
 ]
 for name, fn in exts:
     t1 = time.time()

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B-NVFP4 (Q4S) on 4x Tesla V100-SXM2-16GB (NVLink, 256 GB host RAM)
-# using 1Cat-vLLM v1.6.0 + Honeycomb q4sfuse (EP4 NVFP4 MoE + GPU NVFP4 QSA KV + Zero-KV DFly2-KV).
+# using q4sfuse (EP4 NVFP4 MoE + GPU NVFP4 QSA KV + Zero-KV DFly2-KV).
 #
 # Usage:
-#   # No-Spec (EP4 + v1.6.0 HCX + QPN8 + native GPU NVFP4 QSA KV; set Q4S_NVFP4_KV=0 for FP16 KV):
+#   # No-Spec (EP4 + HCX + QPN8 + native GPU NVFP4 QSA KV; set Q4S_NVFP4_KV=0 for FP16 KV):
 #   MODEL=/data/models/Qwen4-35B-A3B-NVFP4 ./serve_q4s.sh
 #
 #   # Zero-KV DFly2-KV speculative decoding (gamma=7, 0 B draft KV):
 #   MODEL=/data/models/Qwen4-35B-A3B-NVFP4 Q4S_DFLY2_CKPT=/data/models/Qwen4-35B-A3B-DFly2-Epoch1 ./serve_q4s.sh
 set -euo pipefail
 
-VENV="${VENV:-/data/venvs/1cat_160}"
+VENV="${VENV:-/data/venvs/neuromance}"
 MODEL="${MODEL:-/data/models/Qwen4-35B-A3B-NVFP4}"
 PORT="${PORT:-8000}"
 HOST="${HOST:-127.0.0.1}"

@@ -3,13 +3,13 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
-from pathlib import Path
 from types import ModuleType
 
 import torch
 import torch.distributed as dist
+
+from ._cuda_loader import load_ext
 
 _EXT_NAME = "inkling_ar_conv_mix"
 _EXT: ModuleType | None = None
@@ -18,49 +18,16 @@ _INIT_OK: bool = False
 _LOCAL_IPC_PTR: int = 0  # kept alive for process lifetime
 
 
-def _pkg_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_ext_dir() -> Path:
-    env = os.environ.get("INKLING_V100_EXT_DIR")
-    if env:
-        return Path(env) / "ar_conv_mix"
-    return _pkg_dir() / "_ext" / "ar_conv_mix"
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
 def load_ar_conv_mix_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
     """Compile (once, without --use_fast_math) and import `all_reduce_conv_mix.cu`."""
     global _EXT
     if _EXT is not None and not force_rebuild:
         return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc = _pkg_dir() / "csrc" / "all_reduce_conv_mix.cu"
-    _EXT = load_sm70_cuda_ext(
-        name=_EXT_NAME,
-        sources=[csrc],
-        build_dir=_default_ext_dir() / _EXT_NAME,
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
+    _EXT = load_ext(
+        _EXT_NAME,
+        "all_reduce_conv_mix.cu",
+        f"ar_conv_mix/{_EXT_NAME}",
+        extra_cflags=None,
         force_rebuild=force_rebuild,
         verbose=verbose,
     )

@@ -1,17 +1,18 @@
 /*
  * v100-idle-governor: Lightweight NVML warm-VRAM idle SM-clock governor.
  *
- * When all GPUs have 0% GPU and memory utilization for V100_IDLE_SEC seconds,
- * locks SM clocks to V100_IDLE_MHZ (default 135 MHz) via NVML, saving ~60 W
- * across 4x V100-SXM2 while keeping VRAM (weights + KV cache) 100% warm
- * and HBM2 clocks (e.g. 1053 MHz) untouched.
+ * When all V100 GPUs have 0% GPU and memory utilization for V100_IDLE_SEC seconds,
+ * locks their SM clocks to V100_IDLE_MHZ (default 135 MHz) via NVML, saving ~60 W
+ * across 4x V100-SXM2 (or ~120 W across 8x V100) while keeping VRAM (weights +
+ * KV cache) 100% warm, HBM2 clocks (e.g. 1053 MHz) untouched, and any non-V100
+ * GPUs on the host (e.g. RTX 4090) completely untouched.
  *
- * Wakes all GPUs in parallel (pthreads) on the first sign of activity:
- *   - Any GPU utilization > 0% or memory utilization > 0% (polled every 30 ms), OR
- *   - Any GPU instantaneous power rising > V100_WAKE_DELTA_MW above its EMA idle
+ * Wakes all V100 GPUs in parallel (pthreads) on the first sign of activity:
+ *   - Any V100 GPU utilization > 0% or memory utilization > 0% (polled every 30 ms), OR
+ *   - Any V100 GPU instantaneous power rising > V100_WAKE_DELTA_MW above its EMA idle
  *     floor (polled every 5th sleep tick = 150 ms to keep PMU/CPU overhead low).
  *
- * Always unlocks all GPUs on SIGINT/SIGTERM/exit.
+ * Always unlocks all managed V100 GPUs on SIGINT/SIGTERM/exit.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -353,7 +354,7 @@ int main(void) {
         }
     }
 
-    printf("v100-idle-governor: shutting down, unlocking all GPUs...\n");
+    printf("v100-idle-governor: shutting down, unlocking all V100 GPUs...\n");
     pool_exec(&pool, OP_UNLOCK);
     pool_exec(&pool, OP_EXIT);
     for (unsigned int i = 0; i < n_gpus; i++) {

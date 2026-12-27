@@ -1,4 +1,4 @@
-"""API-server hook for Honeycomb Disaggregated Prefill (`P`) -> Decode (`PP2-D`).
+"""NEUROMANCE API-server hook for Disaggregated Prefill (`P`) -> Decode (`PP2-D`).
 
 Zero edits to 1Cat-vLLM site-packages. Installed automatically in the API server process
 when `neuromance_kv.register()` runs (and completely inert unless a request carries
@@ -189,6 +189,21 @@ def _wrap_pd_generator(
     return _wrapped()
 
 
+def _instantiate_and_adjust(
+    cls: Any, request: Any, ctor_attempts: list[tuple[tuple[Any, ...], dict[str, Any]]]
+) -> None:
+    parser = None
+    for args, kwargs in ctor_attempts:
+        try:
+            parser = cls(*args, **kwargs)
+            break
+        except TypeError:
+            continue
+    adj = getattr(parser, "adjust_request", None) if parser is not None else None
+    if callable(adj):
+        adj(request=request)
+
+
 def _apply_parser_request_adjustments(serving_chat: Any, request: Any) -> None:
     """Apply reasoning_parser & tool_parser request adjustments skipped by render_chat bypass."""
     renderer = getattr(serving_chat, "renderer", None)
@@ -213,32 +228,121 @@ def _apply_parser_request_adjustments(serving_chat: Any, request: Any) -> None:
         getattr(render_svc, "reasoning_parser", None) if render_svc is not None else None
     )
     if rp_cls is not None:
-        try:
-            rp = rp_cls(
-                tokenizer,
-                model_config=getattr(serving_chat, "model_config", None),
-                chat_template_kwargs=chat_kwargs,
-            )
-        except TypeError:
-            try:
-                rp = rp_cls(tokenizer, chat_template_kwargs=chat_kwargs)
-            except TypeError:
-                rp = rp_cls(tokenizer)
-        adj = getattr(rp, "adjust_request", None)
-        if callable(adj):
-            adj(request=request)
+        _instantiate_and_adjust(
+            rp_cls,
+            request,
+            [
+                ((tokenizer,), {"model_config": getattr(serving_chat, "model_config", None), "chat_template_kwargs": chat_kwargs}),
+                ((tokenizer,), {"chat_template_kwargs": chat_kwargs}),
+                ((tokenizer,), {}),
+            ],
+        )
 
     tp_cls = getattr(serving_chat, "tool_parser", None) or (
         getattr(render_svc, "tool_parser", None) if render_svc is not None else None
     )
     if tp_cls is not None and getattr(request, "tool_choice", "none") != "none":
-        try:
-            tp = tp_cls(tokenizer, getattr(request, "tools", None))
-        except TypeError:
-            tp = tp_cls(tokenizer)
-        adj = getattr(tp, "adjust_request", None)
-        if callable(adj):
-            adj(request=request)
+        _instantiate_and_adjust(
+            tp_cls,
+            request,
+            [((tokenizer, getattr(request, "tools", None)), {}), ((tokenizer,), {})],
+        )
+
+
+def _env_flag_enabled(primary: str, fallback: str, default: str = "1") -> bool:
+    raw = os.environ.get(primary)
+    if raw is None or not raw.strip():
+        raw = os.environ.get(fallback, default)
+    return (raw or default).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _make_pd_engine_proxy(
+    orig_ec: Any, request: Any, tokenizer: Any, cleanup_shm: bool
+) -> Any:
+    class _PDGenProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_ec, name)
+
+        def generate(self_p: Any, prompt: Any, sampling_params: Any, *args: Any, **kwargs: Any):
+            gen = orig_ec.generate(prompt, sampling_params, *args, **kwargs)
+            handoff = getattr(request, "_honeycomb_pd_handoff", None)
+            if handoff is None:
+                return gen
+            h_pd_id, orig_ptids, ftok = handoff
+            return _wrap_pd_generator(
+                gen,
+                pd_id=h_pd_id,
+                orig_prompt_ids=orig_ptids,
+                first_token_id=ftok,
+                tokenizer=tokenizer,
+                is_stream=bool(getattr(request, "stream", False)),
+                skip_special_tokens=bool(
+                    getattr(sampling_params, "skip_special_tokens", True)
+                ),
+                spaces_between_special_tokens=bool(
+                    getattr(sampling_params, "spaces_between_special_tokens", True)
+                ),
+                cleanup_shm=cleanup_shm,
+            )
+
+    return _PDGenProxy()
+
+
+def _patch_serving_class(
+    cls: Any,
+    *,
+    render_attr: str,
+    create_attr: str,
+    is_chat: bool,
+    cleanup_shm: bool,
+) -> None:
+    if getattr(cls, "_honeycomb_pd_patched", False):
+        return
+    from .pd_shm_connector import read_pd_tokens
+
+    orig_render = getattr(cls, render_attr)
+    orig_create = getattr(cls, create_attr)
+
+    async def _pd_render(self: Any, request: Any):
+        pd_id = _extract_pd_id(request)
+        if not pd_id:
+            return await orig_render(self, request)
+        err = await self._check_model(request)
+        if err is not None:
+            return err
+        if self.engine_client.errored:
+            raise self.engine_client.dead_error
+        tok_info = read_pd_tokens(pd_id)
+        if tok_info is None or tok_info.get("first_token_id") is None:
+            if is_chat:
+                logger.warning(
+                    "pd_api_hook: missing tokens.json for pd_id=%s; falling back to local render",
+                    pd_id,
+                )
+            return await orig_render(self, request)
+        ptids = [int(t) for t in tok_info["prompt_token_ids"]]
+        ftok = int(tok_info["first_token_id"])
+        if is_chat:
+            # Mirror OpenAIServingRender.preprocess_chat parser request adjustments
+            # (e.g. qwen3_reasoning_parser keeps </think>/<tool_call> intact!).
+            _apply_parser_request_adjustments(self, request)
+        setattr(request, "_honeycomb_pd_handoff", (pd_id, ptids, ftok))
+        prompts = [{"prompt_token_ids": ptids + [ftok]}]
+        return ([], prompts) if is_chat else prompts
+
+    async def _pd_create(self: Any, request: Any, raw_request: Any = None):
+        if not _extract_pd_id(request):
+            return await orig_create(self, request, raw_request)
+        # Bind shallow view of `self` with proxied engine_client (task-local, 100% async-safe!).
+        view = copy.copy(self)
+        view.engine_client = _make_pd_engine_proxy(
+            self.engine_client, request, self.renderer.tokenizer, cleanup_shm
+        )
+        return await orig_create(view, request, raw_request)
+
+    setattr(cls, render_attr, _pd_render)
+    setattr(cls, create_attr, _pd_create)
+    cls._honeycomb_pd_patched = True
 
 
 def install_pd_decode_api_hook() -> bool:
@@ -246,12 +350,7 @@ def install_pd_decode_api_hook() -> bool:
     global _INSTALLED
     if _INSTALLED:
         return True
-    if (os.environ.get("HONEYCOMB_PD_API_HOOK", "1") or "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
+    if not _env_flag_enabled("NEUROMANCE_PD_API_HOOK", "HONEYCOMB_PD_API_HOOK"):
         return False
 
     try:
@@ -259,164 +358,30 @@ def install_pd_decode_api_hook() -> bool:
     except Exception:
         return False
 
-    from .pd_shm_connector import read_pd_tokens
-
-    cleanup_shm = (os.environ.get("HONEYCOMB_PD_CLEANUP_SHM", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    cleanup_shm = _env_flag_enabled("NEUROMANCE_PD_CLEANUP_SHM", "HONEYCOMB_PD_CLEANUP_SHM")
+    _patch_serving_class(
+        OpenAIServingChat,
+        render_attr="render_chat_request",
+        create_attr="_create_chat_completion",
+        is_chat=True,
+        cleanup_shm=cleanup_shm,
     )
 
-    # --- 1. Patch OpenAIServingChat ---
-    if not getattr(OpenAIServingChat, "_honeycomb_pd_patched", False):
-        orig_render_chat = OpenAIServingChat.render_chat_request
-        orig_create_chat = OpenAIServingChat._create_chat_completion
-
-        async def _pd_render_chat_request(self: Any, request: Any):
-            pd_id = _extract_pd_id(request)
-            if not pd_id:
-                return await orig_render_chat(self, request)
-
-            err = await self._check_model(request)
-            if err is not None:
-                return err
-            if self.engine_client.errored:
-                raise self.engine_client.dead_error
-
-            tok_info = read_pd_tokens(pd_id)
-            if tok_info is None or tok_info.get("first_token_id") is None:
-                logger.warning(
-                    "pd_api_hook: missing tokens.json for pd_id=%s; falling back to local render",
-                    pd_id,
-                )
-                return await orig_render_chat(self, request)
-
-            ptids = [int(t) for t in tok_info["prompt_token_ids"]]
-            ftok = int(tok_info["first_token_id"])
-            # Mirror OpenAIServingRender.preprocess_chat parser request adjustments
-            # (e.g. qwen3_reasoning_parser sets skip_special_tokens=False and
-            # spaces_between_special_tokens=False so </think>/<tool_call> stay intact!).
-            _apply_parser_request_adjustments(self, request)
-            # Attach exact PD handoff metadata onto request instance for _create_chat_completion.
-            setattr(request, "_honeycomb_pd_handoff", (pd_id, ptids, ftok))
-            return [], [{"prompt_token_ids": ptids + [ftok]}]
-
-        async def _pd_create_chat_completion(self: Any, request: Any, raw_request: Any = None):
-            pd_id = _extract_pd_id(request)
-            if not pd_id:
-                return await orig_create_chat(self, request, raw_request)
-
-            # Wrap engine_client.generate for this single call using a lightweight proxy so
-            # concurrent non-PD requests on the same server are never affected.
-            orig_ec = self.engine_client
-            tokenizer = self.renderer.tokenizer
-
-            class _PDGenProxy:
-                def __getattr__(self, name: str) -> Any:
-                    return getattr(orig_ec, name)
-
-                def generate(self_p: Any, prompt: Any, sampling_params: Any, *args: Any, **kwargs: Any):
-                    gen = orig_ec.generate(prompt, sampling_params, *args, **kwargs)
-                    handoff = getattr(request, "_honeycomb_pd_handoff", None)
-                    if handoff is None:
-                        return gen
-                    h_pd_id, orig_ptids, ftok = handoff
-                    return _wrap_pd_generator(
-                        gen,
-                        pd_id=h_pd_id,
-                        orig_prompt_ids=orig_ptids,
-                        first_token_id=ftok,
-                        tokenizer=tokenizer,
-                        is_stream=bool(getattr(request, "stream", False)),
-                        skip_special_tokens=bool(
-                            getattr(sampling_params, "skip_special_tokens", True)
-                        ),
-                        spaces_between_special_tokens=bool(
-                            getattr(sampling_params, "spaces_between_special_tokens", True)
-                        ),
-                        cleanup_shm=cleanup_shm,
-                    )
-
-            # Bind shallow view of `self` with proxied engine_client (task-local, 100% async-safe!).
-            view = copy.copy(self)
-            view.engine_client = _PDGenProxy()
-            return await orig_create_chat(view, request, raw_request)
-
-        OpenAIServingChat.render_chat_request = _pd_render_chat_request  # type: ignore[method-assign]
-        OpenAIServingChat._create_chat_completion = _pd_create_chat_completion  # type: ignore[method-assign]
-        OpenAIServingChat._honeycomb_pd_patched = True  # type: ignore[attr-defined]
-
-    # --- 2. Patch OpenAIServingCompletion ---
     try:
         from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 
-        if not getattr(OpenAIServingCompletion, "_honeycomb_pd_patched", False):
-            orig_render_comp = OpenAIServingCompletion.render_completion_request
-            comp_method_name = (
-                "_create_completion"
-                if hasattr(OpenAIServingCompletion, "_create_completion")
-                else "create_completion"
-            )
-            orig_create_comp = getattr(OpenAIServingCompletion, comp_method_name)
-
-            async def _pd_render_comp_request(self: Any, request: Any):
-                pd_id = _extract_pd_id(request)
-                if not pd_id:
-                    return await orig_render_comp(self, request)
-                err = await self._check_model(request)
-                if err is not None:
-                    return err
-                if self.engine_client.errored:
-                    raise self.engine_client.dead_error
-                tok_info = read_pd_tokens(pd_id)
-                if tok_info is None or tok_info.get("first_token_id") is None:
-                    return await orig_render_comp(self, request)
-                ptids = [int(t) for t in tok_info["prompt_token_ids"]]
-                ftok = int(tok_info["first_token_id"])
-                setattr(request, "_honeycomb_pd_handoff", (pd_id, ptids, ftok))
-                return [{"prompt_token_ids": ptids + [ftok]}]
-
-            async def _pd_create_comp(self: Any, request: Any, raw_request: Any = None):
-                pd_id = _extract_pd_id(request)
-                if not pd_id:
-                    return await orig_create_comp(self, request, raw_request)
-                orig_ec = self.engine_client
-                tokenizer = self.renderer.tokenizer
-
-                class _PDCompProxy:
-                    def __getattr__(self, name: str) -> Any:
-                        return getattr(orig_ec, name)
-
-                    def generate(self_p: Any, prompt: Any, sampling_params: Any, *args: Any, **kwargs: Any):
-                        gen = orig_ec.generate(prompt, sampling_params, *args, **kwargs)
-                        handoff = getattr(request, "_honeycomb_pd_handoff", None)
-                        if handoff is None:
-                            return gen
-                        h_pd_id, orig_ptids, ftok = handoff
-                        return _wrap_pd_generator(
-                            gen,
-                            pd_id=h_pd_id,
-                            orig_prompt_ids=orig_ptids,
-                            first_token_id=ftok,
-                            tokenizer=tokenizer,
-                            is_stream=bool(getattr(request, "stream", False)),
-                            skip_special_tokens=bool(
-                                getattr(sampling_params, "skip_special_tokens", True)
-                            ),
-                            spaces_between_special_tokens=bool(
-                                getattr(sampling_params, "spaces_between_special_tokens", True)
-                            ),
-                            cleanup_shm=cleanup_shm,
-                        )
-
-                view = copy.copy(self)
-                view.engine_client = _PDCompProxy()
-                return await orig_create_comp(view, request, raw_request)
-
-            OpenAIServingCompletion.render_completion_request = _pd_render_comp_request  # type: ignore[method-assign]
-            setattr(OpenAIServingCompletion, comp_method_name, _pd_create_comp)
-            OpenAIServingCompletion._honeycomb_pd_patched = True  # type: ignore[attr-defined]
+        comp_create = (
+            "_create_completion"
+            if hasattr(OpenAIServingCompletion, "_create_completion")
+            else "create_completion"
+        )
+        _patch_serving_class(
+            OpenAIServingCompletion,
+            render_attr="render_completion_request",
+            create_attr=comp_create,
+            is_chat=False,
+            cleanup_shm=cleanup_shm,
+        )
     except Exception:
         pass
 

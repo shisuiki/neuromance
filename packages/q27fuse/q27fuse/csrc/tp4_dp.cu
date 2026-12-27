@@ -313,20 +313,6 @@ k_dp_recv_unpack_tok_and_e(
   if (tid == 0) dp_advance_epoch_last_cta(dp.state, ep, (uint32_t)B);
 }
 
-// =================================================================================================
-// 6. Test helper: standalone producer push (for unit/parity testing)
-// =================================================================================================
-__global__ void __launch_bounds__(NV, 2)
-k_dp_test_push(Tp4DpArgs dp, const __half* __restrict__ x) {
-  __shared__ int s_slot;
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-  if (tid == 0) s_slot = (int)(dp_ld_epoch(dp.state) & 1ull);
-  __syncthreads();
-  const uint4 v = *reinterpret_cast<const uint4*>(x + (size_t)row * DP_H + (size_t)tid * 8);
-  dp_push_u4(dp, s_slot, (size_t)row * DP_H + (size_t)tid * 8, v);
-}
-
 }  // namespace
 
 // =================================================================================================
@@ -476,16 +462,6 @@ void recv_unpack_tok_and_e(
   DP_CK(cudaGetLastError());
 }
 
-void test_push(torch::Tensor x) {
-  TORCH_CHECK(g_init, "tp4_dp not initialized");
-  const int M = (int)x.size(0);
-  TORCH_CHECK(M >= 1 && M <= DP_MAX_M && x.size(1) == DP_H && x.dtype() == torch::kHalf && x.is_contiguous());
-  const at::cuda::CUDAGuard guard(x.device());
-  k_dp_test_push<<<M, NV, 0, at::cuda::getCurrentCUDAStream()>>>(
-      g_dp, reinterpret_cast<const __half*>(x.data_ptr<at::Half>()));
-  DP_CK(cudaGetLastError());
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_buf", &alloc_buf);
   m.def("ipc_handle", &ipc_handle);
@@ -501,5 +477,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("recv_stage_a_fuse_norm", &recv_stage_a_fuse_norm);
   m.def("recv_add_slot_residual", &recv_add_slot_residual);
   m.def("recv_unpack_tok_and_e", &recv_unpack_tok_and_e);
-  m.def("test_push", &test_push);
 }

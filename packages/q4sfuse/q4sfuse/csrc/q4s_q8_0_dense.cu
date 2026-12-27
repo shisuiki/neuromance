@@ -21,7 +21,6 @@
 //       * k_q8_0_dequant_to_fp16 : 950+ GB/s coalesced split-plane Q8_0 -> FP16 into scratch
 //   - Repack & Helpers:
 //       * k_repack_q8_0_raw_to_split : 64-block SMEM-coalesced raw Q8_0 -> (q_i8, d_f16)
-//       * k_dequant_q8_0_raw_to_fp16 : direct raw Q8_0 -> FP16 (helper for dfly2.py)
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -223,44 +222,6 @@ k_q8_0_dequant_to_fp16(
     const __half2 d2 = __half2half2(d);
     const uint4 h8 = unpack_i8x8_to_h8(q8.x, q8.y, d2);
     reinterpret_cast<uint4*>(out_fp16)[idx] = h8;
-  }
-}
-
-// Direct raw Q8_0 [N, NB*34] u8 -> FP16 [N, NB*32] (helper for dfly2.py / startup chunking)
-__global__ void __launch_bounds__(256, 4)
-k_dequant_q8_0_raw_to_fp16(
-    const uint8_t* __restrict__ raw_u8,
-    __half* __restrict__ out_fp16,
-    int64_t total_blocks) {
-  __shared__ __align__(16) uint8_t smem[64 * 34];
-  const int64_t blk0 = (int64_t)blockIdx.x * 64;
-  const int tid = threadIdx.x;
-  const int64_t rem = min((int64_t)64, total_blocks - blk0);
-  if (rem <= 0) return;
-
-  const uint8_t* src = raw_u8 + blk0 * 34;
-  if (rem == 64) {
-    if (tid < 136) {
-      reinterpret_cast<uint4*>(smem)[tid] = ldg16na(src + tid * 16);
-    }
-  } else {
-    const int total_bytes = (int)(rem * 34);
-    for (int i = tid; i < total_bytes; i += 256) {
-      smem[i] = src[i];
-    }
-  }
-  __syncthreads();
-
-  const int b = tid >> 2;          // 0..63
-  const int sub = (tid & 3) * 8;   // 0, 8, 16, 24
-  if (b < (int)rem) {
-    const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(smem + b * 34);
-    const __half d = __ushort_as_half(d_bits);
-    const __half2 d2 = __half2half2(d);
-    const uint16_t* sp = reinterpret_cast<const uint16_t*>(smem + b * 34 + 2 + sub);
-    const uint32_t u0 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 16);
-    const uint32_t u1 = (uint32_t)sp[2] | ((uint32_t)sp[3] << 16);
-    reinterpret_cast<uint4*>(out_fp16 + blk0 * 32)[tid] = unpack_i8x8_to_h8(u0, u1, d2);
   }
 }
 
@@ -1283,30 +1244,6 @@ void q8_0_dequant_to_fp16_out(
       total_chunks8);
 }
 
-void dequant_q8_0_raw_to_fp16_out(
-    const torch::Tensor& raw_u8,
-    torch::Tensor& out_fp16) {
-  TORCH_CHECK(raw_u8.is_cuda() && raw_u8.dtype() == torch::kUInt8 && raw_u8.is_contiguous(),
-              "raw_u8 must be contiguous CUDA uint8");
-  TORCH_CHECK(raw_u8.dim() == 2 && raw_u8.size(1) % 34 == 0, "raw_u8 must be [N, NB*34]");
-  const int64_t N = raw_u8.size(0);
-  const int64_t NB = raw_u8.size(1) / 34;
-  const int64_t K = NB * 32;
-  TORCH_CHECK(out_fp16.is_cuda() && out_fp16.dtype() == torch::kFloat16 && out_fp16.is_contiguous() &&
-                  out_fp16.sizes() == torch::IntArrayRef({N, K}),
-              "out_fp16 shape/dtype mismatch");
-  const int64_t total_blocks = N * NB;
-  if (total_blocks == 0) return;
-
-  const at::cuda::OptionalCUDAGuard guard(raw_u8.device());
-  cudaStream_t st = at::cuda::getCurrentCUDAStream();
-  const int64_t grid = (total_blocks + 63) / 64;
-  k_dequant_q8_0_raw_to_fp16<<<(unsigned)grid, 256, 0, st>>>(
-      raw_u8.data_ptr<uint8_t>(),
-      reinterpret_cast<__half*>(out_fp16.data_ptr<at::Half>()),
-      total_blocks);
-}
-
 template <int M_FIXED>
 void dispatch_gemv_m(
     const __half* X,
@@ -1516,8 +1453,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Lossless GPU repack raw Q8_0 [N, NB*34] u8 -> (q_i8 [N, K], d_f16 [N, NB])");
   m.def("q8_0_dequant_to_fp16", &q8_0_dequant_to_fp16_out,
         "Coalesced split-plane Q8_0 (q_i8, d_f16) -> FP16 [N, K]");
-  m.def("dequant_q8_0_raw_to_fp16", &dequant_q8_0_raw_to_fp16_out,
-        "Direct raw Q8_0 [N, NB*34] u8 -> FP16 [N, K]");
   m.def("q8_0_gemv", &q8_0_gemv_out,
         "Regime A Volta Q8_0 GEMV (M=1..8, mode=0 auto)",
         py::arg("x"), py::arg("q_i8"), py::arg("d_f16"), py::arg("out"), py::arg("mode") = 0);

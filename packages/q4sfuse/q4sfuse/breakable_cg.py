@@ -36,7 +36,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import logging
 import os
 import threading
 import time
@@ -46,33 +45,20 @@ from typing import Any
 
 import torch
 
-try:
-    from vllm.logger import init_logger
+from ._utils import env_bool, get_logger
 
-    log = init_logger("vllm.q4sfuse.breakable_cg")
-except Exception:
-    log = logging.getLogger("q4sfuse.breakable_cg")
+log = get_logger("breakable_cg")
 
 _INSTALLED = False
 _DEFAULT_BUCKETS = (64, 128, 256, 384, 512, 768, 1024)
 
 
 def blocking_copy_event_enabled() -> bool:
-    return (os.environ.get("Q4S_BLOCKING_COPY_EVENT", "0") or "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return env_bool("Q4S_BLOCKING_COPY_EVENT", False)
 
 
 def breakable_cg_enabled() -> bool:
-    return (os.environ.get("Q4S_BREAKABLE_CG", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_BREAKABLE_CG", True)
 
 
 def parse_bucket_sizes(raw: str | None = None) -> tuple[int, ...]:

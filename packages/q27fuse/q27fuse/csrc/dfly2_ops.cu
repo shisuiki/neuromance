@@ -389,37 +389,6 @@ k_stage_b_merge(const __half* __restrict__ o_in, const float* __restrict__ lse_c
 }
 
 // =================================================================================================
-// 7. dfly2_stage_c_prep: inp [B, 10240] = [hidden_norm(h_block[b*6 + slot]), embed_norm(e_prev[b])]
-// =================================================================================================
-__global__ void __launch_bounds__(256)
-k_stage_c_prep(const __half* __restrict__ h_block, const __half* __restrict__ e_prev,
-               const __half* __restrict__ h_norm_w, const __half* __restrict__ e_norm_w,
-               __half* __restrict__ inp, int slot, float eps) {
-  __shared__ float sm[8];
-  const int b = blockIdx.x;
-  const int is_e = blockIdx.y;   // 0 = hidden, 1 = embed
-  const int tid = threadIdx.x;
-
-  const __half* src = is_e ? (e_prev + (int64_t)b * H_DIM) : (h_block + (int64_t)(b * BLK + slot) * H_DIM);
-  const __half* w = is_e ? e_norm_w : h_norm_w;
-  __half2* dst = reinterpret_cast<__half2*>(inp + (int64_t)b * (2 * H_DIM) + (is_e ? H_DIM : 0));
-
-  float ss = 0.f;
-  const __half2* s2 = reinterpret_cast<const __half2*>(src);
-  for (int i = tid; i < H_DIM / 2; i += 256) {
-    const float2 v = __half22float2(s2[i]);
-    ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
-  }
-  const float inv = rsqrtf(bsum256(ss, sm) * (1.0f / (float)H_DIM) + eps);
-  const __half2* w2 = reinterpret_cast<const __half2*>(w);
-  for (int i = tid; i < H_DIM / 2; i += 256) {
-    const float2 xf = __half22float2(s2[i]);
-    const float2 wf = __half22float2(w2[i]);
-    dst[i] = __floats2half2_rn(xf.x * inv * (1.0f + wf.x), xf.y * inv * (1.0f + wf.y));
-  }
-}
-
-// =================================================================================================
 // 8. dfly2_stage_c_slot0_kv: k_blk_norm + RoPE on slot 0 kv [B, 512] -> blk_k/v_cache[b, 0, :]
 // =================================================================================================
 __global__ void __launch_bounds__(32)
@@ -1119,21 +1088,6 @@ void dfly2_stage_b_merge(torch::Tensor o_in, torch::Tensor lse_ctx, torch::Tenso
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_b_merge failed");
 }
 
-void dfly2_stage_c_prep(torch::Tensor h_block, torch::Tensor e_prev, torch::Tensor h_norm_w, torch::Tensor e_norm_w,
-                        torch::Tensor inp, int64_t slot, double eps) {
-  const int B = (int)e_prev.size(0);
-  if (B <= 0) return;
-  const at::cuda::CUDAGuard guard(e_prev.device());
-  dim3 grid((unsigned)B, 2u);
-  k_stage_c_prep<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __half*>(h_block.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(e_prev.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(h_norm_w.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(e_norm_w.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(inp.data_ptr<at::Half>()), (int)slot, (float)eps);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "dfly2_stage_c_prep failed");
-}
-
 void dfly2_stage_c_slot0_kv(torch::Tensor kv0, torch::Tensor anchor_pos, torch::Tensor k_blk_norm_w,
                             torch::Tensor blk_k, torch::Tensor blk_v, double eps) {
   const int B = (int)kv0.size(0);
@@ -1339,7 +1293,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_a_fuse_norm", &dfly2_stage_a_fuse_norm);
   m.def("stage_b_qk_prep", &dfly2_stage_b_qk_prep);
   m.def("stage_b_merge", &dfly2_stage_b_merge);
-  m.def("stage_c_prep", &dfly2_stage_c_prep);
   m.def("stage_c_prep_init", &dfly2_stage_c_prep_init);
   m.def("stage_c_norm_e", &dfly2_stage_c_norm_e);
   m.def("stage_c_slot0_kv", &dfly2_stage_c_slot0_kv);

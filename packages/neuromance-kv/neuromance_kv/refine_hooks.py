@@ -1,6 +1,6 @@
-"""Unified Host-UVA refinement slab discovery and transfer helpers.
+"""NEUROMANCE unified Host-UVA refinement slab discovery and transfer helpers.
 
-Honeycomb's V100 kernels (Q4S NVFP4 QSA, Q27 TS-QJL2, Inkling TS-QJL2) keep a
+NEUROMANCE's V100 kernels (Q4S NVFP4 QSA, Q27 TS-QJL2, Inkling TS-QJL2) keep a
 live 1:1 Host-UVA refinement slab indexed by GPU KV block ID outside vLLM's
 standard GPU KV cache tensors.  When a KV block is evicted from VRAM to Tier 1
 Host DRAM (and optionally cascaded to the Tier 2 NVMe Flash Ring), its exact
@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -155,33 +156,14 @@ def _q4s_host_slot_bytes() -> tuple[int, str]:
                 return 0, "off"
         kv_raw = (os.environ.get("Q4S_HOST_KV", "") or "").strip().lower()
         table = {
-            "v8": 288,
-            "v_int8": 288,
-            "none_int8": 288,
-            "v16": 512,
-            "v_fp16": 512,
-            "none_fp16": 512,
-            "int8": 576,
-            "i8": 576,
-            "i8i8": 576,
-            "q8": 576,
-            "i8f16": 800,
-            "k8v16": 800,
-            "int8_fp16": 800,
-            "f16i8": 800,
-            "k16v8": 800,
-            "fp16_int8": 800,
-            "fp16": 1024,
-            "f16": 1024,
-            "f16f16": 1024,
-            "half": 1024,
+            "v8": 288, "v_int8": 288, "none_int8": 288,
+            "v16": 512, "v_fp16": 512, "none_fp16": 512,
+            "int8": 576, "i8": 576, "i8i8": 576, "q8": 576,
+            "i8f16": 800, "k8v16": 800, "int8_fp16": 800,
+            "f16i8": 800, "k16v8": 800, "fp16_int8": 800,
+            "fp16": 1024, "f16": 1024, "f16f16": 1024, "half": 1024,
         }
-        if kv_raw in table:
-            sb = table[kv_raw]
-        elif raw == "v":
-            sb = 512
-        else:
-            sb = 1024
+        sb = table.get(kv_raw, 512 if raw == "v" else 1024)
         return sb, f"mode={raw}:kv={kv_raw or 'default'}:sb={sb}"
 
 
@@ -201,15 +183,10 @@ def _q27_host_sub_bytes() -> tuple[int, bool, str]:
     except Exception:
         kv_raw = (os.environ.get("Q27_TS_HOST_KV", "") or "").strip().lower()
         table = {
-            "": 5376,
-            "k6v4": 5376,
-            "int8": 9216,
-            "i8": 9216,
-            "i8i8": 9216,
-            "i8f16": 12800,
-            "f16i8": 12800,
-            "fp16": 16384,
-            "f16": 16384,
+            "": 5376, "k6v4": 5376,
+            "int8": 9216, "i8": 9216, "i8i8": 9216,
+            "i8f16": 12800, "f16i8": 12800,
+            "fp16": 16384, "f16": 16384,
         }
         sub_b = table.get(kv_raw, 5376)
         mtp_on = _env_truthy("Q27_TS_MTP", "1")
@@ -234,23 +211,11 @@ def _inkling_host_sub_bytes() -> tuple[int, str]:
         refine_on = refine_raw not in ("", "0", "false", "no", "off", "none")
         default_b = 8192 if refine_on else 2688
         table = {
-            "": default_b,
-            "k6v4": 2688,
-            "compact": 2688,
-            "int8": 4608,
-            "i8": 4608,
-            "i8i8": 4608,
-            "q8": 4608,
-            "i8f16": 6400,
-            "k8v16": 6400,
-            "int8_fp16": 6400,
-            "f16i8": 6400,
-            "k16v8": 6400,
-            "fp16_int8": 6400,
-            "fp16": 8192,
-            "f16": 8192,
-            "f16f16": 8192,
-            "half": 8192,
+            "": default_b, "k6v4": 2688, "compact": 2688,
+            "int8": 4608, "i8": 4608, "i8i8": 4608, "q8": 4608,
+            "i8f16": 6400, "k8v16": 6400, "int8_fp16": 6400,
+            "f16i8": 6400, "k16v8": 6400, "fp16_int8": 6400,
+            "fp16": 8192, "f16": 8192, "f16f16": 8192, "half": 8192,
         }
         sub_b = table.get(kv_raw, default_b)
         return sub_b, f"kv={kv_raw or ('fp16' if refine_on else 'k6v4')}:sub={sub_b}"
@@ -264,6 +229,110 @@ def _extract_layer_idx(name: str) -> int:
     return 10**9
 
 
+_Q4S_EXCLUDED_TOKENS = (
+    "indexer",
+    "compressed_key_cache",
+    "raw_key_cache",
+    "linear_attn",
+    ".ple",
+)
+
+
+def _build_refine_plan(
+    backend: str,
+    desc: str,
+    candidate_groups: list[tuple[int, int, tuple[str, ...]]],
+    factor: int,
+    per_layer_fn: Callable[[int], int],
+    layer_filter: Callable[[str], bool] | None = None,
+    *,
+    require_bs_mod16: bool = False,
+) -> RefinePlan | None:
+    groups: dict[int, RefineGroupSpec] = {}
+    for gid, bs, raw_layers in candidate_groups:
+        if bs <= 0 or (require_bs_mod16 and (bs % 16) != 0):
+            continue
+        layers = (
+            tuple(ln for ln in raw_layers if layer_filter(ln))
+            if layer_filter is not None
+            else raw_layers
+        )
+        if not layers:
+            continue
+        per_layer_gpu = per_layer_fn(bs)
+        groups[gid] = RefineGroupSpec(
+            group_idx=gid,
+            layer_names=layers,
+            per_layer_gpu_block_bytes=per_layer_gpu,
+            vllm_block_size=bs,
+            extra_cpu_bytes_per_block=len(layers) * per_layer_gpu * int(factor),
+        )
+    if not groups:
+        return None
+    sig = f"{backend}:{desc}:" + ",".join(
+        f"g{g}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
+        for g, s in sorted(groups.items())
+    )
+    return RefinePlan(backend=backend, groups=groups, signature=sig)
+
+
+def _discover_refine_plan_common(
+    groups: list[tuple[int, int, tuple[str, ...]]],
+    hints: tuple[bool, bool, bool],
+    factor: int,
+) -> RefinePlan:
+    is_q4s, is_q27, is_inkling = hints
+
+    # 1. Q4S NVFP4 QSA Host-UVA refinement slab
+    if is_q4s:
+        slot_b, desc = _q4s_host_slot_bytes()
+        if slot_b > 0:
+            plan = _build_refine_plan(
+                "q4s",
+                desc,
+                groups,
+                factor,
+                lambda bs: bs * slot_b,
+                lambda ln: all(tok not in ln for tok in _Q4S_EXCLUDED_TOKENS),
+            )
+            if plan is not None:
+                return plan
+
+    # 2. Q27 TS-QJL2 Host-UVA slab
+    if is_q27 or _env_truthy("Q27_TS_QJL2", "0"):
+        sub_b, mtp_on, desc = _q27_host_sub_bytes()
+        if sub_b > 0:
+            plan = _build_refine_plan(
+                "q27",
+                desc,
+                groups,
+                factor,
+                lambda bs: (bs // 16) * sub_b,
+                lambda ln: "linear_attn" not in ln and (("mtp" not in ln.lower()) or mtp_on),
+                require_bs_mod16=True,
+            )
+            if plan is not None:
+                return plan
+
+    # 3. Inkling TS-QJL2 Host-UVA slab (2 local KV heads per FullAttention layer)
+    if is_inkling or _env_truthy("INKLING_TS_QJL2", "0"):
+        sub_b, desc = _inkling_host_sub_bytes()
+        if sub_b > 0:
+            # Inkling allocates total_sub_h = num_blocks * (block_size // 16) * 2
+            plan = _build_refine_plan(
+                "inkling",
+                desc,
+                groups,
+                factor,
+                lambda bs: (bs // 16) * 2 * sub_b,
+                require_bs_mod16=True,
+            )
+            if plan is not None:
+                return plan
+
+    return RefinePlan(backend="none", groups={}, signature="refine=none")
+
+
 def discover_refine_plan(
     vllm_config: Any,
     kv_cache_config: Any,
@@ -275,137 +344,31 @@ def discover_refine_plan(
         return RefinePlan(backend="none", groups={}, signature="refine=disabled")
 
     archs, model_type = _model_hints(vllm_config)
-    is_q4s = ("qwen4" in archs) or ("qwen4" in model_type) or ("qwen38_flash" in model_type)
-    is_q27 = (
-        ("qwen3next" in archs)
-        or ("qwen3_next" in model_type)
-        or ("qwen3_5" in model_type)
-        or ("qwen35" in archs)
+    hint_str = f"{archs} {model_type}"
+    is_q27 = any(k in hint_str for k in ("qwen3next", "qwen3_next", "qwen3_5", "qwen35"))
+    is_inkling = "inkling" in hint_str
+    has_qsa_idx = any(
+        "indexer.compressed_key_cache" in ln
+        for g in kv_cache_config.kv_cache_groups
+        for ln in g.layer_names
     )
-    is_inkling = ("inkling" in archs) or ("inkling" in model_type)
+    is_q4s = any(k in hint_str for k in ("qwen4", "qwen38_flash")) or (
+        not is_q27 and not is_inkling and has_qsa_idx
+    )
 
-    # 1. Q4S NVFP4 QSA Host-UVA refinement slab
-    if is_q4s or (
-        not is_q27
-        and not is_inkling
-        and any("indexer.compressed_key_cache" in ln for g in kv_cache_config.kv_cache_groups for ln in g.layer_names)
-    ):
-        slot_b, desc = _q4s_host_slot_bytes()
-        if slot_b > 0:
-            groups: dict[int, RefineGroupSpec] = {}
-            for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-                if not group.kv_cache_spec.prefix_cacheable:
-                    continue
-                inner = _unwrap_group_spec(group.kv_cache_spec)
-                if _is_mamba_or_sliding_spec(inner):
-                    continue
-                qsa_layers = tuple(
-                    ln
-                    for ln in group.layer_names
-                    if "indexer" not in ln
-                    and "compressed_key_cache" not in ln
-                    and "raw_key_cache" not in ln
-                )
-                if not qsa_layers:
-                    continue
-                bs = int(group.kv_cache_spec.block_size)
-                per_layer_gpu = bs * slot_b
-                extra_cpu = len(qsa_layers) * per_layer_gpu * int(block_size_factor)
-                groups[gid] = RefineGroupSpec(
-                    group_idx=gid,
-                    layer_names=qsa_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"q4s:{desc}:"
-                    + ",".join(
-                        f"g{g}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for g, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="q4s", groups=groups, signature=sig)
+    candidate_groups: list[tuple[int, int, tuple[str, ...]]] = []
+    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+        if not group.kv_cache_spec.prefix_cacheable:
+            continue
+        if _is_mamba_or_sliding_spec(_unwrap_group_spec(group.kv_cache_spec)):
+            continue
+        candidate_groups.append(
+            (gid, int(group.kv_cache_spec.block_size), tuple(group.layer_names))
+        )
 
-    # 2. Q27 TS-QJL2 Host-UVA slab
-    if is_q27 or _env_truthy("Q27_TS_QJL2", "0"):
-        sub_b, mtp_on, desc = _q27_host_sub_bytes()
-        if sub_b > 0:
-            groups = {}
-            for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-                if not group.kv_cache_spec.prefix_cacheable:
-                    continue
-                inner = _unwrap_group_spec(group.kv_cache_spec)
-                if _is_mamba_or_sliding_spec(inner):
-                    continue
-                bs = int(group.kv_cache_spec.block_size)
-                if bs <= 0 or (bs % 16) != 0:
-                    continue
-                attn_layers = tuple(
-                    ln
-                    for ln in group.layer_names
-                    if ("mtp" not in ln.lower()) or mtp_on
-                )
-                if not attn_layers:
-                    continue
-                per_layer_gpu = (bs // 16) * sub_b
-                extra_cpu = len(attn_layers) * per_layer_gpu * int(block_size_factor)
-                groups[gid] = RefineGroupSpec(
-                    group_idx=gid,
-                    layer_names=attn_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"q27:{desc}:"
-                    + ",".join(
-                        f"g{g}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for g, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="q27", groups=groups, signature=sig)
-
-    # 3. Inkling TS-QJL2 Host-UVA slab (2 local KV heads per FullAttention layer)
-    if is_inkling or _env_truthy("INKLING_TS_QJL2", "0"):
-        sub_b, desc = _inkling_host_sub_bytes()
-        if sub_b > 0:
-            groups = {}
-            for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-                if not group.kv_cache_spec.prefix_cacheable:
-                    continue
-                inner = _unwrap_group_spec(group.kv_cache_spec)
-                if _is_mamba_or_sliding_spec(inner):
-                    continue
-                bs = int(group.kv_cache_spec.block_size)
-                if bs <= 0 or (bs % 16) != 0:
-                    continue
-                attn_layers = tuple(group.layer_names)
-                if not attn_layers:
-                    continue
-                # Inkling allocates total_sub_h = num_blocks * (block_size // 16) * 2
-                per_layer_gpu = (bs // 16) * 2 * sub_b
-                extra_cpu = len(attn_layers) * per_layer_gpu * int(block_size_factor)
-                groups[gid] = RefineGroupSpec(
-                    group_idx=gid,
-                    layer_names=attn_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"inkling:{desc}:"
-                    + ",".join(
-                        f"g{g}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for g, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="inkling", groups=groups, signature=sig)
-
-    return RefinePlan(backend="none", groups={}, signature="refine=none")
+    return _discover_refine_plan_common(
+        candidate_groups, (is_q4s, is_q27, is_inkling), block_size_factor
+    )
 
 
 def discover_refine_plan_v035(
@@ -426,137 +389,226 @@ def discover_refine_plan_v035(
         getattr(getattr(config, "cache", None), "blocks_per_chunk", 1) or 1
     )
 
-    is_q4s = (
-        "qwen4" in model_name
-        or "qwen38_flash" in model_name
-        or any(
-            "indexer.compressed_key_cache" in ln
-            for g in cfg_groups
-            for ln in getattr(g, "layer_names", ())
-        )
+    has_qsa_idx = any(
+        "indexer.compressed_key_cache" in ln
+        for g in cfg_groups
+        for ln in getattr(g, "layer_names", ())
     )
-    is_q27 = (
-        ("qwen3_next" in model_name)
-        or ("qwen3-next" in model_name)
-        or ("qwen3.8-27b" in model_name)
-        or ("qwen3_5" in model_name)
-        or ("qwen3.5" in model_name)
+    is_q4s = any(k in model_name for k in ("qwen4", "qwen38_flash")) or has_qsa_idx
+    is_q27 = any(
+        k in model_name
+        for k in ("qwen3_next", "qwen3-next", "qwen3.8-27b", "qwen3_5", "qwen3.5")
     )
     is_inkling = "inkling" in model_name
 
-    # 1. Q4S NVFP4 QSA Host-UVA refinement slab
-    if is_q4s:
-        slot_b, desc = _q4s_host_slot_bytes()
-        if slot_b > 0:
-            groups: dict[int, RefineGroupSpec] = {}
-            for pos, g in enumerate(cfg_groups):
-                # Full-attention groups have sliding_window_size_in_chunks is None
-                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
-                    continue
-                qsa_layers = tuple(
-                    ln
-                    for ln in getattr(g, "layer_names", ())
-                    if "indexer" not in ln
-                    and "compressed_key_cache" not in ln
-                    and "raw_key_cache" not in ln
-                    and "linear_attn" not in ln
-                    and ".ple" not in ln
-                )
-                if not qsa_layers:
-                    continue
-                bs = int(getattr(g, "tokens_per_block", 0) or 0)
-                if bs <= 0:
-                    continue
-                per_layer_gpu = bs * slot_b
-                extra_cpu = len(qsa_layers) * per_layer_gpu * blocks_per_chunk
-                groups[pos] = RefineGroupSpec(
-                    group_idx=pos,
-                    layer_names=qsa_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"q4s:{desc}:"
-                    + ",".join(
-                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for p, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="q4s", groups=groups, signature=sig)
+    # Full-attention groups have sliding_window_size_in_chunks is None
+    candidate_groups = [
+        (
+            pos,
+            int(getattr(g, "tokens_per_block", 0) or 0),
+            tuple(getattr(g, "layer_names", ())),
+        )
+        for pos, g in enumerate(cfg_groups)
+        if getattr(g, "sliding_window_size_in_chunks", None) is None
+    ]
+    return _discover_refine_plan_common(
+        candidate_groups, (is_q4s, is_q27, is_inkling), blocks_per_chunk
+    )
 
-    # 2. Q27 TS-QJL2 Host-UVA slab
-    if is_q27 or _env_truthy("Q27_TS_QJL2", "0"):
-        sub_b, mtp_on, desc = _q27_host_sub_bytes()
-        if sub_b > 0:
-            groups = {}
-            for pos, g in enumerate(cfg_groups):
-                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
-                    continue
-                bs = int(getattr(g, "tokens_per_block", 0) or 0)
-                if bs <= 0 or (bs % 16) != 0:
-                    continue
-                attn_layers = tuple(
-                    ln
-                    for ln in getattr(g, "layer_names", ())
-                    if "linear_attn" not in ln and (("mtp" not in ln.lower()) or mtp_on)
-                )
-                if not attn_layers:
-                    continue
-                per_layer_gpu = (bs // 16) * sub_b
-                extra_cpu = len(attn_layers) * per_layer_gpu * blocks_per_chunk
-                groups[pos] = RefineGroupSpec(
-                    group_idx=pos,
-                    layer_names=attn_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"q27:{desc}:"
-                    + ",".join(
-                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for p, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="q27", groups=groups, signature=sig)
 
-    # 3. Inkling TS-QJL2 Host-UVA slab
-    if is_inkling or _env_truthy("INKLING_TS_QJL2", "0"):
-        sub_b, desc = _inkling_host_sub_bytes()
-        if sub_b > 0:
-            groups = {}
-            for pos, g in enumerate(cfg_groups):
-                if getattr(g, "sliding_window_size_in_chunks", None) is not None:
-                    continue
-                bs = int(getattr(g, "tokens_per_block", 0) or 0)
-                if bs <= 0 or (bs % 16) != 0:
-                    continue
-                attn_layers = tuple(getattr(g, "layer_names", ()))
-                if not attn_layers:
-                    continue
-                per_layer_gpu = (bs // 16) * 2 * sub_b
-                extra_cpu = len(attn_layers) * per_layer_gpu * blocks_per_chunk
-                groups[pos] = RefineGroupSpec(
-                    group_idx=pos,
-                    layer_names=attn_layers,
-                    per_layer_gpu_block_bytes=per_layer_gpu,
-                    vllm_block_size=bs,
-                    extra_cpu_bytes_per_block=extra_cpu,
-                )
-            if groups:
-                sig = (
-                    f"inkling:{desc}:"
-                    + ",".join(
-                        f"g{p}:n={len(s.layer_names)}:bpb={s.per_layer_gpu_block_bytes}"
-                        for p, s in sorted(groups.items())
-                    )
-                )
-                return RefinePlan(backend="inkling", groups=groups, signature=sig)
+def _as_slab_view(
+    raw: torch.Tensor,
+    backend_label: str,
+    lname: str,
+    num_gpu_blocks: int,
+    per_layer_b: int,
+) -> torch.Tensor:
+    expected = num_gpu_blocks * per_layer_b
+    nbytes = int(raw.numel()) * int(raw.element_size())
+    if nbytes != expected:
+        raise RuntimeError(
+            f"honeycomb_kv: {backend_label} Host-UVA byte mismatch on {lname}: "
+            f"slab={nbytes} B != expected={expected} B "
+            f"(num_gpu_blocks={num_gpu_blocks}, per_layer_b={per_layer_b})"
+        )
+    return raw.view(torch.int8).view(num_gpu_blocks, per_layer_b)
 
-    return RefinePlan(backend="none", groups={}, signature="refine=none")
+
+def _maybe_append_hot_map(
+    hot_map_views: list[torch.Tensor], hm: torch.Tensor | None, num_gpu_blocks: int
+) -> None:
+    if hm is not None and int(hm.numel()) % num_gpu_blocks == 0:
+        hot_map_views.append(hm.view(num_gpu_blocks, -1))
+
+
+def _resolve_q4s_layers(
+    gs: RefineGroupSpec,
+    num_gpu_blocks: int,
+    gpu_group_sample_tensor: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    del gpu_group_sample_tensor
+    from q4sfuse import qsa_nvfp4 as _qsa
+
+    reg = _qsa.Q4S_NVFP4_REGISTRY
+    by_name = {st.layer_name: st for st in reg.values()}
+    by_lid = {int(st.layer_id): st for st in reg.values()}
+
+    slab_views: list[torch.Tensor] = []
+    for lname in gs.layer_names:
+        st = by_name.get(lname) or by_lid.get(_extract_layer_idx(lname))
+        if st is None or st.host_kv16 is None:
+            raise RuntimeError(
+                f"honeycomb_kv: Q4S Host-UVA slab for {lname!r} not initialized yet "
+                f"(registry keys={sorted(reg.keys())})"
+            )
+        slab_views.append(
+            _as_slab_view(
+                st.host_kv16, "Q4S", lname, num_gpu_blocks, gs.per_layer_gpu_block_bytes
+            )
+        )
+    return slab_views, []
+
+
+def _resolve_q27_layers(
+    gs: RefineGroupSpec,
+    num_gpu_blocks: int,
+    gpu_group_sample_tensor: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    from q27fuse import ts_qjl2 as _ts
+
+    by_name: dict[str, Any] = {}
+    by_tag: dict[str, Any] = {}
+    for owner in list(_ts._ACTIVE_OWNERS):
+        ln = getattr(getattr(owner, "attn", None), "layer_name", None)
+        if ln:
+            by_name[str(ln)] = owner
+        tag = getattr(owner, "_ts_tag", None)
+        if tag:
+            by_tag[str(tag)] = owner
+
+    slab_views: list[torch.Tensor] = []
+    hot_map_views: list[torch.Tensor] = []
+    for lname in gs.layer_names:
+        owner = by_name.get(lname)
+        if owner is None:
+            tag = "mtp0" if "mtp" in lname.lower() else f"L{_extract_layer_idx(lname)}"
+            owner = by_tag.get(tag)
+        if owner is None:
+            raise RuntimeError(
+                f"honeycomb_kv: Q27 TS-QJL2 owner not found for {lname!r} "
+                f"(known={sorted(by_name.keys()) or sorted(by_tag.keys())})"
+            )
+        if owner._ts_host_slab is None and gpu_group_sample_tensor is not None:
+            # Eager fallback if no CUDA graph capture ran before a warm-ring load
+            dummy_k = torch.empty(
+                (num_gpu_blocks, gs.vllm_block_size),
+                dtype=torch.uint8,
+                device=gpu_group_sample_tensor.device,
+            )
+            _ts._ensure_tiered_pool(owner, dummy_k)
+        if owner._ts_host_slab is None:
+            raise RuntimeError(
+                f"honeycomb_kv: Q27 Host-UVA slab for {lname!r} is still None"
+            )
+        slab_views.append(
+            _as_slab_view(
+                owner._ts_host_slab,
+                "Q27",
+                lname,
+                num_gpu_blocks,
+                gs.per_layer_gpu_block_bytes,
+            )
+        )
+        _maybe_append_hot_map(
+            hot_map_views, getattr(owner, "_ts_hot_map", None), num_gpu_blocks
+        )
+    return slab_views, hot_map_views
+
+
+def _index_inkling_owners(owners: list[Any]) -> dict[str, tuple[Any, int]]:
+    by_name: dict[str, tuple[Any, int]] = {}
+    for o in owners:
+        pfx = getattr(o, "prefix", None)
+        if not pfx:
+            continue
+        pfx_s = str(pfx)
+        by_name[pfx_s] = (o, 0)
+        n_passes = int(
+            getattr(o, "num_passes", 1 + len(getattr(o, "pass_caches", ())))
+        )
+        for p in range(n_passes):
+            by_name[f"{pfx_s}.pass{p}"] = (o, p)
+        for p_idx, pc in enumerate(getattr(o, "pass_caches", ()), start=1):
+            pc_pfx = getattr(pc, "prefix", None)
+            if pc_pfx:
+                by_name[str(pc_pfx)] = (o, p_idx)
+    return by_name
+
+
+def _resolve_inkling_layers(
+    gs: RefineGroupSpec,
+    num_gpu_blocks: int,
+    gpu_group_sample_tensor: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    from inkling_v100.ops import attn_rel_ts_qjl2_cuda as _ink
+
+    by_name = _index_inkling_owners(list(_ink._ACTIVE_OWNERS))
+    slab_views: list[torch.Tensor] = []
+    hot_map_views: list[torch.Tensor] = []
+
+    for lname in gs.layer_names:
+        hit = by_name.get(lname)
+        if hit is None:
+            raise RuntimeError(
+                f"honeycomb_kv: Inkling TS-QJL2 owner not found for {lname!r} "
+                f"(known={sorted(by_name.keys())})"
+            )
+        owner, pass_idx = hit
+        eff_pass = (
+            0
+            if (getattr(owner, "elr_global_kv", False) or not getattr(owner, "pass_caches", ()))
+            else pass_idx
+        )
+        pools = getattr(owner, "_ts_pools", None)
+        pool = pools.get(eff_pass) if pools is not None else None
+        if pool is None:
+            # Eager fallback if no CUDA graph capture ran before a warm-ring load
+            _, kvc = owner._pass_cache(pass_idx)
+            kc = None
+            if isinstance(kvc, torch.Tensor) and kvc.numel() > 0:
+                kc, _ = owner._split_kv_cache(kvc)
+            elif gpu_group_sample_tensor is not None:
+                kc = torch.empty(
+                    (num_gpu_blocks, gs.vllm_block_size),
+                    dtype=torch.uint8,
+                    device=gpu_group_sample_tensor.device,
+                )
+            if kc is not None:
+                pool = _ink.ensure_ts_pool(owner, pass_idx, kc)
+        if pool is None:
+            raise RuntimeError(
+                f"honeycomb_kv: Inkling TS-QJL2 pool not initialized for {lname!r} (pass={pass_idx})"
+            )
+        slab_views.append(
+            _as_slab_view(
+                pool[0], "Inkling", lname, num_gpu_blocks, gs.per_layer_gpu_block_bytes
+            )
+        )
+        _maybe_append_hot_map(hot_map_views, pool[2], num_gpu_blocks)
+    return slab_views, hot_map_views
+
+
+_BACKEND_RESOLVERS: dict[
+    str,
+    Callable[
+        [RefineGroupSpec, int, torch.Tensor | None],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ],
+] = {
+    "q4s": _resolve_q4s_layers,
+    "q27": _resolve_q27_layers,
+    "inkling": _resolve_inkling_layers,
+}
 
 
 def resolve_refine_group(
@@ -566,162 +618,12 @@ def resolve_refine_group(
     gpu_group_sample_tensor: torch.Tensor | None = None,
 ) -> ResolvedRefineGroup:
     """Lazily resolve live Host-UVA slab tensors for ``group_idx`` on a Worker."""
+    resolver = _BACKEND_RESOLVERS.get(plan.backend)
+    if resolver is None:
+        raise RuntimeError(f"honeycomb_kv: unknown refine backend {plan.backend!r}")
     gs = plan.groups[group_idx]
     per_layer_b = gs.per_layer_gpu_block_bytes
-    expected_total_bytes = num_gpu_blocks * per_layer_b
-
-    slab_views: list[torch.Tensor] = []
-    hot_map_views: list[torch.Tensor] = []
-
-    if plan.backend == "q4s":
-        from q4sfuse import qsa_nvfp4 as _qsa
-
-        reg = _qsa.Q4S_NVFP4_REGISTRY
-        by_name = {st.layer_name: st for st in reg.values()}
-        by_lid = {int(st.layer_id): st for st in reg.values()}
-
-        for lname in gs.layer_names:
-            st = by_name.get(lname)
-            if st is None:
-                st = by_lid.get(_extract_layer_idx(lname))
-            if st is None or st.host_kv16 is None:
-                raise RuntimeError(
-                    f"honeycomb_kv: Q4S Host-UVA slab for {lname!r} not initialized yet "
-                    f"(registry keys={sorted(reg.keys())})"
-                )
-            raw = st.host_kv16
-            nbytes = int(raw.numel()) * int(raw.element_size())
-            if nbytes != expected_total_bytes:
-                raise RuntimeError(
-                    f"honeycomb_kv: Q4S Host-UVA byte mismatch on {lname}: "
-                    f"slab={nbytes} B != expected={expected_total_bytes} B "
-                    f"(num_gpu_blocks={num_gpu_blocks}, per_layer_b={per_layer_b})"
-                )
-            slab_views.append(
-                raw.view(torch.int8).view(num_gpu_blocks, per_layer_b)
-            )
-
-    elif plan.backend == "q27":
-        from q27fuse import ts_qjl2 as _ts
-
-        owners = list(_ts._ACTIVE_OWNERS)
-        by_name: dict[str, Any] = {}
-        by_tag: dict[str, Any] = {}
-        for owner in owners:
-            attn_mod = getattr(owner, "attn", None)
-            ln = getattr(attn_mod, "layer_name", None)
-            if ln:
-                by_name[str(ln)] = owner
-            tag = getattr(owner, "_ts_tag", None)
-            if tag:
-                by_tag[str(tag)] = owner
-
-        for lname in gs.layer_names:
-            owner = by_name.get(lname)
-            if owner is None:
-                tag = "mtp0" if "mtp" in lname.lower() else f"L{_extract_layer_idx(lname)}"
-                owner = by_tag.get(tag)
-            if owner is None:
-                raise RuntimeError(
-                    f"honeycomb_kv: Q27 TS-QJL2 owner not found for {lname!r} "
-                    f"(known={sorted(by_name.keys()) or sorted(by_tag.keys())})"
-                )
-            if owner._ts_host_slab is None:
-                # Eager fallback if no CUDA graph capture ran before a warm-ring load
-                if gpu_group_sample_tensor is not None:
-                    dummy_k = torch.empty(
-                        (num_gpu_blocks, gs.vllm_block_size),
-                        dtype=torch.uint8,
-                        device=gpu_group_sample_tensor.device,
-                    )
-                    _ts._ensure_tiered_pool(owner, dummy_k)
-                if owner._ts_host_slab is None:
-                    raise RuntimeError(
-                        f"honeycomb_kv: Q27 Host-UVA slab for {lname!r} is still None"
-                    )
-            raw = owner._ts_host_slab
-            nbytes = int(raw.numel()) * int(raw.element_size())
-            if nbytes != expected_total_bytes:
-                raise RuntimeError(
-                    f"honeycomb_kv: Q27 Host-UVA byte mismatch on {lname}: "
-                    f"slab={nbytes} B != expected={expected_total_bytes} B "
-                    f"(num_gpu_blocks={num_gpu_blocks}, per_layer_b={per_layer_b})"
-                )
-            slab_views.append(
-                raw.view(torch.int8).view(num_gpu_blocks, per_layer_b)
-            )
-            hm = getattr(owner, "_ts_hot_map", None)
-            if hm is not None and int(hm.numel()) % num_gpu_blocks == 0:
-                hot_map_views.append(hm.view(num_gpu_blocks, -1))
-
-    elif plan.backend == "inkling":
-        from inkling_v100.ops import attn_rel_ts_qjl2_cuda as _ink
-
-        owners = list(_ink._ACTIVE_OWNERS)
-        by_name: dict[str, tuple[Any, int]] = {}
-        for o in owners:
-            pfx = getattr(o, "prefix", None)
-            if pfx:
-                pfx_s = str(pfx)
-                by_name[pfx_s] = (o, 0)
-                n_passes = int(
-                    getattr(o, "num_passes", 1 + len(getattr(o, "pass_caches", ())))
-                )
-                for p in range(n_passes):
-                    by_name[f"{pfx_s}.pass{p}"] = (o, p)
-                for p_idx, pc in enumerate(getattr(o, "pass_caches", ()), start=1):
-                    pc_pfx = getattr(pc, "prefix", None)
-                    if pc_pfx:
-                        by_name[str(pc_pfx)] = (o, p_idx)
-
-        for lname in gs.layer_names:
-            hit = by_name.get(lname)
-            if hit is None:
-                raise RuntimeError(
-                    f"honeycomb_kv: Inkling TS-QJL2 owner not found for {lname!r} "
-                    f"(known={sorted(by_name.keys())})"
-                )
-            owner, pass_idx = hit
-            eff_pass = (
-                0
-                if (getattr(owner, "elr_global_kv", False) or not getattr(owner, "pass_caches", ()))
-                else pass_idx
-            )
-            pools = getattr(owner, "_ts_pools", None)
-            pool = pools.get(eff_pass) if pools is not None else None
-            if pool is None:
-                # Eager fallback if no CUDA graph capture ran before a warm-ring load
-                _, kvc = owner._pass_cache(pass_idx)
-                kc = None
-                if isinstance(kvc, torch.Tensor) and kvc.numel() > 0:
-                    kc, _ = owner._split_kv_cache(kvc)
-                elif gpu_group_sample_tensor is not None:
-                    kc = torch.empty(
-                        (num_gpu_blocks, gs.vllm_block_size),
-                        dtype=torch.uint8,
-                        device=gpu_group_sample_tensor.device,
-                    )
-                if kc is not None:
-                    pool = _ink.ensure_ts_pool(owner, pass_idx, kc)
-            if pool is None:
-                raise RuntimeError(
-                    f"honeycomb_kv: Inkling TS-QJL2 pool not initialized for {lname!r} (pass={pass_idx})"
-                )
-            raw = pool[0]
-            nbytes = int(raw.numel()) * int(raw.element_size())
-            if nbytes != expected_total_bytes:
-                raise RuntimeError(
-                    f"honeycomb_kv: Inkling Host-UVA byte mismatch on {lname}: "
-                    f"slab={nbytes} B != expected={expected_total_bytes} B"
-                )
-            slab_views.append(
-                raw.view(torch.int8).view(num_gpu_blocks, per_layer_b)
-            )
-            hm = pool[2]
-            if hm is not None and int(hm.numel()) % num_gpu_blocks == 0:
-                hot_map_views.append(hm.view(num_gpu_blocks, -1))
-    else:
-        raise RuntimeError(f"honeycomb_kv: unknown refine backend {plan.backend!r}")
+    slab_views, hot_map_views = resolver(gs, num_gpu_blocks, gpu_group_sample_tensor)
 
     logger.info(
         "honeycomb_kv: resolved %s Host-UVA slabs for group=%d (%d layers, %.2f MiB/block, hot_maps=%d)",

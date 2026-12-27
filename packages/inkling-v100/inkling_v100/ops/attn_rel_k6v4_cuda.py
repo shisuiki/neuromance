@@ -4,50 +4,40 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
-import pathlib
 from typing import Any
 
 import torch
 
-from .attn_rel_dec_cuda import plan_rel_decode_splits, preallocate_workspace as preallocate_dec_ws
+from ._attn_kv_quant_base import (
+    ETILE,
+    ExactPoolTuple,
+    ensure_exact_pool as _ensure_exact_pool,
+    env_aligned_tile,
+    env_flag_on,
+    plan_and_alloc_decode_ws,
+    register_exact_owner,
+    unpack_exact_pool_read,
+    unpack_exact_pool_write,
+)
+from ._cuda_loader import get_linear_slots, load_ext
 
 _EXT: Any = None
-_LINEAR_SLOTS: dict[tuple[str, int | None], torch.Tensor] = {}
-_EMPTY_F32_BY_DEV: dict[tuple[str, int | None], torch.Tensor] = {}
 _ACTIVE_OWNERS: list[Any] = []
 _PREALLOC_INSTALLED = False
-ETILE = 16
 HALF_B = 84
 
 
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda", "/usr/local/cuda-12.9", "/usr/local/cuda-12.8", "/usr/local/cuda-12"):
-        if (pathlib.Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(pathlib.Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
 def k6v4_global_enabled() -> bool:
-    raw = os.environ.get("INKLING_K6V4", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return env_flag_on("INKLING_K6V4", "0")
 
 
 def k6v4_sinks_cfg() -> int:
-    v = int(os.environ.get("INKLING_K6V4_SINKS", "64") or "0")
-    return ((v + ETILE - 1) & ~(ETILE - 1)) if v > 0 else 0
+    return env_aligned_tile("INKLING_K6V4_SINKS", "64", ETILE)
 
 
 def k6v4_recent_cfg() -> int:
-    v = int(os.environ.get("INKLING_K6V4_RECENT", "256") or "0")
-    return ((v + ETILE - 1) & ~(ETILE - 1)) if v > 0 else 0
+    return env_aligned_tile("INKLING_K6V4_RECENT", "256", ETILE)
 
 
 def _pool_slots_override() -> int:
@@ -60,61 +50,16 @@ def layer_seeds(prefix: str, pass_idx: int, tp_rank: int) -> tuple[int, int]:
     return int.from_bytes(hk[:4], "little"), int.from_bytes(hv[:4], "little")
 
 
-def _ext_dir() -> pathlib.Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = pathlib.Path(env_dir)
-    else:
-        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def load_attn_rel_k6v4_ext(verbose: bool = False) -> Any:
     """Build (if needed) and import `inkling_attn_rel_k6v4` from `csrc/attn_rel_k6v4.cu`."""
     global _EXT
-    if _EXT is not None:
-        return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_k6v4.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_attn_rel_k6v4",
-        sources=[csrc_path],
-        build_dir=_ext_dir() / "attn_rel_k6v4",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
-        verbose=verbose,
-    )
+    if _EXT is None:
+        _EXT = load_ext("inkling_attn_rel_k6v4", "attn_rel_k6v4.cu", "attn_rel_k6v4", verbose=verbose)
     return _EXT
 
 
 def get_k6v4_linear_slots(num_tokens: int, device: torch.device) -> torch.Tensor:
-    key = (device.type, device.index)
-    ls = _LINEAR_SLOTS.get(key)
-    if ls is None or ls.numel() < num_tokens:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(f"K6V4 linear_slots buffer too small for {num_tokens} tokens in capture")
-        ls = torch.arange(max(num_tokens, 8192), dtype=torch.int64, device=device)
-        _LINEAR_SLOTS[key] = ls
-    return ls[:num_tokens]
-
-
-def _get_empty_f32(device: torch.device) -> torch.Tensor:
-    key = (device.type, device.index)
-    t = _EMPTY_F32_BY_DEV.get(key)
-    if t is None:
-        if torch.cuda.is_current_stream_capturing():
-            return torch.empty((0,), dtype=torch.float32, device=device)
-        t = torch.empty((0,), dtype=torch.float32, device=device)
-        _EMPTY_F32_BY_DEV[key] = t
-    return t
+    return get_linear_slots(num_tokens, device, tag="K6V4 linear_slots")
 
 
 def ensure_exact_pool(
@@ -122,46 +67,17 @@ def ensure_exact_pool(
     pass_idx: int,
     key_cache: torch.Tensor,
     max_num_seqs: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None:
+) -> ExactPoolTuple | None:
     """Return per-(layer, pass) ExactVPool buffers, allocating lazily before CUDA graph capture."""
-    sinks = int(owner_mod._k6v4_sinks)
-    recent = int(owner_mod._k6v4_recent)
-    if sinks <= 0 and recent <= 0:
-        return None
-    eff_pass = 0 if (owner_mod.elr_global_kv or not owner_mod.pass_caches) else pass_idx
-    pools = owner_mod._k6v4_pools
-    num_blocks = int(key_cache.shape[0])
-    page = int(key_cache.shape[1])
-    total_sub = num_blocks * (page // ETILE)
-    cur = pools.get(eff_pass)
-    if cur is not None and cur[0].numel() == total_sub:
-        return cur
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("attn_rel_k6v4_cuda: ExactVPool cannot be allocated inside CUDA graph capture")
-    dev = key_cache.device
-    ovr = _pool_slots_override()
-    s_tiles = sinks // ETILE
-    r_tiles = (recent // ETILE + 2) if recent > 0 else 0
-    if ovr > 0:
-        if s_tiles > 0 and r_tiles > 0:
-            n_sink = max(s_tiles * 4, int(ovr * s_tiles / (s_tiles + r_tiles)))
-            n_rec = max(r_tiles * 4, ovr - n_sink)
-        elif s_tiles > 0:
-            n_sink, n_rec = ovr, 0
-        else:
-            n_sink, n_rec = 0, ovr
-    else:
-        n_sink = min(256, max(32, max_num_seqs) * s_tiles) if s_tiles > 0 else 0
-        n_rec = min(768, max(32, max_num_seqs) * r_tiles) if r_tiles > 0 else 0
-    n_tot = n_sink + n_rec
-    em = torch.full((total_sub,), -1, dtype=torch.int32, device=dev)
-    eo = torch.full((n_tot,), -1, dtype=torch.int32, device=dev)
-    es = torch.zeros((n_tot,), dtype=torch.int64, device=dev)
-    ev = torch.empty((n_tot, ETILE, 2, 128), dtype=torch.uint8, device=dev)
-    ec = torch.zeros((2,), dtype=torch.int32, device=dev)
-    res = (em, eo, es, ev, ec, n_sink, n_rec)
-    pools[eff_pass] = res
-    return res
+    return _ensure_exact_pool(
+        owner_mod,
+        pass_idx,
+        key_cache,
+        attr_prefix="_k6v4_",
+        mode_tag="attn_rel_k6v4_cuda",
+        pool_slots_override=_pool_slots_override(),
+        max_num_seqs=max_num_seqs,
+    )
 
 
 def get_pass_seeds(owner_mod: Any, pass_idx: int) -> tuple[int, int]:
@@ -175,42 +91,18 @@ def get_pass_seeds(owner_mod: Any, pass_idx: int) -> tuple[int, int]:
 
 def register_k6v4_owner(owner_mod: Any) -> None:
     global _PREALLOC_INSTALLED
-    if owner_mod not in _ACTIVE_OWNERS:
-        _ACTIVE_OWNERS.append(owner_mod)
     if _PREALLOC_INSTALLED:
+        if owner_mod not in _ACTIVE_OWNERS:
+            _ACTIVE_OWNERS.append(owner_mod)
         return
-    try:
-        from vllm.v1.worker.gpu import cudagraph_utils as CU
-
-        M = CU.CudaGraphManager
-        if not getattr(M, "_inkling_k6v4_prealloc", False):
-            prev = M.capture
-
-            def capture(self, *a, **kw):
-                try:
-                    dev = torch.device(self.device) if not isinstance(self.device, torch.device) else self.device
-                    if dev.type == "cuda":
-                        get_k6v4_linear_slots(8192, dev)
-                        preallocate_dec_ws(slots=65536, device=dev)
-                        cfg = getattr(self, "vllm_config", None)
-                        mseqs = int(cfg.scheduler_config.max_num_seqs) if cfg is not None else 64
-                        for owner in _ACTIVE_OWNERS:
-                            n_p = 1 if (owner.elr_global_kv or not owner.pass_caches) else len(owner.conv_states)
-                            for p in range(n_p):
-                                get_pass_seeds(owner, p)
-                                _, kvc = owner._pass_cache(p)
-                                if isinstance(kvc, torch.Tensor) and kvc.numel() > 0:
-                                    kc, _ = owner._split_kv_cache(kvc)
-                                    ensure_exact_pool(owner, p, kc, mseqs)
-                except Exception:
-                    pass
-                return prev(self, *a, **kw)
-
-            M.capture = capture
-            M._inkling_k6v4_prealloc = True
-        _PREALLOC_INSTALLED = True
-    except Exception:
-        pass
+    _PREALLOC_INSTALLED = register_exact_owner(
+        owner_mod,
+        active_owners=_ACTIVE_OWNERS,
+        patch_flag="_inkling_k6v4_prealloc",
+        slots_tag="K6V4 linear_slots",
+        ensure_pool_fn=ensure_exact_pool,
+        on_pass_fn=get_pass_seeds,
+    )
 
 
 def k6v4_scatter_write_cuda(
@@ -224,34 +116,16 @@ def k6v4_scatter_write_cuda(
     seed_v: int,
     positions: torch.Tensor | None = None,
     token_seq_lens: torch.Tensor | None = None,
-    pool: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None,
+    pool: ExactPoolTuple | None = None,
     sinks: int = 0,
     recent: int = 0,
 ) -> None:
-    ext = load_attn_rel_k6v4_ext()
-    em = eo = es = ev = ec = None
-    n_sink = n_rec = 0
-    if pool is not None:
-        em, eo, es, ev, ec, n_sink, n_rec = pool
-    ext.k6v4_scatter_write(
-        k_in,
-        v_in,
-        key_cache.view(torch.uint8),
-        value_cache.view(torch.uint8),
-        kv_slot_mapping,
-        positions,
-        token_seq_lens,
-        em,
-        eo,
-        es,
-        ev,
-        ec,
-        int(sinks),
-        int(recent),
-        int(n_sink),
-        int(n_rec),
-        int(seed_k),
-        int(seed_v),
+    em, eo, es, ev, ec, n_sink, n_rec = unpack_exact_pool_write(pool)
+    load_attn_rel_k6v4_ext().k6v4_scatter_write(
+        k_in, v_in, key_cache.view(torch.uint8), value_cache.view(torch.uint8),
+        kv_slot_mapping, positions, token_seq_lens,
+        em, eo, es, ev, ec, int(sinks), int(recent), int(n_sink), int(n_rec),
+        int(seed_k), int(seed_v),
     )
 
 
@@ -273,52 +147,17 @@ def rel_k6v4_decode_attention_cuda(
     seed_k: int,
     seed_v: int,
     num_splits: int = 0,
-    pool: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None,
+    pool: ExactPoolTuple | None = None,
 ) -> None:
-    T_total = q.shape[0]
-    if T_total == 0:
+    if q.shape[0] == 0:
         return
-    if num_splits <= 0:
-        num_splits = plan_rel_decode_splits(
-            False,
-            num_reqs=int(cache_seqlens.shape[0]),
-            max_query_len=max_query_len,
-            num_heads=6,
-            num_kv_heads=2,
-            rel_extent=1024,
-        )
-    ext = load_attn_rel_k6v4_ext()
-    if num_splits > 1:
-        slots = T_total * 6 * num_splits
-        o_part, ml_part = preallocate_dec_ws(slots=slots, device=q.device)
-    else:
-        empty = _get_empty_f32(q.device)
-        o_part, ml_part = empty, empty
-    em = es = ev = None
-    if pool is not None:
-        em, _, es, ev, _, _, _ = pool
-    ext.attn_rel_k6v4_dec_forward(
-        q,
-        key_cache.view(torch.uint8),
-        value_cache.view(torch.uint8),
-        rel_logits,
-        gate,
-        sinks,
-        out,
-        block_table,
-        cache_seqlens,
-        cu_seqlens_q,
-        o_part,
-        ml_part,
-        int(max_query_len),
-        int(num_actual_tokens),
-        float(softmax_scale),
-        int(num_splits),
-        int(seed_k),
-        int(seed_v),
-        em,
-        es,
-        ev,
+    num_splits, o_part, ml_part = plan_and_alloc_decode_ws(q, cache_seqlens, max_query_len, num_splits)
+    em, es, ev = unpack_exact_pool_read(pool)
+    load_attn_rel_k6v4_ext().attn_rel_k6v4_dec_forward(
+        q, key_cache.view(torch.uint8), value_cache.view(torch.uint8),
+        rel_logits, gate, sinks, out, block_table, cache_seqlens, cu_seqlens_q,
+        o_part, ml_part, int(max_query_len), int(num_actual_tokens), float(softmax_scale),
+        int(num_splits), int(seed_k), int(seed_v), em, es, ev,
     )
 
 
@@ -340,34 +179,16 @@ def rel_k6v4_prefill_wmma_cuda(
     softmax_scale: float,
     seed_k: int,
     seed_v: int,
-    pool: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None,
+    pool: ExactPoolTuple | None = None,
 ) -> None:
     if q.shape[0] == 0:
         return
-    ext = load_attn_rel_k6v4_ext()
-    em = es = ev = None
-    if pool is not None:
-        em, _, es, ev, _, _, _ = pool
-    ext.attn_rel_k6v4_pf_wmma_forward(
-        q,
-        r,
-        rel_proj,
-        key_cache.view(torch.uint8),
-        value_cache.view(torch.uint8),
-        gate,
-        sinks,
-        out,
-        block_table,
-        cache_seqlens,
-        cu_seqlens_q,
-        int(max_query_len),
-        int(num_actual_tokens),
-        float(softmax_scale),
-        int(seed_k),
-        int(seed_v),
-        em,
-        es,
-        ev,
+    em, es, ev = unpack_exact_pool_read(pool)
+    load_attn_rel_k6v4_ext().attn_rel_k6v4_pf_wmma_forward(
+        q, r, rel_proj, key_cache.view(torch.uint8), value_cache.view(torch.uint8),
+        gate, sinks, out, block_table, cache_seqlens, cu_seqlens_q,
+        int(max_query_len), int(num_actual_tokens), float(softmax_scale),
+        int(seed_k), int(seed_v), em, es, ev,
     )
 
 
@@ -390,31 +211,12 @@ def dfly2_k6v4_ctx_attn_cuda(
     num_splits: int,
     seed_k: int,
     seed_v: int,
-    pool: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None,
+    pool: ExactPoolTuple | None = None,
 ) -> None:
-    ext = load_attn_rel_k6v4_ext()
-    em = es = ev = None
-    if pool is not None:
-        em, _, es, ev, _, _, _ = pool
-    ext.dfly2_k6v4_ctx_attn_forward(
-        q,
-        key_cache.view(torch.uint8),
-        value_cache.view(torch.uint8),
-        rel_all,
-        out,
-        lse_out,
-        block_table,
-        ctx_lens,
-        anchor_pos,
-        o_part,
-        ml_part,
-        int(Q),
-        int(slot_fixed),
-        float(softmax_scale),
-        int(num_splits),
-        int(seed_k),
-        int(seed_v),
-        em,
-        es,
-        ev,
+    em, es, ev = unpack_exact_pool_read(pool)
+    load_attn_rel_k6v4_ext().dfly2_k6v4_ctx_attn_forward(
+        q, key_cache.view(torch.uint8), value_cache.view(torch.uint8),
+        rel_all, out, lse_out, block_table, ctx_lens, anchor_pos, o_part, ml_part,
+        int(Q), int(slot_fixed), float(softmax_scale), int(num_splits),
+        int(seed_k), int(seed_v), em, es, ev,
     )

@@ -1,4 +1,4 @@
-"""HoneycombPDConnector: Cross-topology chunk-pipelined /dev/shm PD KV+GDN connector.
+"""NEUROMANCE PD Connector (`HoneycombPDConnector`): Cross-topology chunk-pipelined /dev/shm PD KV+GDN connector.
 
 Connects a lean SM89 Prefill node (`P`: RTX 4090-48G, TP=1, PP=1, neuromance_cu13 / vLLM 0.35+)
 to a symmetric 8x V100 Decode pool (`PP2-D`: PP=2 x TP=4, 1Cat-vLLM 1.6.1 + q4sfuse) over
@@ -155,9 +155,121 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
     _atomic_write_bytes(path, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
 
+@contextlib.contextmanager
+def _mmap_u8(path: Path):
+    with open(path, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            yield mm
+        finally:
+            mm.close()
+
+
+def _resolve_bound_cache(sfc: dict[str, Any], name: str, fallback: Any) -> Any:
+    layer_obj = sfc.get(name)
+    if layer_obj is None:
+        return fallback
+    kc = getattr(layer_obj, "kv_cache", None)
+    if kc is None:
+        return fallback
+    # 1Cat-vLLM wraps single-dp caches in a 1-element list [tensor_or_tuple].
+    if isinstance(kc, list) and len(kc) == 1:
+        kc = kc[0]
+    if isinstance(kc, tuple) and kc and isinstance(kc[0], torch.Tensor) and kc[0].numel() > 0:
+        return kc
+    if isinstance(kc, torch.Tensor) and kc.numel() > 0:
+        return kc
+    return fallback
+
+
+def _atomic_write_chunks(path: Path, chunks: list[torch.Tensor]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        for t in chunks:
+            f.write(t.view(torch.uint8).numpy().tobytes())
+    os.replace(tmp, path)
+
+
+def _stage_d2h_pinned(tensor: torch.Tensor) -> torch.Tensor:
+    src = tensor.contiguous()
+    pin = torch.empty_like(src, device="cpu", pin_memory=True)
+    pin.copy_(src, non_blocking=True)
+    return pin
+
+
+def _mmap_slice_tensor(mm: mmap.mmap, offset: int, nbytes: int, *, pin: bool) -> torch.Tensor:
+    src = torch.from_numpy(np.frombuffer(mm, dtype=np.uint8, count=nbytes, offset=offset).copy())
+    return src.pin_memory() if pin else src
+
+
+def _copy_from_mmap(
+    mm: mmap.mmap,
+    offset: int,
+    nbytes: int,
+    dst_flat: torch.Tensor,
+    *,
+    dst_offset: int = 0,
+    zero_tail: bool = False,
+) -> None:
+    src = _mmap_slice_tensor(mm, offset, nbytes, pin=dst_flat.is_cuda)
+    dst_flat[dst_offset : dst_offset + nbytes].copy_(src, non_blocking=dst_flat.is_cuda)
+    if zero_tail and dst_flat.numel() > dst_offset + nbytes:
+        dst_flat[dst_offset + nbytes :].zero_()
+
+
+def _copy_mmap_to_targets(
+    mm: mmap.mmap,
+    offset: int,
+    nbytes: int,
+    dst_tensor: torch.Tensor,
+    targets: list[int],
+    *,
+    zero_tail: bool = False,
+) -> None:
+    src = _mmap_slice_tensor(mm, offset, nbytes, pin=dst_tensor.is_cuda)
+    for blk in targets:
+        dst_flat = dst_tensor[blk].view(torch.uint8).reshape(-1)
+        dst_flat[:nbytes].copy_(src, non_blocking=dst_tensor.is_cuda)
+        if zero_tail and dst_flat.numel() > nbytes:
+            dst_flat[nbytes:].zero_()
+
+
+def _squeeze_raw_idx_2d(r_t: torch.Tensor) -> torch.Tensor:
+    if r_t.ndim == 3:
+        return r_t.squeeze(1) if int(r_t.shape[1]) == 1 else r_t.squeeze(0)
+    return r_t
+
+
+def _final_mamba_targets(blks: list[int], prompt_len: int, bs: int) -> list[int]:
+    if not blks:
+        return []
+    # Under `mamba_cache_mode=align` + speculative decoding, `blks` has trailing
+    # speculative state blocks after the running block! Step 1 on PP2-D has
+    # `seq_len = prompt_len + 1`, so `mamba_get_block_table_tensor` selects
+    # `first_state_slot = ((prompt_len + 1) - 1) // bs = prompt_len // bs`.
+    # When `prompt_len % bs == 0` (e.g. 2048, 4096), `run_idx` is strictly
+    # between `prev_idx = (prompt_len - 1) // bs` and `blks[-1]` (spec block)!
+    idxs: set[int] = {len(blks) - 1}
+    run_idx = prompt_len // bs
+    if run_idx < len(blks):
+        idxs.add(run_idx)
+    else:
+        # `mamba_cache_mode=none` with speculative blocks: running block is col 0.
+        idxs.add(0)
+    prev_idx = max(0, (prompt_len - 1) // bs)
+    if prev_idx < len(blks):
+        idxs.add(prev_idx)
+    return list(dict.fromkeys(int(blks[idx]) for idx in sorted(idxs)))
+
+
 def get_pd_shm_dir(override: str | None = None) -> Path:
     return Path(
-        str(override or os.environ.get("HONEYCOMB_PD_SHM_DIR") or DEFAULT_PD_SHM_DIR)
+        str(
+            override
+            or os.environ.get("NEUROMANCE_PD_SHM_DIR")
+            or os.environ.get("HONEYCOMB_PD_SHM_DIR")
+            or DEFAULT_PD_SHM_DIR
+        )
     )
 
 
@@ -465,6 +577,71 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             )
 
+    def _sync_prod_blocks_from_sched(self, scheduler_output: Any) -> dict[str, int]:
+        computed_before: dict[str, int] = {}
+        for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            rid = nr.req_id
+            computed_before[rid] = int(getattr(nr, "num_computed_tokens", 0))
+            st = self._prod_reqs.get(rid)
+            b_ids = getattr(nr, "block_ids", None)
+            if st is None or not b_ids:
+                continue
+            if isinstance(b_ids[0], int):
+                st.blocks_by_gid[0] = list(b_ids)
+            else:
+                for gid, blks in enumerate(b_ids):
+                    st.blocks_by_gid[gid] = list(blks)
+
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is None:
+            return computed_before
+        c_rids = getattr(cached, "req_ids", ()) or ()
+        c_comp = getattr(cached, "num_computed_tokens", ()) or ()
+        c_new_blks = getattr(cached, "new_block_ids", ()) or ()
+        for i, rid in enumerate(c_rids):
+            if i < len(c_comp):
+                computed_before[rid] = int(c_comp[i])
+            st = self._prod_reqs.get(rid)
+            nb = c_new_blks[i] if i < len(c_new_blks) else None
+            if st is None or not nb:
+                continue
+            if isinstance(nb[0], int):
+                st.blocks_by_gid.setdefault(0, []).extend(nb)
+            else:
+                for gid, blks in enumerate(nb):
+                    if blks:
+                        st.blocks_by_gid.setdefault(gid, []).extend(blks)
+        return computed_before
+
+    @staticmethod
+    def _enqueue_unsaved_blocks(
+        st: _ProducerReqState,
+        rid: str,
+        meta: HoneycombPDMetadata,
+        end_block: int,
+        qsa_blks: list[int],
+        *,
+        include_mamba_snap: bool,
+    ) -> None:
+        for b_idx in range(end_block):
+            if b_idx in st.saved_blocks or b_idx >= len(qsa_blks):
+                continue
+            st.saved_blocks.add(b_idx)
+            phys_by_gid = {
+                g: int(blks[b_idx])
+                for g, blks in st.blocks_by_gid.items()
+                if b_idx < len(blks)
+            }
+            meta.save_blocks.append(
+                SaveBlockTask(
+                    req_id=rid,
+                    pd_id=st.pd_id,
+                    logical_block_idx=b_idx,
+                    phys_by_gid=phys_by_gid,
+                    include_mamba_snap=include_mamba_snap,
+                )
+            )
+
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         meta = HoneycombPDMetadata()
         self._maybe_gc_old_slots()
@@ -479,38 +656,7 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             num_sched_map: dict[str, int] = getattr(
                 scheduler_output, "num_scheduled_tokens", None
             ) or {}
-
-            computed_before: dict[str, int] = {}
-            for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
-                rid = nr.req_id
-                computed_before[rid] = int(getattr(nr, "num_computed_tokens", 0))
-                st = self._prod_reqs.get(rid)
-                if st is not None:
-                    b_ids = getattr(nr, "block_ids", None)
-                    if b_ids:
-                        if isinstance(b_ids[0], int):
-                            st.blocks_by_gid[0] = list(b_ids)
-                        else:
-                            for gid, blks in enumerate(b_ids):
-                                st.blocks_by_gid[gid] = list(blks)
-
-            cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
-            if cached is not None:
-                c_rids = getattr(cached, "req_ids", ()) or ()
-                c_comp = getattr(cached, "num_computed_tokens", ()) or ()
-                c_new_blks = getattr(cached, "new_block_ids", ()) or ()
-                for i, rid in enumerate(c_rids):
-                    if i < len(c_comp):
-                        computed_before[rid] = int(c_comp[i])
-                    st = self._prod_reqs.get(rid)
-                    if st is not None and i < len(c_new_blks) and c_new_blks[i] is not None:
-                        nb = c_new_blks[i]
-                        if nb and isinstance(nb[0], int):
-                            st.blocks_by_gid.setdefault(0, []).extend(nb)
-                        else:
-                            for gid, blks in enumerate(nb):
-                                if blks:
-                                    st.blocks_by_gid.setdefault(gid, []).extend(blks)
+            computed_before = self._sync_prod_blocks_from_sched(scheduler_output)
 
             bs = self._block_size
             qsa_gid0 = next(iter(self._qsa_gids), 0)
@@ -518,54 +664,23 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
                 st = self._prod_reqs.get(rid)
                 if st is None or st.final_scheduled or n_sched <= 0:
                     continue
-                prev_comp = computed_before.get(rid, 0)
-                new_comp = prev_comp + int(n_sched)
+                new_comp = computed_before.get(rid, 0) + int(n_sched)
                 qsa_blks = st.blocks_by_gid.get(qsa_gid0, [])
 
                 # Schedule every newly completed full block (chunk-pipelined!).
                 full_blocks = min(new_comp, st.prompt_len) // bs
-                for b_idx in range(full_blocks):
-                    if b_idx not in st.saved_blocks and b_idx < len(qsa_blks):
-                        st.saved_blocks.add(b_idx)
-                        phys_by_gid = {
-                            g: int(blks[b_idx])
-                            for g, blks in st.blocks_by_gid.items()
-                            if b_idx < len(blks)
-                        }
-                        meta.save_blocks.append(
-                            SaveBlockTask(
-                                req_id=rid,
-                                pd_id=st.pd_id,
-                                logical_block_idx=b_idx,
-                                phys_by_gid=phys_by_gid,
-                                include_mamba_snap=self._include_mamba_snaps,
-                            )
-                        )
+                self._enqueue_unsaved_blocks(
+                    st, rid, meta, full_blocks, qsa_blks, include_mamba_snap=self._include_mamba_snaps
+                )
 
                 # On final prefill chunk: export trailing partial block (if any) + final state.
                 if new_comp >= st.prompt_len:
                     total_blks = (st.prompt_len + bs - 1) // bs
-                    for b_idx in range(total_blks):
-                        if b_idx not in st.saved_blocks and b_idx < len(qsa_blks):
-                            st.saved_blocks.add(b_idx)
-                            phys_by_gid = {
-                                g: int(blks[b_idx])
-                                for g, blks in st.blocks_by_gid.items()
-                                if b_idx < len(blks)
-                            }
-                            meta.save_blocks.append(
-                                SaveBlockTask(
-                                    req_id=rid,
-                                    pd_id=st.pd_id,
-                                    logical_block_idx=b_idx,
-                                    phys_by_gid=phys_by_gid,
-                                    include_mamba_snap=False,
-                                )
-                            )
+                    self._enqueue_unsaved_blocks(
+                        st, rid, meta, total_blks, qsa_blks, include_mamba_snap=False
+                    )
                     last_phys = {
-                        g: int(blks[-1])
-                        for g, blks in st.blocks_by_gid.items()
-                        if blks
+                        g: int(blks[-1]) for g, blks in st.blocks_by_gid.items() if blks
                     }
                     meta.save_finals.append(
                         SaveFinalStateTask(
@@ -657,25 +772,10 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
         # In vLLM 0.35, `kv_caches` holds raw flat byte views for Mamba/PLE layers, while
         # `static_forward_context[name].kv_cache` holds the exact split `(conv_state, ssm_state)`
         # tuples bound by `bind_kv_cache()`. Prefer bound layer views when available!
-        sfc: dict[str, Any] = {}
         try:
             sfc = dict(self._vllm_config.compilation_config.static_forward_context or {})
         except Exception:
             sfc = {}
-
-        def _bound_cache(name: str, fallback: Any) -> Any:
-            layer_obj = sfc.get(name)
-            if layer_obj is not None:
-                kc = getattr(layer_obj, "kv_cache", None)
-                if kc is not None:
-                    # 1Cat-vLLM wraps single-dp caches in a 1-element list [tensor_or_tuple].
-                    if isinstance(kc, list) and len(kc) == 1:
-                        kc = kc[0]
-                    if isinstance(kc, tuple) and kc and isinstance(kc[0], torch.Tensor) and kc[0].numel() > 0:
-                        return kc
-                    if isinstance(kc, torch.Tensor) and kc.numel() > 0:
-                        return kc
-            return fallback
 
         items = kv_caches.items() if hasattr(kv_caches, "items") else list(kv_caches)
         for name, tensor in items:
@@ -689,11 +789,11 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             elif kind == "idx_raw":
                 self._idx_raw[lid] = tensor
             elif kind == "gdn":
-                bound = _bound_cache(sname, tensor)
+                bound = _resolve_bound_cache(sfc, sname, tensor)
                 if isinstance(bound, (tuple, list)) and len(bound) >= 2:
                     self._gdn[lid] = (bound[0], bound[1])
             elif kind == "ple":
-                bound = _bound_cache(sname, tensor)
+                bound = _resolve_bound_cache(sfc, sname, tensor)
                 if isinstance(bound, (tuple, list)) and bound:
                     self._ple[lid] = bound[0]
                 elif isinstance(bound, torch.Tensor):
@@ -703,28 +803,6 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             self._xfer_stream = torch.cuda.Stream()
         if self._is_producer and self._writer_pool is None:
             self._writer_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pd-shm-wr")
-
-        sample_shapes = {}
-        if self._qsa_kv:
-            l0 = sorted(self._qsa_kv)[0]
-            sample_shapes["qsa"] = (tuple(self._qsa_kv[l0].shape), str(self._qsa_kv[l0].dtype))
-        if self._gdn:
-            l0 = sorted(self._gdn)[0]
-            sample_shapes["gdn"] = (
-                tuple(self._gdn[l0][0].shape),
-                str(self._gdn[l0][0].dtype),
-                tuple(self._gdn[l0][1].shape),
-                str(self._gdn[l0][1].dtype),
-            )
-        if self._ple:
-            l0 = sorted(self._ple)[0]
-            sample_shapes["ple"] = (tuple(self._ple[l0].shape), str(self._ple[l0].dtype))
-        if self._idx_comp:
-            l0 = sorted(self._idx_comp)[0]
-            sample_shapes["idx_comp"] = (tuple(self._idx_comp[l0].shape), str(self._idx_comp[l0].dtype))
-        if self._idx_raw:
-            l0 = sorted(self._idx_raw)[0]
-            sample_shapes["idx_raw"] = (tuple(self._idx_raw[l0].shape), str(self._idx_raw[l0].dtype))
 
         logger.info(
             "HoneycombPDConnector worker[pp=%d/%d tp=%d/%d] registered: "
@@ -738,12 +816,49 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             len(self._idx_raw),
             len(self._gdn),
             len(self._ple),
-            sample_shapes,
+            self._sample_registered_shapes(),
         )
+
+    def _sample_registered_shapes(self) -> dict[str, Any]:
+        sample_shapes: dict[str, Any] = {}
+        for label, table in (
+            ("qsa", self._qsa_kv),
+            ("ple", self._ple),
+            ("idx_comp", self._idx_comp),
+            ("idx_raw", self._idx_raw),
+        ):
+            if table:
+                t0 = table[min(table)]
+                sample_shapes[label] = (tuple(t0.shape), str(t0.dtype))
+        if self._gdn:
+            c0, s0 = self._gdn[min(self._gdn)]
+            sample_shapes["gdn"] = (tuple(c0.shape), str(c0.dtype), tuple(s0.shape), str(s0.dtype))
+        return sample_shapes
 
     def _phys_for(self, kind: str, lid: int, phys_by_gid: dict[int, int]) -> int:
         gid = self._layer_to_gid.get((kind, lid), -1)
         return int(phys_by_gid.get(gid, -1))
+
+    def _dump_gdn_ple_chunks(
+        self,
+        gdn_layers: list[int],
+        ple_layers: list[int],
+        phys_by_gid: dict[int, int],
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+        """Stage TP-sliced GDN conv/SSM and PLE blocks to pinned CPU buffers on active stream."""
+        conv_chunks: list[torch.Tensor] = []
+        ssm_chunks: list[torch.Tensor] = []
+        for lid in gdn_layers:
+            mpb = self._phys_for("gdn", lid, phys_by_gid)
+            c_t, s_t = self._gdn[lid]
+            conv_chunks.append(_stage_d2h_pinned(slice_gdn_conv_tp1_to_tp4(c_t[mpb], self._target_tp)))
+            ssm_chunks.append(_stage_d2h_pinned(s_t[mpb]))
+        ple_chunks: list[torch.Tensor] = []
+        for lid in ple_layers:
+            ppb = self._phys_for("ple", lid, phys_by_gid)
+            if ppb >= 0:
+                ple_chunks.append(_stage_d2h_pinned(self._ple[lid][ppb]))
+        return conv_chunks, ssm_chunks, ple_chunks
 
     def _save_qsa_block_async(self, task: SaveBlockTask) -> None:
         from q4sfuse import sm89_prefill
@@ -773,47 +888,27 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_u8, host_i8 = sm89_prefill.pack_qsa_block_to_v100(
                     k_fp16, v_fp16, sub_block_size=sb, include_host_int8=self._include_refine
                 )
-                cpu_kv = torch.empty_like(kv_u8, device="cpu", pin_memory=True)
-                cpu_kv.copy_(kv_u8, non_blocking=True)
-                cpu_chunks.append(cpu_kv)
+                cpu_chunks.append(_stage_d2h_pinned(kv_u8))
                 if self._include_refine and host_i8 is not None:
-                    cpu_ref = torch.empty_like(host_i8, device="cpu", pin_memory=True)
-                    cpu_ref.copy_(host_i8, non_blocking=True)
-                    cpu_chunks.append(cpu_ref)
+                    cpu_chunks.append(_stage_d2h_pinned(host_i8))
                 if lid in self._idx_comp:
                     ic_pb = self._phys_for("idx_comp", lid, task.phys_by_gid)
                     if ic_pb < 0:
                         ic_pb = qsa_pb
-                    ic_blk = self._idx_comp[lid][ic_pb].contiguous()
-                    cpu_ic = torch.empty_like(ic_blk, device="cpu", pin_memory=True)
-                    cpu_ic.copy_(ic_blk, non_blocking=True)
-                    cpu_chunks.append(cpu_ic)
+                    cpu_chunks.append(_stage_d2h_pinned(self._idx_comp[lid][ic_pb]))
 
             # Full-block aligned Mamba+PLE snapshot appended to blk_<b>.bin for D prefix cache!
-            if task.include_mamba_snap and gdn_layers:
-                gdn_ok = all(self._phys_for("gdn", lid, task.phys_by_gid) >= 0 for lid in gdn_layers)
-                if gdn_ok:
-                    for lid in gdn_layers:
-                        mpb = self._phys_for("gdn", lid, task.phys_by_gid)
-                        c_t, _ = self._gdn[lid]
-                        c_sh = slice_gdn_conv_tp1_to_tp4(c_t[mpb], self._target_tp)
-                        c_pin = torch.empty_like(c_sh, device="cpu", pin_memory=True)
-                        c_pin.copy_(c_sh, non_blocking=True)
-                        cpu_chunks.append(c_pin)
-                    for lid in gdn_layers:
-                        mpb = self._phys_for("gdn", lid, task.phys_by_gid)
-                        _, s_t = self._gdn[lid]
-                        s_blk = s_t[mpb].contiguous()
-                        s_pin = torch.empty_like(s_blk, device="cpu", pin_memory=True)
-                        s_pin.copy_(s_blk, non_blocking=True)
-                        cpu_chunks.append(s_pin)
-                    for lid in ple_layers:
-                        ppb = self._phys_for("ple", lid, task.phys_by_gid)
-                        if ppb >= 0:
-                            p_blk = self._ple[lid][ppb].contiguous()
-                            p_pin = torch.empty_like(p_blk, device="cpu", pin_memory=True)
-                            p_pin.copy_(p_blk, non_blocking=True)
-                            cpu_chunks.append(p_pin)
+            if (
+                task.include_mamba_snap
+                and gdn_layers
+                and all(self._phys_for("gdn", lid, task.phys_by_gid) >= 0 for lid in gdn_layers)
+            ):
+                conv_c, ssm_c, ple_c = self._dump_gdn_ple_chunks(
+                    gdn_layers, ple_layers, task.phys_by_gid
+                )
+                cpu_chunks.extend(conv_c)
+                cpu_chunks.extend(ssm_c)
+                cpu_chunks.extend(ple_c)
 
         ev = torch.cuda.Event()
         ev.record(stream)
@@ -825,11 +920,7 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             _path: Path = out_path,
         ) -> None:
             _ev.synchronize()
-            tmp = _path.with_suffix(".bin.tmp")
-            with open(tmp, "wb") as f:
-                for t in _chunks:
-                    f.write(t.view(torch.uint8).numpy().tobytes())
-            os.replace(tmp, _path)
+            _atomic_write_chunks(_path, _chunks)
 
         assert self._writer_pool is not None
         fut = self._writer_pool.submit(_finish_block_write)
@@ -847,59 +938,28 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
         stream = self._xfer_stream or torch.cuda.current_stream()
         stream.wait_stream(torch.cuda.current_stream())
 
-        gdn_conv_cpu: list[torch.Tensor] = []
-        gdn_ssm_cpu: list[torch.Tensor] = []
-        ple_cpu: list[torch.Tensor] = []
         raw_cpu: list[torch.Tensor] = []
         raw_width = 0
         raw_rem = task.prompt_len % self._compress_ratio
         raw_start_pos = task.prompt_len - raw_rem
 
         with torch.cuda.stream(stream):
-            for lid in gdn_layers:
-                mpb = self._phys_for("gdn", lid, task.last_phys_by_gid)
-                c_t, s_t = self._gdn[lid]
-                c_sharded = slice_gdn_conv_tp1_to_tp4(c_t[mpb], self._target_tp)
-                c_pin = torch.empty_like(c_sharded, device="cpu", pin_memory=True)
-                c_pin.copy_(c_sharded, non_blocking=True)
-                gdn_conv_cpu.append(c_pin)
-
-                s_blk = s_t[mpb].contiguous()
-                s_pin = torch.empty_like(s_blk, device="cpu", pin_memory=True)
-                s_pin.copy_(s_blk, non_blocking=True)
-                gdn_ssm_cpu.append(s_pin)
-
-            for lid in ple_layers:
-                ppb = self._phys_for("ple", lid, task.last_phys_by_gid)
-                p_blk = self._ple[lid][ppb].contiguous()
-                p_pin = torch.empty_like(p_blk, device="cpu", pin_memory=True)
-                p_pin.copy_(p_blk, non_blocking=True)
-                ple_cpu.append(p_pin)
-
+            gdn_conv_cpu, gdn_ssm_cpu, ple_cpu = self._dump_gdn_ple_chunks(
+                gdn_layers, ple_layers, task.last_phys_by_gid
+            )
             if raw_rem > 0:
                 for lid in qsa_layers:
-                    if lid not in self._idx_raw:
-                        continue
                     rpb = self._phys_for("idx_raw", lid, task.last_phys_by_gid)
-                    if rpb < 0:
+                    if lid not in self._idx_raw or rpb < 0:
                         continue
-                    r_t = self._idx_raw[lid][rpb]
-                    if r_t.ndim == 3:
-                        r_2d = r_t.squeeze(1) if int(r_t.shape[1]) == 1 else r_t.squeeze(0)
-                    else:
-                        r_2d = r_t
+                    r_2d = _squeeze_raw_idx_2d(self._idx_raw[lid][rpb])
                     cap_p = int(r_2d.shape[0])
                     raw_width = int(r_2d.shape[1])
                     idx_rows = [(raw_start_pos + k) % cap_p for k in range(raw_rem)]
-                    sel = r_2d[idx_rows].contiguous()
-                    r_pin = torch.empty_like(sel, device="cpu", pin_memory=True)
-                    r_pin.copy_(sel, non_blocking=True)
-                    raw_cpu.append(r_pin)
+                    raw_cpu.append(_stage_d2h_pinned(r_2d[idx_rows]))
 
         stream.synchronize()
 
-        state_path = sdir / "state.bin"
-        tmp_state = state_path.with_suffix(".bin.tmp")
         conv_bytes_per_layer = int(gdn_conv_cpu[0].nbytes) if gdn_conv_cpu else 0
         ssm_bytes_per_layer = int(gdn_ssm_cpu[0].nbytes) if gdn_ssm_cpu else 0
         ple_bytes = int(ple_cpu[0].nbytes) if ple_cpu else 0
@@ -910,16 +970,7 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             else 0
         )
 
-        with open(tmp_state, "wb") as f:
-            for t in gdn_conv_cpu:
-                f.write(t.view(torch.uint8).numpy().tobytes())
-            for t in gdn_ssm_cpu:
-                f.write(t.view(torch.uint8).numpy().tobytes())
-            for t in ple_cpu:
-                f.write(t.view(torch.uint8).numpy().tobytes())
-            for t in raw_cpu:
-                f.write(t.view(torch.uint8).numpy().tobytes())
-        os.replace(tmp_state, state_path)
+        _atomic_write_chunks(sdir / "state.bin", gdn_conv_cpu + gdn_ssm_cpu + ple_cpu + raw_cpu)
 
         # Wait for all chunk-pipelined block writes of this pd_id BEFORE publishing meta.json!
         with self._inflight_lock:
@@ -965,7 +1016,7 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _load_mamba_ple_slice(
         self,
-        buf: np.ndarray,
+        buf: mmap.mmap,
         base_off: int,
         gdn_all: list[int],
         ple_all: list[int],
@@ -989,40 +1040,200 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
                 if not targets:
                     continue
                 c_t, s_t = self._gdn[lid]
-                c_off = base_off + g_i * conv_bpl + self._tp_rank * conv_per_tp
-                s_off = conv_section_end + g_i * ssm_bpl + self._tp_rank * ssm_per_tp
-                c_src = torch.from_numpy(buf[c_off : c_off + conv_per_tp].copy())
-                s_src = torch.from_numpy(buf[s_off : s_off + ssm_per_tp].copy())
-                if c_t.is_cuda:
-                    c_src = c_src.pin_memory()
-                if s_t.is_cuda:
-                    s_src = s_src.pin_memory()
-                for mb in targets:
-                    c_dst_flat = c_t[mb].view(torch.uint8).reshape(-1)
-                    c_dst_flat[:conv_per_tp].copy_(c_src, non_blocking=c_t.is_cuda)
-                    if c_dst_flat.numel() > conv_per_tp:
-                        c_dst_flat[conv_per_tp:].zero_()
-                    s_t[mb].view(torch.uint8).reshape(-1)[:ssm_per_tp].copy_(
-                        s_src, non_blocking=s_t.is_cuda
-                    )
+                _copy_mmap_to_targets(
+                    buf,
+                    base_off + g_i * conv_bpl + self._tp_rank * conv_per_tp,
+                    conv_per_tp,
+                    c_t,
+                    targets,
+                    zero_tail=True,
+                )
+                _copy_mmap_to_targets(
+                    buf,
+                    conv_section_end + g_i * ssm_bpl + self._tp_rank * ssm_per_tp,
+                    ssm_per_tp,
+                    s_t,
+                    targets,
+                )
 
         if ple_b > 0:
             for p_i, lid in enumerate(ple_all):
                 if lid not in self._ple:
                     continue
                 targets = ple_targets_fn(lid)
-                if not targets:
+                if targets:
+                    _copy_mmap_to_targets(
+                        buf,
+                        ssm_section_end + p_i * ple_b,
+                        ple_b,
+                        self._ple[lid],
+                        targets,
+                        zero_tail=True,
+                    )
+
+    def _blks_for(self, job: LoadRequestTask, kind: str, lid: int) -> list[int]:
+        gid = self._layer_to_gid.get((kind, lid), -1)
+        return job.phys_blocks_by_gid.get(gid, [])
+
+    def _load_qsa_block(
+        self,
+        blk_path: Path,
+        b_idx: int,
+        job: LoadRequestTask,
+        local_qsa_indices: list[tuple[int, int]],
+        meta_json: dict[str, Any],
+        nvfp4_reg: dict[int, Any],
+        geom: tuple[int, int, int, int, int],
+    ) -> None:
+        kv_head_idx, kv_per_head, ref_per_head, layer_stride_blk, qsa_section_bytes = geom
+        bs, sb, h_kv = (
+            int(meta_json["block_size"]),
+            int(meta_json["sub_block_size"]),
+            int(meta_json["total_kv_heads"]),
+        )
+        include_ref = bool(meta_json["include_refine"])
+        idx_comp_bytes = int(meta_json["idx_comp_bytes_per_block"])
+
+        with _mmap_u8(blk_path) as buf:
+            for q_i, lid in local_qsa_indices:
+                qsa_blks = self._blks_for(job, "qsa_kv", lid)
+                if b_idx >= len(qsa_blks):
                     continue
-                p_off = ssm_section_end + p_i * ple_b
-                p_t = self._ple[lid]
-                p_src = torch.from_numpy(buf[p_off : p_off + ple_b].copy())
-                if p_t.is_cuda:
-                    p_src = p_src.pin_memory()
-                for pb in targets:
-                    p_dst_flat = p_t[pb].view(torch.uint8).reshape(-1)
-                    p_dst_flat[:ple_b].copy_(p_src, non_blocking=p_t.is_cuda)
-                    if p_dst_flat.numel() > ple_b:
-                        p_dst_flat[ple_b:].zero_()
+                d_qsa_blk = int(qsa_blks[b_idx])
+                ic_blks = self._blks_for(job, "idx_comp", lid)
+                d_ic_blk = int(ic_blks[b_idx]) if b_idx < len(ic_blks) else d_qsa_blk
+                base = q_i * layer_stride_blk
+
+                # 1a. GPU NVFP4 QSA block (`606,208 B` contiguous H2D!)
+                dst_t = self._qsa_kv[lid]
+                dst_sub_bs = int(dst_t.shape[2])
+                assert dst_sub_bs == sb, (
+                    f"HoneycombPDConnector sub_block_size mismatch: "
+                    f"P packed sb={sb} != D dst_t.shape[2]={dst_sub_bs}"
+                )
+                ratio = max(1, bs // dst_sub_bs)
+                dst_slice = dst_t[d_qsa_blk * ratio : (d_qsa_blk + 1) * ratio].view(torch.uint8).reshape(-1)
+                _copy_from_mmap(buf, base + kv_head_idx * kv_per_head, kv_per_head, dst_slice)
+
+                # 1b. Host-UVA int8/int8 refine slab (`host_kv16` is 1D flat u8!)
+                if include_ref and lid in nvfp4_reg:
+                    st_nv = nvfp4_reg[lid]
+                    hk = getattr(st_nv, "host_kv16", None)
+                    if hk is not None and int(getattr(st_nv, "host_slot_bytes", 0)) == REFINE_INT8_BYTES_PER_TOK:
+                        ref_off = base + h_kv * kv_per_head + kv_head_idx * ref_per_head
+                        _copy_from_mmap(
+                            buf,
+                            ref_off,
+                            ref_per_head,
+                            hk.view(torch.uint8).reshape(-1),
+                            dst_offset=d_qsa_blk * bs * REFINE_INT8_BYTES_PER_TOK,
+                        )
+
+                # 1c. Replicated QSA indexer compressed_key_cache (`131,072 B`)
+                if idx_comp_bytes > 0 and lid in self._idx_comp:
+                    ic_off = base + h_kv * kv_per_head + h_kv * ref_per_head
+                    _copy_from_mmap(
+                        buf, ic_off, idx_comp_bytes, self._idx_comp[lid][d_ic_blk].view(torch.uint8).reshape(-1)
+                    )
+
+            # 1d. Aligned Mamba/PLE snapshot for full 2048-token block `b_idx`
+            if bool(meta_json.get("include_mamba_snapshots", False)) and len(buf) > qsa_section_bytes:
+                self._load_mamba_ple_slice(
+                    buf,
+                    qsa_section_bytes,
+                    list(meta_json["gdn_layers"]),
+                    list(meta_json["ple_layers"]),
+                    int(meta_json["gdn_conv_bytes_per_layer"]),
+                    int(meta_json["gdn_ssm_bytes_per_layer"]),
+                    int(meta_json["ple_bytes"]),
+                    int(meta_json["target_tp"]),
+                    lambda lid: self._single_blk_target(job, "gdn", lid, b_idx),
+                    lambda lid: self._single_blk_target(job, "ple", lid, b_idx),
+                )
+
+    def _single_blk_target(self, job: LoadRequestTask, kind: str, lid: int, b_idx: int) -> list[int]:
+        blks = self._blks_for(job, kind, lid)
+        return [int(blks[b_idx])] if b_idx < len(blks) else []
+
+    def _load_raw_key_tail(
+        self,
+        buf: mmap.mmap,
+        ple_section_end: int,
+        job: LoadRequestTask,
+        local_qsa_indices: list[tuple[int, int]],
+        raw_rem: int,
+        raw_bpl: int,
+    ) -> None:
+        raw_start_pos = job.prompt_len - raw_rem
+        src_row_bytes = raw_bpl // raw_rem
+        for q_i, lid in local_qsa_indices:
+            raw_blks = self._blks_for(job, "idx_raw", lid) if lid in self._idx_raw else []
+            if not raw_blks:
+                continue
+            r_2d = _squeeze_raw_idx_2d(self._idx_raw[lid][int(raw_blks[-1])])
+            cap_d = int(r_2d.shape[0])
+            copy_bytes = min(src_row_bytes, int(r_2d[0].nbytes))
+            r_src = _mmap_slice_tensor(
+                buf, ple_section_end + q_i * raw_bpl, raw_bpl, pin=r_2d.is_cuda
+            )
+            for k in range(raw_rem):
+                dst_row = (raw_start_pos + k) % cap_d
+                r_2d[dst_row].view(torch.uint8).reshape(-1)[:copy_bytes].copy_(
+                    r_src[k * src_row_bytes : k * src_row_bytes + copy_bytes],
+                    non_blocking=r_2d.is_cuda,
+                )
+
+    def _load_request(
+        self, job: LoadRequestTask, nvfp4_reg: dict[int, Any], stream: torch.cuda.Stream | None
+    ) -> None:
+        sdir = self._slot_dir(job.pd_id)
+        meta_json = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
+        qsa_all: list[int] = list(meta_json["qsa_layers"])
+        gdn_all: list[int] = list(meta_json["gdn_layers"])
+        ple_all: list[int] = list(meta_json["ple_layers"])
+        bs, sb, h_kv = (
+            int(meta_json["block_size"]),
+            int(meta_json["sub_block_size"]),
+            int(meta_json["total_kv_heads"]),
+        )
+        target_tp = int(meta_json["target_tp"])
+        assert self._tp_size == target_tp, (
+            f"HoneycombPDConnector: decode TP={self._tp_size} != target_tp={target_tp}"
+        )
+        kv_head_idx = self._tp_rank // max(1, self._tp_size // h_kv)
+        kv_per_head = (bs // sb) * 2 * sb * 148
+        ref_per_head = (bs * REFINE_INT8_BYTES_PER_TOK) if meta_json["include_refine"] else 0
+        layer_stride_blk = (
+            h_kv * kv_per_head + h_kv * ref_per_head + int(meta_json["idx_comp_bytes_per_block"])
+        )
+        geom = (kv_head_idx, kv_per_head, ref_per_head, layer_stride_blk, len(qsa_all) * layer_stride_blk)
+        local_qsa_indices = [(i, lid) for i, lid in enumerate(qsa_all) if lid in self._qsa_kv]
+        conv_bpl = int(meta_json["gdn_conv_bytes_per_layer"])
+        ssm_bpl = int(meta_json["gdn_ssm_bytes_per_layer"])
+        ple_b = int(meta_json["ple_bytes"])
+        raw_rem, raw_bpl = int(meta_json["raw_rem"]), int(meta_json["raw_bytes_per_layer"])
+
+        with (torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()):
+            for b_idx in range(job.start_block_idx, job.num_blocks):
+                self._load_qsa_block(
+                    sdir / f"blk_{b_idx:04d}.bin", b_idx, job, local_qsa_indices, meta_json, nvfp4_reg, geom
+                )
+            ple_section_end = len(gdn_all) * (conv_bpl + ssm_bpl) + len(ple_all) * ple_b
+            with _mmap_u8(sdir / "state.bin") as buf:
+                self._load_mamba_ple_slice(
+                    buf,
+                    0,
+                    gdn_all,
+                    ple_all,
+                    conv_bpl,
+                    ssm_bpl,
+                    ple_b,
+                    target_tp,
+                    lambda lid: _final_mamba_targets(self._blks_for(job, "gdn", lid), job.prompt_len, bs),
+                    lambda lid: _final_mamba_targets(self._blks_for(job, "ple", lid), job.prompt_len, bs),
+                )
+                if raw_rem > 0 and raw_bpl > 0:
+                    self._load_raw_key_tail(buf, ple_section_end, job, local_qsa_indices, raw_rem, raw_bpl)
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         if not self._is_consumer:
@@ -1045,229 +1256,7 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
             stream.wait_stream(compute_stream)
 
         for job in meta.load_reqs:
-            sdir = self._slot_dir(job.pd_id)
-            meta_json = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
-            qsa_all: list[int] = list(meta_json["qsa_layers"])
-            gdn_all: list[int] = list(meta_json["gdn_layers"])
-            ple_all: list[int] = list(meta_json["ple_layers"])
-            bs = int(meta_json["block_size"])
-            sb = int(meta_json["sub_block_size"])
-            h_kv = int(meta_json["total_kv_heads"])
-            include_ref = bool(meta_json["include_refine"])
-            include_snaps = bool(meta_json.get("include_mamba_snapshots", False))
-            idx_comp_bytes = int(meta_json["idx_comp_bytes_per_block"])
-            conv_bpl = int(meta_json["gdn_conv_bytes_per_layer"])
-            ssm_bpl = int(meta_json["gdn_ssm_bytes_per_layer"])
-            ple_b = int(meta_json["ple_bytes"])
-            raw_rem = int(meta_json["raw_rem"])
-            raw_bpl = int(meta_json["raw_bytes_per_layer"])
-            target_tp = int(meta_json["target_tp"])
-
-            assert self._tp_size == target_tp, (
-                f"HoneycombPDConnector: decode TP={self._tp_size} != target_tp={target_tp}"
-            )
-            kv_head_idx = self._tp_rank // max(1, self._tp_size // h_kv)
-            num_sb = bs // sb
-            kv_per_head = num_sb * 2 * sb * 148
-            ref_per_head = (bs * REFINE_INT8_BYTES_PER_TOK) if include_ref else 0
-            layer_stride_blk = h_kv * kv_per_head + h_kv * ref_per_head + idx_comp_bytes
-            qsa_section_bytes = len(qsa_all) * layer_stride_blk
-
-            def _blks_for(kind: str, lid: int) -> list[int]:
-                gid = self._layer_to_gid.get((kind, lid), -1)
-                return job.phys_blocks_by_gid.get(gid, [])
-
-            local_qsa_indices = [
-                (i, lid) for i, lid in enumerate(qsa_all) if lid in self._qsa_kv
-            ]
-            with (torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()):
-                # 1. Load uncached QSA blocks + optional aligned Mamba/PLE block snapshots.
-                for b_idx in range(job.start_block_idx, job.num_blocks):
-                    blk_path = sdir / f"blk_{b_idx:04d}.bin"
-                    with open(blk_path, "rb") as f:
-                        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                        buf: np.ndarray | None = None
-                        try:
-                            buf = np.frombuffer(mm, dtype=np.uint8)
-                            for q_i, lid in local_qsa_indices:
-                                qsa_blks = _blks_for("qsa_kv", lid)
-                                if b_idx >= len(qsa_blks):
-                                    continue
-                                d_qsa_blk = int(qsa_blks[b_idx])
-                                ic_blks = _blks_for("idx_comp", lid)
-                                d_ic_blk = int(ic_blks[b_idx]) if b_idx < len(ic_blks) else d_qsa_blk
-                                base = q_i * layer_stride_blk
-
-                                # 1a. GPU NVFP4 QSA block (`606,208 B` contiguous H2D!)
-                                kv_off = base + kv_head_idx * kv_per_head
-                                kv_src = torch.from_numpy(
-                                    buf[kv_off : kv_off + kv_per_head].copy()
-                                )
-                                dst_t = self._qsa_kv[lid]
-                                if dst_t.is_cuda:
-                                    kv_src = kv_src.pin_memory()
-                                dst_sub_bs = int(dst_t.shape[2])
-                                assert dst_sub_bs == sb, (
-                                    f"HoneycombPDConnector sub_block_size mismatch: "
-                                    f"P packed sb={sb} != D dst_t.shape[2]={dst_sub_bs}"
-                                )
-                                ratio = max(1, bs // dst_sub_bs)
-                                dst_slice = dst_t[
-                                    d_qsa_blk * ratio : (d_qsa_blk + 1) * ratio
-                                ].view(torch.uint8).reshape(-1)
-                                dst_slice[:kv_per_head].copy_(kv_src, non_blocking=dst_t.is_cuda)
-
-                                # 1b. Host-UVA int8/int8 refine slab (`host_kv16` is 1D flat u8!)
-                                if include_ref and lid in nvfp4_reg:
-                                    st_nv = nvfp4_reg[lid]
-                                    hk = getattr(st_nv, "host_kv16", None)
-                                    if (
-                                        hk is not None
-                                        and int(getattr(st_nv, "host_slot_bytes", 0))
-                                        == REFINE_INT8_BYTES_PER_TOK
-                                    ):
-                                        ref_off = (
-                                            base + h_kv * kv_per_head + kv_head_idx * ref_per_head
-                                        )
-                                        blk_byte_off = d_qsa_blk * bs * REFINE_INT8_BYTES_PER_TOK
-                                        hk_flat = hk.view(torch.uint8).reshape(-1)
-                                        hk_src = torch.from_numpy(
-                                            buf[ref_off : ref_off + ref_per_head].copy()
-                                        )
-                                        if hk_flat.is_cuda:
-                                            hk_src = hk_src.pin_memory()
-                                        hk_flat[blk_byte_off : blk_byte_off + ref_per_head].copy_(
-                                            hk_src, non_blocking=hk_flat.is_cuda
-                                        )
-
-                                # 1c. Replicated QSA indexer compressed_key_cache (`131,072 B`)
-                                if idx_comp_bytes > 0 and lid in self._idx_comp:
-                                    ic_off = base + h_kv * kv_per_head + h_kv * ref_per_head
-                                    ic_src = torch.from_numpy(
-                                        buf[ic_off : ic_off + idx_comp_bytes].copy()
-                                    )
-                                    ic_dst_t = self._idx_comp[lid]
-                                    if ic_dst_t.is_cuda:
-                                        ic_src = ic_src.pin_memory()
-                                    ic_dst = ic_dst_t[d_ic_blk].view(torch.uint8).reshape(-1)
-                                    ic_dst[:idx_comp_bytes].copy_(
-                                        ic_src, non_blocking=ic_dst_t.is_cuda
-                                    )
-
-                            # 1d. Aligned Mamba/PLE snapshot for full 2048-token block `b_idx`
-                            if include_snaps and buf.size > qsa_section_bytes:
-                                self._load_mamba_ple_slice(
-                                    buf,
-                                    qsa_section_bytes,
-                                    gdn_all,
-                                    ple_all,
-                                    conv_bpl,
-                                    ssm_bpl,
-                                    ple_b,
-                                    target_tp,
-                                    lambda lid, _b=b_idx: (
-                                        [int(_blks_for("gdn", lid)[_b])]
-                                        if _b < len(_blks_for("gdn", lid))
-                                        else []
-                                    ),
-                                    lambda lid, _b=b_idx: (
-                                        [int(_blks_for("ple", lid)[_b])]
-                                        if _b < len(_blks_for("ple", lid))
-                                        else []
-                                    ),
-                                )
-                        finally:
-                            buf = None
-                            mm.close()
-
-                # 2. Load final GDN (conv + ssm), PLE conv, and QSA open-group raw_key_cache tail!
-                state_path = sdir / "state.bin"
-                ple_section_end = (
-                    len(gdn_all) * (conv_bpl + ssm_bpl) + len(ple_all) * ple_b
-                )
-
-                def _final_targets(kind: str, lid: int) -> list[int]:
-                    blks = _blks_for(kind, lid)
-                    if not blks:
-                        return []
-                    # Under `mamba_cache_mode=align` + speculative decoding, `blks` has trailing
-                    # speculative state blocks after the running block! Step 1 on PP2-D has
-                    # `seq_len = prompt_len + 1`, so `mamba_get_block_table_tensor` selects
-                    # `first_state_slot = ((prompt_len + 1) - 1) // bs = prompt_len // bs`.
-                    # When `prompt_len % bs == 0` (e.g. 2048, 4096), `run_idx` is strictly
-                    # between `prev_idx = (prompt_len - 1) // bs` and `blks[-1]` (spec block)!
-                    idxs: set[int] = {len(blks) - 1}
-                    run_idx = job.prompt_len // bs
-                    if run_idx < len(blks):
-                        idxs.add(run_idx)
-                    prev_idx = max(0, (job.prompt_len - 1) // bs)
-                    if prev_idx < len(blks):
-                        idxs.add(prev_idx)
-                    if run_idx >= len(blks):
-                        # `mamba_cache_mode=none` with speculative blocks: running block is col 0.
-                        idxs.add(0)
-                    out: list[int] = []
-                    seen: set[int] = set()
-                    for idx in sorted(idxs):
-                        b = int(blks[idx])
-                        if b not in seen:
-                            seen.add(b)
-                            out.append(b)
-                    return out
-
-                with open(state_path, "rb") as f:
-                    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                    buf = None
-                    try:
-                        buf = np.frombuffer(mm, dtype=np.uint8)
-                        self._load_mamba_ple_slice(
-                            buf,
-                            0,
-                            gdn_all,
-                            ple_all,
-                            conv_bpl,
-                            ssm_bpl,
-                            ple_b,
-                            target_tp,
-                            lambda lid: _final_targets("gdn", lid),
-                            lambda lid: _final_targets("ple", lid),
-                        )
-
-                        # 2c. QSA open-group raw_key_cache tail (`pos % cap_P -> pos % cap_D`)
-                        if raw_rem > 0 and raw_bpl > 0:
-                            raw_start_pos = job.prompt_len - raw_rem
-                            src_row_bytes = raw_bpl // raw_rem
-                            for q_i, lid in local_qsa_indices:
-                                if lid not in self._idx_raw:
-                                    continue
-                                raw_blks = _blks_for("idx_raw", lid)
-                                if not raw_blks:
-                                    continue
-                                d_raw_blk = int(raw_blks[-1])
-                                r_off = ple_section_end + q_i * raw_bpl
-                                r_t = self._idx_raw[lid][d_raw_blk]
-                                r_2d = (
-                                    r_t.squeeze(1)
-                                    if (r_t.ndim == 3 and int(r_t.shape[1]) == 1)
-                                    else (r_t.squeeze(0) if r_t.ndim == 3 else r_t)
-                                )
-                                cap_d = int(r_2d.shape[0])
-                                dst_row_bytes = int(r_2d[0].nbytes)
-                                copy_bytes = min(src_row_bytes, dst_row_bytes)
-                                r_src = torch.from_numpy(
-                                    buf[r_off : r_off + raw_bpl].copy()
-                                )
-                                if r_2d.is_cuda:
-                                    r_src = r_src.pin_memory()
-                                for k in range(raw_rem):
-                                    dst_row = (raw_start_pos + k) % cap_d
-                                    r_2d[dst_row].view(torch.uint8).reshape(-1)[:copy_bytes].copy_(
-                                        r_src[k * src_row_bytes : k * src_row_bytes + copy_bytes],
-                                        non_blocking=r_2d.is_cuda,
-                                    )
-                    finally:
-                        buf = None
-                        mm.close()
+            self._load_request(job, nvfp4_reg, stream)
 
         if compute_stream is not None and stream is not None:
             compute_stream.wait_stream(stream)

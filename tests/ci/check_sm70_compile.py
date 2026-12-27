@@ -5,7 +5,7 @@ Runs on any CPU-only Linux host with the CUDA Toolkit (`nvcc`) installed — no 
 required! Supports parallel CI sharding via `--scope`:
   - `standalone`: compiles `tests/benchmarks/micro/v100_sm_split/bench_v100_sm_split.cu`
                   and `tools/v100-ops/v100-idle-governor.c` (with minimal NVML stub).
-  - `q4sfuse`:    compiles all 13 `packages/q4sfuse/q4sfuse/csrc/*.cu` kernels.
+  - `q4sfuse`:    compiles all 13 sm_70 `packages/q4sfuse/q4sfuse/csrc/*.cu` kernels (of 14 total; excludes `q4s_sm89_gguf.cu`).
   - `q27fuse`:    compiles all 23 `packages/q27fuse/q27fuse/csrc/*.cu` kernels.
   - `inkling-v100`: compiles all 18 `packages/inkling-v100/inkling_v100/csrc/*.cu` kernels.
   - `all`:        runs all four scopes sequentially.
@@ -92,14 +92,57 @@ def _parse_ptxas(output: str) -> list[KernelReport]:
     return reports
 
 
+NVCC_RELEASE_RE = re.compile(r"release\s+(\d+)\.(\d+)")
+
+
+def _nvcc_cuda_major(nvcc: str) -> int | None:
+    try:
+        proc = subprocess.run([nvcc, "--version"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    m = NVCC_RELEASE_RE.search(proc.stdout + "\n" + proc.stderr)
+    return int(m.group(1)) if m else None
+
+
 def _find_nvcc() -> str:
-    nvcc = shutil.which("nvcc")
-    if nvcc:
-        return nvcc
-    for cand in ("/usr/local/cuda/bin/nvcc", "/usr/local/cuda-12.9/bin/nvcc", "/usr/local/cuda-12.8/bin/nvcc"):
-        if os.path.isfile(cand):
-            return cand
-    raise FileNotFoundError("nvcc not found in PATH or /usr/local/cuda*/bin")
+    candidates: list[str] = []
+    env_home = os.environ.get("NEUROMANCE_SM70_CUDA_HOME", "").strip()
+    if env_home:
+        candidates.append(str(Path(env_home) / "bin" / "nvcc"))
+    candidates.extend([
+        "/usr/local/cuda-12.9/bin/nvcc",
+        "/usr/local/cuda-12.8/bin/nvcc",
+        "/usr/local/cuda-12/bin/nvcc",
+    ])
+    which_nvcc = shutil.which("nvcc")
+    if which_nvcc:
+        candidates.append(which_nvcc)
+    candidates.append("/usr/local/cuda/bin/nvcc")
+
+    seen: set[str] = set()
+    skipped_13: list[str] = []
+    for cand in candidates:
+        if not cand or not os.path.isfile(cand):
+            continue
+        real = os.path.realpath(cand)
+        if real in seen:
+            continue
+        seen.add(real)
+        major = _nvcc_cuda_major(cand)
+        if major is not None and major >= 13:
+            skipped_13.append(f"{cand} (CUDA {major})")
+            continue
+        return cand
+    if skipped_13:
+        raise FileNotFoundError(
+            "No CUDA <=12 nvcc found for sm_70 (CUDA 13+ dropped Volta sm_70 support; "
+            f"skipped: {', '.join(skipped_13)}). Set NEUROMANCE_SM70_CUDA_HOME to a CUDA 12.x toolkit."
+        )
+    raise FileNotFoundError(
+        "nvcc not found in NEUROMANCE_SM70_CUDA_HOME, /usr/local/cuda-12*/bin, PATH, or /usr/local/cuda/bin"
+    )
 
 
 def _torch_include_flags() -> tuple[list[str], str]:

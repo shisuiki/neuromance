@@ -458,7 +458,6 @@ def apply_qkprep():
     from vllm.model_executor.layers.attention import sm70_qwen38_qk_rope  # noqa: F401 (1Cat-only)
     from vllm.model_executor.models import qwen3_next
     from vllm.platforms import current_platform
-    from vllm.config import get_current_vllm_config
     cls = qwen3_next.Qwen3NextAttention
     if getattr(cls, "_q27_qkprep_patched", False):
         return

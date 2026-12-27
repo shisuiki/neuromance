@@ -31,6 +31,7 @@ from typing import Any
 import torch
 
 _VOLTA_NAME_TOKENS = ("V100", "GV100", "TITAN V", "QUADRO GV100")
+_PKG_EXT_CACHE: dict[tuple[str, str], ModuleType] = {}
 
 
 def is_volta_device(device: torch.device | int | None = None) -> bool:
@@ -303,3 +304,76 @@ def load_sm70_cuda_ext(
                 )
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def load_pkg_sm70_ext(
+    name: str,
+    rel_sources: Sequence[str] | str,
+    *,
+    extra_cflags: Sequence[str] | None = None,
+    extra_cuda_cflags: Sequence[str] | None = None,
+    extra_include_paths: Sequence[str | Path] | None = None,
+    extra_ldflags: Sequence[str] | None = None,
+    watch_headers: Sequence[str] = (),
+    dir_env: Sequence[str] = ("Q4S_EXT_DIR", "Q4S_FUSE_EXT_DIR"),
+    rebuild_env: Sequence[str] = ("Q4S_REBUILD_EXT",),
+    default_root: Path | None = None,
+    default_subdir: str | None = None,
+    build_dir: str | Path | None = None,
+    csrc_dir: str | Path | None = None,
+    force_rebuild: bool = False,
+    verbose: bool = False,
+) -> ModuleType:
+    """Unified cached loader for `q4sfuse/csrc/*.cu` Volta `sm_70` extensions.
+
+    Caches loaded modules by `(name, resolved_build_dir)` so shared sources such as
+    `q4s_ep4_route.cu` are compiled and imported once across all `q4sfuse` submodules.
+    """
+    pkg_dir = Path(__file__).resolve().parent
+    csrc_root = Path(csrc_dir) if csrc_dir is not None else (pkg_dir / "csrc")
+    rel_list = [rel_sources] if isinstance(rel_sources, str) else list(rel_sources)
+    src_paths = [csrc_root / s for s in rel_list]
+    for sp in src_paths:
+        if not sp.is_file():
+            raise FileNotFoundError(f"q4sfuse: CUDA source not found: {sp}")
+
+    hdr_paths = [csrc_root / h for h in watch_headers if (csrc_root / h).is_file()]
+
+    if build_dir is not None:
+        resolved_bdir = Path(build_dir)
+    else:
+        root_dir: Path | None = None
+        for env_key in dir_env:
+            val = (os.environ.get(env_key) or "").strip()
+            if val:
+                root_dir = Path(val)
+                break
+        if root_dir is None:
+            root_dir = default_root if default_root is not None else (pkg_dir / "_ext")
+        resolved_bdir = root_dir / (default_subdir if default_subdir is not None else name)
+
+    rebuild = force_rebuild or any(
+        (os.environ.get(k) or "").strip() == "1" for k in rebuild_env
+    )
+    cache_key = (name, str(resolved_bdir))
+    if not rebuild:
+        cached = _PKG_EXT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    resolved_bdir.mkdir(parents=True, exist_ok=True)
+    inc_paths = list(extra_include_paths) if extra_include_paths is not None else [csrc_root]
+    mod = load_sm70_cuda_ext(
+        name=name,
+        sources=src_paths,
+        build_dir=resolved_bdir,
+        extra_include_paths=inc_paths,
+        extra_cuda_cflags=extra_cuda_cflags,
+        extra_cflags=extra_cflags,
+        extra_ldflags=extra_ldflags,
+        watch_headers=hdr_paths,
+        force_rebuild=rebuild,
+        verbose=verbose,
+    )
+    _PKG_EXT_CACHE[cache_key] = mod
+    return mod

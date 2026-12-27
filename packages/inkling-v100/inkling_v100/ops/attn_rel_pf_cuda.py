@@ -8,48 +8,20 @@ backed by `csrc/attn_rel_pf.cu` (zero-spill HMMA.884, FP8 E4M3FN & FP16 paged KV
 
 from __future__ import annotations
 
-import importlib.util
-import os
-import pathlib
 from typing import Any
 
 import torch
 
+from ._cuda_loader import load_ext
+
 _EXT: Any = None
-
-
-def _ext_dir() -> pathlib.Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = pathlib.Path(env_dir)
-    else:
-        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
 
 
 def load_attn_rel_pf_ext(verbose: bool = False) -> Any:
     """Build (if needed) and import `inkling_attn_rel_pf` from `csrc/attn_rel_pf.cu`."""
     global _EXT
-    if _EXT is not None:
-        return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_pf.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_attn_rel_pf",
-        sources=[csrc_path],
-        build_dir=_ext_dir() / "attn_rel_pf",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
-        verbose=verbose,
-    )
+    if _EXT is None:
+        _EXT = load_ext("inkling_attn_rel_pf", "attn_rel_pf.cu", "attn_rel_pf", verbose=verbose)
     return _EXT
 
 

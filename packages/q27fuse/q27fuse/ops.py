@@ -16,20 +16,40 @@ def default_build_dir(suffix: str = "") -> str:
     return base + suffix
 
 
-def _load(name: str, src: str, suffix: str, ldflags=(), std17=True):
+def _load(
+    name: str,
+    src: str,
+    suffix: str,
+    ldflags=(),
+    std17: bool = True,
+    *,
+    fast_math: bool = True,
+    extra_flags=(),
+    watch_headers=(),
+    build_dir: str | None = None,
+    verbose: bool = False,
+):
     """Build (once, into $Q27_FUSE_BUILD<suffix>/<abi>) and import csrc/<src>."""
     from .sm70_build import load_sm70_cuda_ext
     here = os.path.dirname(os.path.abspath(__file__))
-    build = default_build_dir(suffix)
-    flags = ["-O3", "-gencode=arch=compute_70,code=sm_70"] + (["-std=c++17"] if std17 else []) + ["--use_fast_math"]
+    build = build_dir if build_dir is not None else default_build_dir(suffix)
+    flags = ["-O3", "-gencode=arch=compute_70,code=sm_70"]
+    if std17:
+        flags.append("-std=c++17")
+    if fast_math:
+        flags.append("--use_fast_math")
+    if extra_flags:
+        flags.extend(extra_flags)
     csrc = os.environ.get("Q27_CSRC_DIR", os.path.join(here, "csrc"))
+    headers = [os.path.join(csrc, h) if not os.path.isabs(h) else h for h in watch_headers]
     return load_sm70_cuda_ext(
         name=name,
         sources=[os.path.join(csrc, src)],
         build_dir=build,
         extra_cuda_cflags=flags,
         extra_ldflags=list(ldflags) if ldflags else None,
-        verbose=False,
+        watch_headers=headers,
+        verbose=verbose,
     )
 
 

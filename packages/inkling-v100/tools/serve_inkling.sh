@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch thinkingmachines/Inkling-2-Mini on 4x V100-SXM2-16GB with inkling_v100 (1Cat-vLLM v1.5.5b).
+# Launch thinkingmachines/Inkling-2-Mini on 4x V100-SXM2-16GB with inkling_v100 (Honeycomb / vLLM sm_70).
 #
 # Usage:
 #   # Zero-KV DFly2-KV V2 drafter (0 B draft KV, zero draft prefill):
@@ -18,7 +18,7 @@
 #   INKLING_K6V4_RECENT=256        Exact-FP8 V side-pool recent window tokens for K6V4 (0 disables)
 #   INKLING_TS_QJL2=0              Opt-in Global Tiered Two-Stage QJL2(K6V4) KV (160 B/tok GPU index, bs=64/192 + host-RAM K6V4 mirror; composable with ELR)
 #   INKLING_TS_TOP_FRAC=0.125      Stage-2 K6V4 page upgrade budget for TS-QJL2 (0.125 or 0.25)
-#   INKLING_TS_HOT_MB=256          Tier-1 GPU hot-page K6V4 LRU cache size per TP rank (MiB)
+#   INKLING_TS_HOT_MB=384          Tier-1 GPU hot-page K6V4 LRU cache size per TP rank (MiB)
 #   INKLING_K8V4=0                 Opt-in Global K8V4 paged KV (400 B/tok, bs=64/80, +17.1% GPU KV; composable with ELR & native CPU offload)
 #   INKLING_K8V4_H32=1             H_32 Walsh-Hadamard V rotation for K8V4 (default: 1; recommended for Inkling V outliers)
 #   INKLING_K8V4_SINKS=64          Exact-FP8 V side-pool sink token count for K8V4 (default: 64; 0 disables)

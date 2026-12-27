@@ -34,22 +34,15 @@ Safety invariants:
 
 from __future__ import annotations
 
-import importlib.util
-import logging
-import math
 import os
-from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
-try:
-    from vllm.logger import init_logger
+from ._utils import env_bool, get_logger, is_q4s_config, wait_hc_ag_peers_if_needed
+from .sm70_build import load_pkg_sm70_ext
 
-    log = init_logger("vllm.q4sfuse.fp8_dense")
-except Exception:
-    log = logging.getLogger("q4sfuse.fp8_dense")
+log = get_logger("fp8_dense")
 
 # Exact Q4S TP4 dimensions
 _Q4S_H = 2048
@@ -87,13 +80,7 @@ _DENY_SUBSTRS = ("mtp.", "visual.", ".ple", "embed_tokens")
 
 
 def fp8_dense_enabled() -> bool:
-    return (os.environ.get("Q4S_FP8_DENSE", "0") or "0").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool("Q4S_FP8_DENSE", False)
 
 
 def fp8_enabled_tiers() -> set[str]:
@@ -109,26 +96,6 @@ def fp8_enabled_tiers() -> set[str]:
     return tiers
 
 
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        if (Path(cand) / "bin" / "nvcc").exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
-def _ext_dir() -> Path:
-    env_dir = os.environ.get("Q4S_FP8_EXT_DIR")
-    p = Path(env_dir) if env_dir else Path(__file__).resolve().parent / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def load_q4s_fp8_ext(
     device: torch.device | int | None = None,
     *,
@@ -138,25 +105,19 @@ def load_q4s_fp8_ext(
     """JIT-compile/load `q4s_fp8_dense_sm70` safely across TP4 ranks and init SMEM carveouts."""
     global _EXT, _LIN_CFG_MAP, _GDN_CFG_MAP
     if _EXT is None or force_rebuild:
-        pkg_dir = Path(__file__).resolve().parent
-        src = pkg_dir / "csrc" / "q4s_fp8_dense.cu"
-        build_dir = _ext_dir() / "q4s_fp8_dense"
-        build_dir.mkdir(parents=True, exist_ok=True)
-        ext_name = "q4s_fp8_dense_sm70"
-        rebuild = force_rebuild or os.environ.get("Q4S_FP8_REBUILD") == "1"
-        from .sm70_build import load_sm70_cuda_ext
-
-        _EXT = load_sm70_cuda_ext(
-            name=ext_name,
-            sources=[src],
-            build_dir=build_dir,
+        _EXT = load_pkg_sm70_ext(
+            "q4s_fp8_dense_sm70",
+            "q4s_fp8_dense.cu",
+            dir_env=("Q4S_FP8_EXT_DIR", "Q4S_FUSE_EXT_DIR"),
+            rebuild_env=("Q4S_FP8_REBUILD", "Q4S_REBUILD_EXT"),
+            default_subdir="q4s_fp8_dense",
             extra_cuda_cflags=[
                 "-O3",
                 "-std=c++17",
                 "-gencode=arch=compute_70,code=sm_70",
                 "--use_fast_math",
             ],
-            force_rebuild=rebuild,
+            force_rebuild=force_rebuild,
             verbose=verbose,
         )
 
@@ -743,12 +704,7 @@ def _is_eligible_fp16_linear(
 def _make_q4s_fp8_qsa_side_projection(qsa_mod: Any, qkv_n: int, idx_n: int):
     def _side_proj(hidden_states: torch.Tensor):
         if not torch.compiler.is_compiling():
-            try:
-                from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
-
-                wait_hc_ag_peers_if_needed(hidden_states)
-            except Exception:
-                pass
+            wait_hc_ag_peers_if_needed(hidden_states)
         return torch.ops.vllm.q4s_fp8_qsa_input(
             hidden_states,
             qsa_mod._q4s_fp8_qsa_codes,
@@ -760,6 +716,252 @@ def _make_q4s_fp8_qsa_side_projection(qsa_mod: Any, qkv_n: int, idx_n: int):
     return _side_proj
 
 
+def _quant_and_replace_linear(
+    layer: torch.nn.Module,
+    dev: torch.device,
+    stats: dict[str, int],
+    *,
+    pad_align: int = 32,
+    logical_rows: int | None = None,
+    is_lm_head: bool = False,
+) -> None:
+    w = layer.weight
+    full_n, k = int(w.shape[0]), int(w.shape[1])
+    w_src = w[:logical_rows] if (logical_rows is not None and logical_rows < full_n) else w
+    codes, s16, s32, n_pad, _ = quantize_fp16_to_qpn8(w_src, pad_align=pad_align)
+    # Keep generic fallback n_out = full_n (padded rows in QPN8 are exact zeros!).
+    _attach_qpn8_buffers(layer, codes, s16, s32, full_n, n_pad, k, is_lm_head=is_lm_head)
+    stats["qpn8_alloc_bytes"] += (
+        codes.numel() * codes.element_size()
+        + s16.numel() * s16.element_size()
+        + s32.numel() * s32.element_size()
+    )
+    stats["fp16_freed_bytes"] += _free_fp16_weight(layer, dev)
+
+
+def _prepare_gdn_tier(
+    model: torch.nn.Module,
+    fp16_methods: tuple[type, ...],
+    linear_base: type,
+    dev: torch.device,
+    stats: dict[str, int],
+) -> int:
+    count = 0
+    for mod in model.modules():
+        qkvz = getattr(mod, "in_proj_qkvz", None)
+        if (
+            isinstance(qkvz, linear_base)
+            and _is_eligible_fp16_linear(qkvz, fp16_methods, ((_Q4S_GDN_QKVZ, _Q4S_H),))
+            and not bool(getattr(mod, "gqa_interleaved_layout", True))
+            and not bool(getattr(mod, "disable_tp_for_ba_proj", False))
+            and getattr(mod, "head_k_dim", None) == 128
+            and getattr(mod, "head_v_dim", None) == 128
+        ):
+            _quant_and_replace_linear(qkvz, dev, stats, pad_align=64)
+            count += 1
+        out_p = getattr(mod, "out_proj", None)
+        if (
+            isinstance(out_p, linear_base)
+            and str(getattr(out_p, "prefix", "")).endswith(".linear_attn.out_proj")
+            and _is_eligible_fp16_linear(out_p, fp16_methods, ((_Q4S_H, 1024),))
+        ):
+            _quant_and_replace_linear(out_p, dev, stats, pad_align=64)
+            count += 1
+    return count
+
+
+def _prepare_qsa_tier(
+    model: torch.nn.Module,
+    fp16_methods: tuple[type, ...],
+    linear_base: type,
+    dev: torch.device,
+    stats: dict[str, int],
+) -> int:
+    count = 0
+    for mod in model.modules():
+        qkv = getattr(mod, "qkv_proj", None)
+        indexer = getattr(mod, "indexer", None)
+        idx_proj = getattr(indexer, "index_qk_proj", None)
+        if (
+            isinstance(qkv, linear_base)
+            and idx_proj is None
+            and bool(getattr(mod, "fuse_indexer_projection", False))
+            and _is_eligible_fp16_linear(
+                qkv, fp16_methods, ((2560 + _Q4S_QSA_IDX, _Q4S_H), (3072 + _Q4S_QSA_IDX, _Q4S_H))
+            )
+        ):
+            # vLLM 0.35 already fused qkv_proj + indexer.index_qk_proj into one linear.
+            _quant_and_replace_linear(qkv, dev, stats, pad_align=64)
+            count += 2
+        elif (
+            isinstance(qkv, linear_base)
+            and isinstance(idx_proj, linear_base)
+            and not getattr(mod, "_q4s_fp8_qsa_ready", False)
+            and _is_eligible_fp16_linear(qkv, fp16_methods, ((2560, _Q4S_H), (3072, _Q4S_H)))
+            and _is_eligible_fp16_linear(idx_proj, fp16_methods, ((_Q4S_QSA_IDX, _Q4S_H),))
+        ):
+            qw, iw = qkv.weight, idx_proj.weight
+            qkv_n, k, idx_n = int(qw.shape[0]), int(qw.shape[1]), int(iw.shape[0])
+            w_cat = torch.cat((qw, iw), dim=0)
+            codes, s16, s32, n_pad, n_tot = quantize_fp16_to_qpn8(w_cat, pad_align=64)
+            assert n_pad == n_tot == qkv_n + idx_n
+            del w_cat
+
+            mod.register_buffer("_q4s_fp8_qsa_codes", codes, persistent=False)
+            mod.register_buffer("_q4s_fp8_qsa_s16", s16, persistent=False)
+            mod.register_buffer("_q4s_fp8_qsa_s32", s32, persistent=False)
+            mod._q4s_fp8_qsa_qkv_n = qkv_n
+            mod._q4s_fp8_qsa_idx_n = idx_n
+            mod._q4s_fp8_qsa_ready = True
+            mod.sm70_side_projection = _make_q4s_fp8_qsa_side_projection(mod, qkv_n, idx_n)
+
+            # Attach ZERO-COPY sub-slab views onto qkv_proj and index_qk_proj.
+            c_flat = codes.reshape(-1)
+            b_qkv = qkv_n * k
+            _attach_qpn8_buffers(qkv, c_flat[:b_qkv].view(k, qkv_n), s16[:qkv_n], s32[:qkv_n], qkv_n, qkv_n, k)
+            _attach_qpn8_buffers(idx_proj, c_flat[b_qkv:].view(k, idx_n), s16[qkv_n:], s32[qkv_n:], idx_n, idx_n, k)
+            stats["qpn8_alloc_bytes"] += (
+                codes.numel() * codes.element_size()
+                + s16.numel() * s16.element_size()
+                + s32.numel() * s32.element_size()
+            )
+            stats["fp16_freed_bytes"] += _free_fp16_weight(qkv, dev) + _free_fp16_weight(idx_proj, dev)
+            count += 2
+
+        o_proj = getattr(mod, "o_proj", None)
+        if (
+            isinstance(o_proj, linear_base)
+            and str(getattr(o_proj, "prefix", "")).endswith(".self_attn.o_proj")
+            and _is_eligible_fp16_linear(o_proj, fp16_methods, ((_Q4S_H, 1024),))
+        ):
+            _quant_and_replace_linear(o_proj, dev, stats, pad_align=64)
+            count += 1
+    return count
+
+
+def _prepare_shared_tier(
+    model: torch.nn.Module,
+    fp16_methods: tuple[type, ...],
+    linear_base: type,
+    dev: torch.device,
+    stats: dict[str, int],
+) -> int:
+    count = 0
+    for mod in model.modules():
+        if not isinstance(mod, linear_base):
+            continue
+        pfx = str(getattr(mod, "prefix", "") or "")
+        if pfx.endswith(".mlp.shared_expert.gate_up_proj") and _is_eligible_fp16_linear(
+            mod, fp16_methods, ((256, _Q4S_H),)
+        ):
+            _quant_and_replace_linear(mod, dev, stats, pad_align=64)
+            count += 1
+        elif pfx.endswith(".mlp.shared_expert.down_proj") and _is_eligible_fp16_linear(
+            mod, fp16_methods, ((_Q4S_H, 128),)
+        ):
+            _quant_and_replace_linear(mod, dev, stats, pad_align=64)
+            count += 1
+    return count
+
+
+def _is_unsharded_fp8_hc(mod: Any) -> bool:
+    return not (
+        hasattr(mod, "hc_shard_down")
+        or getattr(mod, "_hc_shard_down", None) is not None
+        or getattr(mod, "_hc_1hop_down_inj", None) is not None
+    )
+
+
+def _prepare_hc_tier(
+    model: torch.nn.Module,
+    fp16_methods: tuple[type, ...],
+    linear_base: type,
+    gated_residual_cls: type,
+    dev: torch.device,
+    stats: dict[str, int],
+) -> int:
+    count = 0
+    for mod in model.modules():
+        if not isinstance(mod, gated_residual_cls) or getattr(mod, "_q4s_fp8_hc_ready", False):
+            continue
+        if not _is_unsharded_fp8_hc(mod):
+            continue
+        hc_rank = getattr(mod, "lora_rank", None)
+        if hc_rank is None:
+            hc_rank = getattr(mod, "hc_lowrank", None)
+        if (
+            getattr(mod, "hc_count", None) != _Q4S_HC_COUNT
+            or hc_rank != _Q4S_HC_RANK
+            or getattr(mod, "hidden_size", None) != _Q4S_H
+        ):
+            continue
+        use_combine = bool(getattr(mod, "use_combine", True))
+        down_layer = (
+            getattr(mod, "input_mix_weight_down_block_inject", None)
+            if use_combine
+            else getattr(mod, "input_mix_weight_down", None)
+        )
+        up_layer = getattr(mod, "input_mix_weight_up", None)
+        down_shapes = (
+            ((272, _Q4S_HC_KD), (_Q4S_HC_DOWN_COMBINE, _Q4S_HC_KD))
+            if use_combine
+            else ((_Q4S_HC_RANK, _Q4S_HC_KD),)
+        )
+        if not (
+            isinstance(down_layer, linear_base)
+            and isinstance(up_layer, linear_base)
+            and _is_eligible_fp16_linear(down_layer, fp16_methods, down_shapes)
+            and _is_eligible_fp16_linear(up_layer, fp16_methods, ((_Q4S_HC_KD, _Q4S_HC_RANK),))
+        ):
+            continue
+        logical_n = _Q4S_HC_DOWN_COMBINE if use_combine else _Q4S_HC_RANK
+        # Pad 260 -> 288 (32-col QPN8 tiles!) and 256 -> 256!
+        _quant_and_replace_linear(down_layer, dev, stats, pad_align=32, logical_rows=logical_n)
+        _quant_and_replace_linear(up_layer, dev, stats, pad_align=64)
+        mod._q4s_fp8_hc_ready = True
+        count += 1
+    return count
+
+
+def _prepare_lm_head_tier(
+    model: torch.nn.Module,
+    parallel_lm_head_cls: type,
+    unquant_emb_method_cls: type,
+    dev: torch.device,
+    stats: dict[str, int],
+) -> int:
+    lm_head = getattr(model, "lm_head", None)
+    inner = getattr(model, "model", None)
+    embed_tokens = getattr(inner, "embed_tokens", None) if inner is not None else None
+    tied = embed_tokens is not None and getattr(embed_tokens, "weight", None) is getattr(lm_head, "weight", None)
+    if not (
+        isinstance(lm_head, parallel_lm_head_cls)
+        and not tied
+        and not getattr(lm_head, "_q4s_fp8_ready", False)
+        and isinstance(getattr(lm_head, "quant_method", None), unquant_emb_method_cls)
+        and getattr(lm_head, "bias", None) is None
+    ):
+        return 0
+    w = getattr(lm_head, "weight", None)
+    if not (
+        isinstance(w, torch.Tensor)
+        and w.is_cuda
+        and w.dtype == torch.float16
+        and w.ndim == 2
+        and w.is_contiguous()
+        and int(w.shape[1]) == _Q4S_H
+        and int(w.shape[0]) >= 1024
+        and int(w.shape[0]) % 32 == 0
+    ):
+        return 0
+    _quant_and_replace_linear(lm_head, dev, stats, pad_align=64, is_lm_head=True)
+    if hasattr(lm_head, "_sm70_lm_head_state"):
+        delattr(lm_head, "_sm70_lm_head_state")
+    if getattr(model, "_sm70_target_head", None) is not None:
+        object.__setattr__(model, "_sm70_target_head", None)
+    return 1
+
+
 @torch.inference_mode()
 def prepare_q4s_fp8_weights(model: torch.nn.Module) -> dict[str, Any]:
     """Online-quantize admitted Q4S FP16 dense & HC layers into QPN8 and free FP16 weights."""
@@ -767,10 +969,7 @@ def prepare_q4s_fp8_weights(model: torch.nn.Module) -> dict[str, Any]:
     if not tiers:
         return {}
 
-    from vllm.model_executor.layers.linear import (
-        LinearBase,
-        UnquantizedLinearMethod,
-    )
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
@@ -784,260 +983,32 @@ def prepare_q4s_fp8_weights(model: torch.nn.Module) -> dict[str, Any]:
 
     q38_method = getattr(gv, "Qwen38SM70FP16LinearMethod", None) if gv is not None else None
     fp16_methods: tuple[type, ...] = (
-        (UnquantizedLinearMethod, q38_method)
-        if q38_method is not None
-        else (UnquantizedLinearMethod,)
+        (UnquantizedLinearMethod, q38_method) if q38_method is not None else (UnquantizedLinearMethod,)
     )
 
     _ensure_custom_ops()
-
-    # Discover target CUDA device from first CUDA parameter.
-    dev: torch.device | None = None
-    for p in model.parameters():
-        if p.is_cuda:
-            dev = p.device
-            break
+    dev = next((p.device for p in model.parameters() if p.is_cuda), None)
     if dev is None:
         return {}
 
     load_q4s_fp8_ext(dev)
     preallocate_workspaces(dev)
 
-    counts = {"gdn": 0, "qsa": 0, "shared": 0, "hc": 0, "lm_head": 0}
-    fp16_freed_bytes = 0
-    qpn8_alloc_bytes = 0
+    stats = {"fp16_freed_bytes": 0, "qpn8_alloc_bytes": 0}
+    counts = {
+        "gdn": _prepare_gdn_tier(model, fp16_methods, LinearBase, dev, stats) if "gdn" in tiers else 0,
+        "qsa": _prepare_qsa_tier(model, fp16_methods, LinearBase, dev, stats) if "qsa" in tiers else 0,
+        "shared": _prepare_shared_tier(model, fp16_methods, LinearBase, dev, stats) if "shared" in tiers else 0,
+        "hc": _prepare_hc_tier(model, fp16_methods, LinearBase, GatedResidual, dev, stats) if "hc" in tiers else 0,
+        "lm_head": (
+            _prepare_lm_head_tier(model, ParallelLMHead, UnquantizedEmbeddingMethod, dev, stats)
+            if "lm_head" in tiers
+            else 0
+        ),
+    }
 
-    def _quant_and_replace_linear(
-        layer: torch.nn.Module,
-        *,
-        pad_align: int = 32,
-        logical_rows: int | None = None,
-        is_lm_head: bool = False,
-    ) -> None:
-        nonlocal fp16_freed_bytes, qpn8_alloc_bytes
-        w = layer.weight
-        full_n, k = int(w.shape[0]), int(w.shape[1])
-        w_src = w[:logical_rows] if (logical_rows is not None and logical_rows < full_n) else w
-        codes, s16, s32, n_pad, _ = quantize_fp16_to_qpn8(w_src, pad_align=pad_align)
-        # Keep generic fallback n_out = full_n (padded rows in QPN8 are exact zeros!).
-        _attach_qpn8_buffers(
-            layer, codes, s16, s32, full_n, n_pad, k, is_lm_head=is_lm_head
-        )
-        qpn8_alloc_bytes += (
-            codes.numel() * codes.element_size()
-            + s16.numel() * s16.element_size()
-            + s32.numel() * s32.element_size()
-        )
-        fp16_freed_bytes += _free_fp16_weight(layer, dev)
-
-    # 1. Tier "gdn": 30 GDN layers (`in_proj_qkvz (3072,2048)` + `out_proj (2048,1024)`; keep `ba` FP16!)
-    if "gdn" in tiers:
-        for mod in model.modules():
-            qkvz = getattr(mod, "in_proj_qkvz", None)
-            out_p = getattr(mod, "out_proj", None)
-            if (
-                isinstance(qkvz, LinearBase)
-                and _is_eligible_fp16_linear(qkvz, fp16_methods, ((_Q4S_GDN_QKVZ, _Q4S_H),))
-                and not bool(getattr(mod, "gqa_interleaved_layout", True))
-                and not bool(getattr(mod, "disable_tp_for_ba_proj", False))
-                and getattr(mod, "head_k_dim", None) == 128
-                and getattr(mod, "head_v_dim", None) == 128
-            ):
-                _quant_and_replace_linear(qkvz, pad_align=64)
-                counts["gdn"] += 1
-            if (
-                isinstance(out_p, LinearBase)
-                and str(getattr(out_p, "prefix", "")).endswith(".linear_attn.out_proj")
-                and _is_eligible_fp16_linear(out_p, fp16_methods, ((_Q4S_H, 1024),))
-            ):
-                _quant_and_replace_linear(out_p, pad_align=64)
-                counts["gdn"] += 1
-
-    # 2. Tier "qsa": 10 QSA layers (packed `[qkv (2560|3072) | index_qk (640)] x 2048` + `o_proj (2048,1024)`)
-    if "qsa" in tiers:
-        for mod in model.modules():
-            qkv = getattr(mod, "qkv_proj", None)
-            indexer = getattr(mod, "indexer", None)
-            idx_proj = getattr(indexer, "index_qk_proj", None)
-            if (
-                isinstance(qkv, LinearBase)
-                and idx_proj is None
-                and bool(getattr(mod, "fuse_indexer_projection", False))
-                and _is_eligible_fp16_linear(
-                    qkv,
-                    fp16_methods,
-                    ((2560 + _Q4S_QSA_IDX, _Q4S_H), (3072 + _Q4S_QSA_IDX, _Q4S_H)),
-                )
-            ):
-                # vLLM 0.35 already fused qkv_proj + indexer.index_qk_proj into one linear.
-                _quant_and_replace_linear(qkv, pad_align=64)
-                counts["qsa"] += 2
-            elif (
-                isinstance(qkv, LinearBase)
-                and isinstance(idx_proj, LinearBase)
-                and not getattr(mod, "_q4s_fp8_qsa_ready", False)
-                and _is_eligible_fp16_linear(
-                    qkv, fp16_methods, ((2560, _Q4S_H), (3072, _Q4S_H))
-                )
-                and _is_eligible_fp16_linear(
-                    idx_proj, fp16_methods, ((_Q4S_QSA_IDX, _Q4S_H),)
-                )
-            ):
-                qw = qkv.weight
-                iw = idx_proj.weight
-                qkv_n, k = int(qw.shape[0]), int(qw.shape[1])
-                idx_n = int(iw.shape[0])
-                w_cat = torch.cat((qw, iw), dim=0)
-                codes, s16, s32, n_pad, n_tot = quantize_fp16_to_qpn8(w_cat, pad_align=64)
-                assert n_pad == n_tot == qkv_n + idx_n
-                del w_cat
-
-                # Register full packed slab on QSA module for 1-launch fused `sm70_side_projection`.
-                mod.register_buffer("_q4s_fp8_qsa_codes", codes, persistent=False)
-                mod.register_buffer("_q4s_fp8_qsa_s16", s16, persistent=False)
-                mod.register_buffer("_q4s_fp8_qsa_s32", s32, persistent=False)
-                mod._q4s_fp8_qsa_qkv_n = qkv_n
-                mod._q4s_fp8_qsa_idx_n = idx_n
-                mod._q4s_fp8_qsa_ready = True
-                mod.sm70_side_projection = _make_q4s_fp8_qsa_side_projection(mod, qkv_n, idx_n)
-
-                # Attach ZERO-COPY sub-slab views onto qkv_proj and index_qk_proj so direct calls work too!
-                c_flat = codes.reshape(-1)
-                b_qkv = qkv_n * k
-                _attach_qpn8_buffers(
-                    qkv,
-                    c_flat[:b_qkv].view(k, qkv_n),
-                    s16[:qkv_n],
-                    s32[:qkv_n],
-                    qkv_n,
-                    qkv_n,
-                    k,
-                )
-                _attach_qpn8_buffers(
-                    idx_proj,
-                    c_flat[b_qkv:].view(k, idx_n),
-                    s16[qkv_n:],
-                    s32[qkv_n:],
-                    idx_n,
-                    idx_n,
-                    k,
-                )
-                qpn8_alloc_bytes += (
-                    codes.numel() * codes.element_size()
-                    + s16.numel() * s16.element_size()
-                    + s32.numel() * s32.element_size()
-                )
-                fp16_freed_bytes += _free_fp16_weight(qkv, dev)
-                fp16_freed_bytes += _free_fp16_weight(idx_proj, dev)
-                counts["qsa"] += 2
-
-            o_proj = getattr(mod, "o_proj", None)
-            if (
-                isinstance(o_proj, LinearBase)
-                and str(getattr(o_proj, "prefix", "")).endswith(".self_attn.o_proj")
-                and _is_eligible_fp16_linear(o_proj, fp16_methods, ((_Q4S_H, 1024),))
-            ):
-                _quant_and_replace_linear(o_proj, pad_align=64)
-                counts["qsa"] += 1
-
-    # 3. Tier "shared": 40 shared experts (`gate_up_proj (256, 2048)` + `down_proj (2048, 128)`)
-    if "shared" in tiers:
-        for mod in model.modules():
-            if not isinstance(mod, LinearBase):
-                continue
-            pfx = str(getattr(mod, "prefix", "") or "")
-            if pfx.endswith(".mlp.shared_expert.gate_up_proj"):
-                if _is_eligible_fp16_linear(mod, fp16_methods, ((256, _Q4S_H),)):
-                    _quant_and_replace_linear(mod, pad_align=64)
-                    counts["shared"] += 1
-            elif pfx.endswith(".mlp.shared_expert.down_proj"):
-                if _is_eligible_fp16_linear(mod, fp16_methods, ((_Q4S_H, 128),)):
-                    _quant_and_replace_linear(mod, pad_align=64)
-                    counts["shared"] += 1
-
-    # 4. Tier "hc": unsharded HyperConnection blocks
-    if "hc" in tiers:
-        for mod in model.modules():
-            if not isinstance(mod, GatedResidual):
-                continue
-            if (
-                getattr(mod, "_q4s_fp8_hc_ready", False)
-                or hasattr(mod, "hc_shard_down")
-                or getattr(mod, "_hc_shard_down", None) is not None
-                or getattr(mod, "_hc_1hop_down_inj", None) is not None
-            ):
-                continue
-            hc_rank = getattr(mod, "lora_rank", None)
-            if hc_rank is None:
-                hc_rank = getattr(mod, "hc_lowrank", None)
-            if (
-                getattr(mod, "hc_count", None) != _Q4S_HC_COUNT
-                or hc_rank != _Q4S_HC_RANK
-                or getattr(mod, "hidden_size", None) != _Q4S_H
-            ):
-                continue
-            use_combine = bool(getattr(mod, "use_combine", True))
-            down_layer = (
-                getattr(mod, "input_mix_weight_down_block_inject", None)
-                if use_combine
-                else getattr(mod, "input_mix_weight_down", None)
-            )
-            up_layer = getattr(mod, "input_mix_weight_up", None)
-            down_shapes = (
-                ((272, _Q4S_HC_KD), (_Q4S_HC_DOWN_COMBINE, _Q4S_HC_KD))
-                if use_combine
-                else ((_Q4S_HC_RANK, _Q4S_HC_KD),)
-            )
-            if not (
-                isinstance(down_layer, LinearBase)
-                and isinstance(up_layer, LinearBase)
-                and _is_eligible_fp16_linear(down_layer, fp16_methods, down_shapes)
-                and _is_eligible_fp16_linear(
-                    up_layer, fp16_methods, ((_Q4S_HC_KD, _Q4S_HC_RANK),)
-                )
-            ):
-                continue
-            logical_n = _Q4S_HC_DOWN_COMBINE if use_combine else _Q4S_HC_RANK
-            # Pad 260 -> 288 (32-col QPN8 tiles!) and 256 -> 256!
-            _quant_and_replace_linear(down_layer, pad_align=32, logical_rows=logical_n)
-            _quant_and_replace_linear(up_layer, pad_align=64)
-            mod._q4s_fp8_hc_ready = True
-            counts["hc"] += 1
-
-    # 5. Tier "lm_head" (opt-in via Q4S_FP8_LM_HEAD=1 or Q4S_FP8_TIERS=...,lm_head)
-    if "lm_head" in tiers:
-        lm_head = getattr(model, "lm_head", None)
-        inner = getattr(model, "model", None)
-        embed_tokens = getattr(inner, "embed_tokens", None) if inner is not None else None
-        tied = (
-            embed_tokens is not None
-            and getattr(embed_tokens, "weight", None) is getattr(lm_head, "weight", None)
-        )
-        if (
-            isinstance(lm_head, ParallelLMHead)
-            and not tied
-            and not getattr(lm_head, "_q4s_fp8_ready", False)
-            and isinstance(getattr(lm_head, "quant_method", None), UnquantizedEmbeddingMethod)
-            and getattr(lm_head, "bias", None) is None
-        ):
-            w = getattr(lm_head, "weight", None)
-            if (
-                isinstance(w, torch.Tensor)
-                and w.is_cuda
-                and w.dtype == torch.float16
-                and w.ndim == 2
-                and w.is_contiguous()
-                and int(w.shape[1]) == _Q4S_H
-                and int(w.shape[0]) >= 1024
-                and int(w.shape[0]) % 32 == 0
-            ):
-                _quant_and_replace_linear(lm_head, pad_align=64, is_lm_head=True)
-                if hasattr(lm_head, "_sm70_lm_head_state"):
-                    delattr(lm_head, "_sm70_lm_head_state")
-                if getattr(model, "_sm70_target_head", None) is not None:
-                    object.__setattr__(model, "_sm70_target_head", None)
-                counts["lm_head"] += 1
-
+    fp16_freed_bytes = stats["fp16_freed_bytes"]
+    qpn8_alloc_bytes = stats["qpn8_alloc_bytes"]
     if fp16_freed_bytes > 0:
         torch.cuda.empty_cache()
         reclaimed_mb = (fp16_freed_bytes - qpn8_alloc_bytes) / (1024.0 * 1024.0)
@@ -1066,57 +1037,84 @@ def prepare_q4s_fp8_weights(model: torch.nn.Module) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Runtime Hook Installation (Install AFTER sm70_fused_inputs & sm70_hc!)
 # ---------------------------------------------------------------------------
-def install() -> None:
-    """Install TorchDynamo-safe Q4S online FP8 QPN8 hooks.
 
-    Must be called AFTER `sm70_fused_inputs.install()` and `sm70_hc.install()` so QPN8 hooks
-    take precedence when `_q4s_fp8_*` buffers are attached and fall through cleanly otherwise.
-    """
-    global _INSTALLED
-    if _INSTALLED or not fp8_enabled_tiers():
-        return
-    _INSTALLED = True
 
-    try:
-        from vllm.model_executor.layers.linear import (
-            LinearBase,
-            UnquantizedLinearMethod,
-        )
-        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-            QwenGatedDeltaNetAttention,
-        )
-        from vllm.model_executor.layers.vocab_parallel_embedding import (
-            UnquantizedEmbeddingMethod,
-        )
-        from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
-        from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForCausalLM
-        from vllm.platforms import current_platform
-    except Exception as exc:
-        log.debug("q4sfuse.fp8_dense: vllm modules unavailable (%s)", exc)
-        return
+def _in_breakable_cg_capture() -> bool:
+    for mod_path in ("vllm.compilation.breakable_cudagraph", "q4sfuse.breakable_cg"):
+        try:
+            mod = __import__(mod_path, fromlist=["BreakableCUDAGraphCapture"])
+            cur = mod.BreakableCUDAGraphCapture.current()
+            if cur is not None and cur._capturing:
+                return True
+        except Exception:
+            pass
+    return False
 
-    # Guard legacy 1Cat-vLLM modules removed in vLLM 0.35+.
-    try:
-        from vllm.model_executor.layers.ple_offload_layer import is_offload_process
-    except Exception:
 
-        def is_offload_process() -> bool:  # type: ignore[misc]
-            return False
+def _make_fp8_linear_apply(
+    orig_fn: Any,
+    *,
+    force_lm_head: bool = False,
+    support_output: bool = False,
+) -> Any:
+    if support_output:
+        def _wrapped(
+            self: Any,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            output: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
+                out = torch.ops.vllm.q4s_fp8_linear(
+                    x, layer._q4s_fp8_codes, layer._q4s_fp8_s16, layer._q4s_fp8_s32,
+                    int(layer._q4s_fp8_n_out),
+                    True if force_lm_head else bool(getattr(layer, "_q4s_fp8_is_lm_head", False)),
+                )
+                if bias is not None:
+                    out = out + bias
+                if output is not None:
+                    output.copy_(out)
+                    return output
+                return out
+            return orig_fn(self, layer, x, bias, output=output)
 
-    try:
-        from vllm.model_executor.layers.quantization import sm70_gdn_ba_verify as gbv
-    except Exception:
-        gbv = None  # type: ignore[assignment]
+        return _wrapped
 
-    try:
-        from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gv
-    except Exception:
-        gv = None  # type: ignore[assignment]
+    def _wrapped(
+        self: Any,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
+            out = torch.ops.vllm.q4s_fp8_linear(
+                x, layer._q4s_fp8_codes, layer._q4s_fp8_s16, layer._q4s_fp8_s32,
+                int(layer._q4s_fp8_n_out),
+                True if force_lm_head else bool(getattr(layer, "_q4s_fp8_is_lm_head", False)),
+            )
+            return out if bias is None else out + bias
+        return orig_fn(self, layer, x, bias)
 
-    from .profile import is_q4s_config
+    return _wrapped
 
-    _ensure_custom_ops()
 
+def _valid_fp16_ba_weight(layer: Any, linear_base: type) -> torch.Tensor | None:
+    ba = getattr(layer, "in_proj_ba", None)
+    if not (isinstance(ba, linear_base) and getattr(ba, "bias", None) is None):
+        return None
+    bw = getattr(ba, "weight", None)
+    if (
+        isinstance(bw, torch.Tensor)
+        and bw.dtype == torch.float16
+        and bw.is_contiguous()
+        and tuple(bw.shape) == (_Q4S_GDN_BA, _Q4S_H)
+    ):
+        return bw
+    return None
+
+
+def _install_gdn_hooks(gbv: Any, gdn_cls: Any, linear_base: type) -> None:
     # 1a. Hook `sm70_gdn_ba_verify.apply_gdn_ba_verify` on 1Cat-vLLM when present.
     if (
         gbv is not None
@@ -1128,54 +1126,28 @@ def install() -> None:
         def _wrapped_gdn_apply(layer: Any, x: torch.Tensor, outputs: Any = None):
             if outputs is None and x.ndim == 2 and x.dtype == torch.float16:
                 qkvz = getattr(layer, "in_proj_qkvz", None)
-                ba = getattr(layer, "in_proj_ba", None)
-                if (
-                    getattr(qkvz, "_q4s_fp8_ready", False)
-                    and isinstance(ba, LinearBase)
-                    and getattr(ba, "bias", None) is None
-                ):
-                    bw = getattr(ba, "weight", None)
-                    if (
-                        isinstance(bw, torch.Tensor)
-                        and bw.dtype == torch.float16
-                        and bw.is_contiguous()
-                        and tuple(bw.shape) == (_Q4S_GDN_BA, _Q4S_H)
-                    ):
-                        return torch.ops.vllm.q4s_fp8_gdn_input(
-                            x,
-                            qkvz._q4s_fp8_codes,
-                            qkvz._q4s_fp8_s16,
-                            bw,
-                            _Q4S_GDN_QKV,
-                            _Q4S_GDN_Z,
-                        )
+                bw = _valid_fp16_ba_weight(layer, linear_base) if getattr(qkvz, "_q4s_fp8_ready", False) else None
+                if bw is not None:
+                    return torch.ops.vllm.q4s_fp8_gdn_input(
+                        x, qkvz._q4s_fp8_codes, qkvz._q4s_fp8_s16, bw, _Q4S_GDN_QKV, _Q4S_GDN_Z
+                    )
             return orig_gdn_apply(layer, x, outputs)
 
         _wrapped_gdn_apply._q4s_fp8_gdn_wrapped = True  # type: ignore[attr-defined]
         gbv.apply_gdn_ba_verify = _wrapped_gdn_apply  # type: ignore[assignment]
 
     # 1b. Hook `QwenGatedDeltaNetAttention.forward_cuda` for vLLM 0.35+ fused QPN8 GDN input.
-    if (
-        hasattr(QwenGatedDeltaNetAttention, "forward_cuda")
-        and not getattr(QwenGatedDeltaNetAttention.forward_cuda, "_q4s_fp8_gdn_wrapped", False)
-    ):
-        orig_gdn_forward_cuda = QwenGatedDeltaNetAttention.forward_cuda
+    if hasattr(gdn_cls, "forward_cuda") and not getattr(gdn_cls.forward_cuda, "_q4s_fp8_gdn_wrapped", False):
+        orig_gdn_forward_cuda = gdn_cls.forward_cuda
 
-        def _wrapped_gdn_forward_cuda(
-            self: Any,
-            hidden_states: torch.Tensor,
-            qkvz_input: Any = None,
-        ) -> torch.Tensor:
+        def _wrapped_gdn_forward_cuda(self: Any, hidden_states: torch.Tensor, qkvz_input: Any = None) -> torch.Tensor:
             qkvz = getattr(self, "in_proj_qkvz", None)
-            ba = getattr(self, "in_proj_ba", None)
             if (
                 qkvz_input is None
                 and hidden_states.ndim == 2
                 and hidden_states.dtype == torch.float16
                 and not bool(getattr(self, "gqa_interleaved_layout", True))
                 and getattr(qkvz, "_q4s_fp8_ready", False)
-                and isinstance(ba, LinearBase)
-                and getattr(ba, "bias", None) is None
                 and hasattr(self, "_forward_core_fused_norm")
                 and getattr(self, "_sm70_gdn_rmsnorm_gated_enabled", False)
                 and self.head_v_dim == 128
@@ -1185,45 +1157,13 @@ def install() -> None:
                 and self.norm.norm_before_gate
                 and self.norm.activation in ("silu", "swish", "sigmoid")
                 and getattr(self.out_proj, "input_scale", None) is None
+                and not _in_breakable_cg_capture()
             ):
-                bw = getattr(ba, "weight", None)
-                in_breakable = False
-                try:
-                    from vllm.compilation.breakable_cudagraph import (
-                        BreakableCUDAGraphCapture as _VllmBCG,
-                    )
-
-                    vc = _VllmBCG.current()
-                    if vc is not None and vc._capturing:
-                        in_breakable = True
-                except Exception:
-                    pass
-                if not in_breakable:
-                    try:
-                        from .breakable_cg import (
-                            BreakableCUDAGraphCapture as _Q4sBCG,
-                        )
-
-                        qc = _Q4sBCG.current()
-                        if qc is not None and qc._capturing:
-                            in_breakable = True
-                    except Exception:
-                        pass
-                if (
-                    not in_breakable
-                    and isinstance(bw, torch.Tensor)
-                    and bw.dtype == torch.float16
-                    and bw.is_contiguous()
-                    and tuple(bw.shape) == (_Q4S_GDN_BA, _Q4S_H)
-                ):
+                bw = _valid_fp16_ba_weight(self, linear_base)
+                if bw is not None:
                     num_tokens = hidden_states.size(0)
                     mixed_qkv, z_flat, b, a = torch.ops.vllm.q4s_fp8_gdn_input(
-                        hidden_states,
-                        qkvz._q4s_fp8_codes,
-                        qkvz._q4s_fp8_s16,
-                        bw,
-                        _Q4S_GDN_QKV,
-                        _Q4S_GDN_Z,
+                        hidden_states, qkvz._q4s_fp8_codes, qkvz._q4s_fp8_s16, bw, _Q4S_GDN_QKV, _Q4S_GDN_Z
                     )
                     core_attn_out = torch.empty(
                         (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -1231,9 +1171,7 @@ def install() -> None:
                         device=hidden_states.device,
                     )
                     self._forward_core_fused_norm(
-                        mixed_qkv=mixed_qkv,
-                        b=b,
-                        a=a,
+                        mixed_qkv=mixed_qkv, b=b, a=a,
                         output_gate=z_flat.view(num_tokens, -1, self.head_v_dim),
                         core_attn_out=core_attn_out,
                     )
@@ -1242,203 +1180,84 @@ def install() -> None:
             return orig_gdn_forward_cuda(self, hidden_states, qkvz_input=qkvz_input)
 
         _wrapped_gdn_forward_cuda._q4s_fp8_gdn_wrapped = True  # type: ignore[attr-defined]
-        QwenGatedDeltaNetAttention.forward_cuda = _wrapped_gdn_forward_cuda  # type: ignore[method-assign]
+        gdn_cls.forward_cuda = _wrapped_gdn_forward_cuda  # type: ignore[method-assign]
 
-    # 2a. Hook `GatedResidual._project` on 1Cat-vLLM when present.
-    if (
-        hasattr(GatedResidual, "_project")
-        and not getattr(GatedResidual._project, "_q4s_fp8_hc_wrapped", False)
+
+def _run_fp8_hc_project(mod: Any, xn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    use_combine = bool(getattr(mod, "use_combine", True))
+    down_layer = mod.input_mix_weight_down_block_inject if use_combine else mod.input_mix_weight_down
+    up_layer = mod.input_mix_weight_up
+    out, inj = torch.ops.vllm.q4s_fp8_hc_project(
+        xn, down_layer._q4s_fp8_codes, down_layer._q4s_fp8_s16, up_layer._q4s_fp8_codes, up_layer._q4s_fp8_s16, use_combine
+    )
+    return out, (inj if use_combine else None)
+
+
+def _install_hc_hooks(gated_residual_cls: Any) -> None:
+    if hasattr(gated_residual_cls, "_project") and not getattr(
+        gated_residual_cls._project, "_q4s_fp8_hc_wrapped", False
     ):
-        orig_hc_project = GatedResidual._project
+        orig_hc_project = gated_residual_cls._project
 
         def _wrapped_hc_project(self: Any, xn: torch.Tensor):
             if (
                 getattr(self, "_q4s_fp8_hc_ready", False)
-                and not hasattr(self, "hc_shard_down")
-                and getattr(self, "_hc_shard_down", None) is None
-                and getattr(self, "_hc_1hop_down_inj", None) is None
+                and _is_unsharded_fp8_hc(self)
                 and xn.ndim == 2
                 and xn.dtype == torch.float16
             ):
-                use_combine = bool(getattr(self, "use_combine", True))
-                down_layer = (
-                    self.input_mix_weight_down_block_inject
-                    if use_combine
-                    else self.input_mix_weight_down
-                )
-                up_layer = self.input_mix_weight_up
-                out, inj = torch.ops.vllm.q4s_fp8_hc_project(
-                    xn,
-                    down_layer._q4s_fp8_codes,
-                    down_layer._q4s_fp8_s16,
-                    up_layer._q4s_fp8_codes,
-                    up_layer._q4s_fp8_s16,
-                    use_combine,
-                )
-                return out, (inj if use_combine else None)
+                return _run_fp8_hc_project(self, xn)
             return orig_hc_project(self, xn)
 
         _wrapped_hc_project._q4s_fp8_hc_wrapped = True  # type: ignore[attr-defined]
-        GatedResidual._project = _wrapped_hc_project  # type: ignore[method-assign]
+        gated_residual_cls._project = _wrapped_hc_project  # type: ignore[method-assign]
 
-    # 2b. Hook `GatedResidual.mix` for vLLM 0.35+ fused QPN8 HC projection on unsharded blocks.
-    if (
-        hasattr(GatedResidual, "mix")
-        and not getattr(GatedResidual.mix, "_q4s_fp8_hc_wrapped", False)
-    ):
-        orig_hc_mix = GatedResidual.mix
+    if hasattr(gated_residual_cls, "mix") and not getattr(gated_residual_cls.mix, "_q4s_fp8_hc_wrapped", False):
+        orig_hc_mix = gated_residual_cls.mix
 
         def _wrapped_hc_mix(self: Any, hidden_states: torch.Tensor):
             if (
                 getattr(self, "_q4s_fp8_hc_ready", False)
-                and not hasattr(self, "hc_shard_down")
-                and getattr(self, "_hc_shard_down", None) is None
-                and getattr(self, "_hc_1hop_down_inj", None) is None
+                and _is_unsharded_fp8_hc(self)
                 and hidden_states.ndim == 2
                 and hidden_states.dtype == torch.float16
             ):
                 from vllm.models.qwen4_exp.nvidia.ops.hc import grouped_gemma_rmsnorm
 
                 xn = grouped_gemma_rmsnorm(
-                    hidden_states,
-                    self.hc_norm.weight,
-                    self.config.rms_norm_eps,
-                    self.hc_count,
+                    hidden_states, self.hc_norm.weight, self.config.rms_norm_eps, self.hc_count
                 )
-                use_combine = bool(getattr(self, "use_combine", True))
-                down_layer = (
-                    self.input_mix_weight_down_block_inject
-                    if use_combine
-                    else self.input_mix_weight_down
-                )
-                up_layer = self.input_mix_weight_up
-                block_input, inj = torch.ops.vllm.q4s_fp8_hc_project(
-                    xn,
-                    down_layer._q4s_fp8_codes,
-                    down_layer._q4s_fp8_s16,
-                    up_layer._q4s_fp8_codes,
-                    up_layer._q4s_fp8_s16,
-                    use_combine,
-                )
-                return hidden_states, block_input, (inj if use_combine else None)
+                block_input, inj = _run_fp8_hc_project(self, xn)
+                return hidden_states, block_input, inj
             return orig_hc_mix(self, hidden_states)
 
         _wrapped_hc_mix._q4s_fp8_hc_wrapped = True  # type: ignore[attr-defined]
-        GatedResidual.mix = _wrapped_hc_mix  # type: ignore[method-assign]
+        gated_residual_cls.mix = _wrapped_hc_mix  # type: ignore[method-assign]
 
-    # 3. Hook `UnquantizedLinearMethod._apply_impl` (1Cat) or `.apply` (vLLM 0.35+)
-    #    AND `Qwen38SM70FP16LinearMethod.apply` (when present).
-    _ul_attr = "_apply_impl" if hasattr(UnquantizedLinearMethod, "_apply_impl") else "apply"
-    _ul_orig = getattr(UnquantizedLinearMethod, _ul_attr, None)
-    if _ul_orig is not None and not getattr(_ul_orig, "_q4s_fp8_lin_wrapped", False):
-        if _ul_attr == "_apply_impl":
 
-            def _wrapped_apply_impl(
-                self: Any,
-                layer: torch.nn.Module,
-                x: torch.Tensor,
-                bias: torch.Tensor | None = None,
-                output: torch.Tensor | None = None,
-            ) -> torch.Tensor:
-                if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
-                    out = torch.ops.vllm.q4s_fp8_linear(
-                        x,
-                        layer._q4s_fp8_codes,
-                        layer._q4s_fp8_s16,
-                        layer._q4s_fp8_s32,
-                        int(layer._q4s_fp8_n_out),
-                        bool(getattr(layer, "_q4s_fp8_is_lm_head", False)),
-                    )
-                    if bias is not None:
-                        out = out + bias
-                    if output is not None:
-                        output.copy_(out)
-                        return output
-                    return out
-                return _ul_orig(self, layer, x, bias, output=output)
-
-            _wrapped_apply_impl._q4s_fp8_lin_wrapped = True  # type: ignore[attr-defined]
-            UnquantizedLinearMethod._apply_impl = _wrapped_apply_impl  # type: ignore[method-assign]
-        else:
-
-            def _wrapped_apply(
-                self: Any,
-                layer: torch.nn.Module,
-                x: torch.Tensor,
-                bias: torch.Tensor | None = None,
-            ) -> torch.Tensor:
-                if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
-                    out = torch.ops.vllm.q4s_fp8_linear(
-                        x,
-                        layer._q4s_fp8_codes,
-                        layer._q4s_fp8_s16,
-                        layer._q4s_fp8_s32,
-                        int(layer._q4s_fp8_n_out),
-                        bool(getattr(layer, "_q4s_fp8_is_lm_head", False)),
-                    )
-                    if bias is not None:
-                        out = out + bias
-                    return out
-                return _ul_orig(self, layer, x, bias)
-
-            _wrapped_apply._q4s_fp8_lin_wrapped = True  # type: ignore[attr-defined]
-            UnquantizedLinearMethod.apply = _wrapped_apply  # type: ignore[method-assign]
+def _install_linear_and_lm_hooks(
+    unquant_lin_cls: Any, unquant_emb_cls: Any, gv: Any
+) -> None:
+    ul_attr = "_apply_impl" if hasattr(unquant_lin_cls, "_apply_impl") else "apply"
+    ul_orig = getattr(unquant_lin_cls, ul_attr, None)
+    if ul_orig is not None and not getattr(ul_orig, "_q4s_fp8_lin_wrapped", False):
+        wrapped = _make_fp8_linear_apply(ul_orig, support_output=(ul_attr == "_apply_impl"))
+        wrapped._q4s_fp8_lin_wrapped = True
+        setattr(unquant_lin_cls, ul_attr, wrapped)
 
     q38_cls = getattr(gv, "Qwen38SM70FP16LinearMethod", None) if gv is not None else None
     if q38_cls is not None and not getattr(q38_cls.apply, "_q4s_fp8_lin_wrapped", False):
-        orig_q38_apply = q38_cls.apply
+        wrapped_q38 = _make_fp8_linear_apply(q38_cls.apply)
+        wrapped_q38._q4s_fp8_lin_wrapped = True
+        q38_cls.apply = wrapped_q38
 
-        def _wrapped_q38_apply(
-            self: Any,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
-                out = torch.ops.vllm.q4s_fp8_linear(
-                    x,
-                    layer._q4s_fp8_codes,
-                    layer._q4s_fp8_s16,
-                    layer._q4s_fp8_s32,
-                    int(layer._q4s_fp8_n_out),
-                    bool(getattr(layer, "_q4s_fp8_is_lm_head", False)),
-                )
-                if bias is not None:
-                    out = out + bias
-                return out
-            return orig_q38_apply(self, layer, x, bias)
+    if not getattr(unquant_emb_cls.apply, "_q4s_fp8_lm_wrapped", False):
+        wrapped_emb = _make_fp8_linear_apply(unquant_emb_cls.apply, force_lm_head=True)
+        wrapped_emb._q4s_fp8_lm_wrapped = True
+        unquant_emb_cls.apply = wrapped_emb
 
-        _wrapped_q38_apply._q4s_fp8_lin_wrapped = True  # type: ignore[attr-defined]
-        q38_cls.apply = _wrapped_q38_apply  # type: ignore[method-assign]
 
-    # 4. Hook `UnquantizedEmbeddingMethod.apply` for optional `lm_head` QPN8.
-    if not getattr(UnquantizedEmbeddingMethod.apply, "_q4s_fp8_lm_wrapped", False):
-        orig_emb_apply = UnquantizedEmbeddingMethod.apply
-
-        def _wrapped_emb_apply(
-            self: Any,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if getattr(layer, "_q4s_fp8_ready", False) and x.dtype == torch.float16:
-                out = torch.ops.vllm.q4s_fp8_linear(
-                    x,
-                    layer._q4s_fp8_codes,
-                    layer._q4s_fp8_s16,
-                    layer._q4s_fp8_s32,
-                    int(layer._q4s_fp8_n_out),
-                    True,
-                )
-                if bias is not None:
-                    out = out + bias
-                return out
-            return orig_emb_apply(self, layer, x, bias)
-
-        _wrapped_emb_apply._q4s_fp8_lm_wrapped = True  # type: ignore[attr-defined]
-        UnquantizedEmbeddingMethod.apply = _wrapped_emb_apply  # type: ignore[method-assign]
-
-    # 5a. Hook `Qwen4ExpForCausalLM.prepare_loaded_linear_weights` (1Cat-vLLM path).
+def _install_model_prep_hooks(model_cls: Any, is_offload_process: Any) -> None:
     def _run_fp8_prep(self: Any) -> None:
         try:
             hf_cfg = getattr(self.model_config, "hf_config", None)
@@ -1455,30 +1274,70 @@ def install() -> None:
             log.exception("q4sfuse.fp8_dense: failed during online QPN8 weight prep: %s", exc)
             raise
 
-    if hasattr(Qwen4ExpForCausalLM, "prepare_loaded_linear_weights") and not getattr(
-        Qwen4ExpForCausalLM.prepare_loaded_linear_weights, "_q4s_fp8_prep_wrapped", False
+    if hasattr(model_cls, "prepare_loaded_linear_weights") and not getattr(
+        model_cls.prepare_loaded_linear_weights, "_q4s_fp8_prep_wrapped", False
     ):
-        orig_prepare = Qwen4ExpForCausalLM.prepare_loaded_linear_weights
+        orig_prepare = model_cls.prepare_loaded_linear_weights
 
         def _wrapped_prepare(self: Any) -> None:
             orig_prepare(self)
             _run_fp8_prep(self)
 
         _wrapped_prepare._q4s_fp8_prep_wrapped = True  # type: ignore[attr-defined]
-        Qwen4ExpForCausalLM.prepare_loaded_linear_weights = _wrapped_prepare  # type: ignore[method-assign]
+        model_cls.prepare_loaded_linear_weights = _wrapped_prepare
 
-    # 5b. Hook `Qwen4ExpForCausalLM.process_weights_after_loading` (vLLM 0.35+ path;
-    #     runs children-first AFTER Qwen4ExpModel.process_weights_after_loading).
-    orig_pwal = getattr(Qwen4ExpForCausalLM, "process_weights_after_loading", None)
+    orig_pwal = getattr(model_cls, "process_weights_after_loading", None)
     if not getattr(orig_pwal, "_q4s_fp8_pwal_wrapped", False):
-
         def _wrapped_pwal(self: Any) -> None:
             if orig_pwal is not None:
                 orig_pwal(self)
             _run_fp8_prep(self)
 
         _wrapped_pwal._q4s_fp8_pwal_wrapped = True  # type: ignore[attr-defined]
-        Qwen4ExpForCausalLM.process_weights_after_loading = _wrapped_pwal  # type: ignore[method-assign]
+        model_cls.process_weights_after_loading = _wrapped_pwal
+
+
+def install() -> None:
+    """Install TorchDynamo-safe Q4S online FP8 QPN8 hooks.
+
+    Must be called AFTER `sm70_fused_inputs.install()` and `sm70_hc.install()` so QPN8 hooks
+    take precedence when `_q4s_fp8_*` buffers are attached and fall through cleanly otherwise.
+    """
+    global _INSTALLED
+    if _INSTALLED or not fp8_enabled_tiers():
+        return
+    _INSTALLED = True
+
+    try:
+        from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+        from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+        from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+        from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForCausalLM
+    except Exception as exc:
+        log.debug("q4sfuse.fp8_dense: vllm modules unavailable (%s)", exc)
+        return
+
+    try:
+        from vllm.model_executor.layers.ple_offload_layer import is_offload_process
+    except Exception:
+        is_offload_process = lambda: False  # noqa: E731
+
+    try:
+        from vllm.model_executor.layers.quantization import sm70_gdn_ba_verify as gbv
+    except Exception:
+        gbv = None  # type: ignore[assignment]
+
+    try:
+        from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gv
+    except Exception:
+        gv = None  # type: ignore[assignment]
+
+    _ensure_custom_ops()
+    _install_gdn_hooks(gbv, QwenGatedDeltaNetAttention, LinearBase)
+    _install_hc_hooks(GatedResidual)
+    _install_linear_and_lm_hooks(UnquantizedLinearMethod, UnquantizedEmbeddingMethod, gv)
+    _install_model_prep_hooks(Qwen4ExpForCausalLM, is_offload_process)
 
     log.info(
         "q4sfuse.fp8_dense: installed Q4S online FP8 QPN8 hooks (tiers=%s)",
@@ -1487,177 +1346,11 @@ def install() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Standalone Parity Unit Test (Run on GPU 0 to verify every kernel & op)
+# Standalone Parity Unit Test (lazy forwarder)
 # ---------------------------------------------------------------------------
-def _err_metrics(out: torch.Tensor, ref: torch.Tensor) -> tuple[float, float, float]:
-    o = out.float().reshape(-1)
-    r = ref.float().reshape(-1)
-    diff = (o - r).abs()
-    max_abs = float(diff.max().item()) if diff.numel() else 0.0
-    denom = float(r.norm().item())
-    rel_err = float(diff.norm().item()) / max(denom, 1e-12)
-    cos = float(F.cosine_similarity(o.unsqueeze(0), r.unsqueeze(0)).item()) if o.numel() else 1.0
-    return max_abs, rel_err, cos
 
 
-@torch.inference_mode()
-def verify_parity_unit_test(
-    device: str | torch.device = "cuda:0",
-    ms: tuple[int, ...] = (1, 2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1088),
-    min_cos_fp16: float = 0.9995,
-    min_cos_dequant: float = 0.99998,
-    include_lm_head: bool = True,
-    verbose: bool = True,
-) -> dict[str, dict[str, float]]:
-    """Standalone GPU parity suite across M ∈ {1,2,4,6,8,16,32,64,128,256,512,1088}.
+def verify_parity_unit_test(*args: Any, **kwargs: Any) -> dict[str, dict[str, float]]:
+    from ._selftest import verify_fp8_dense_parity
 
-    Verifies:
-      - Coalesced QPN8 dequant round-trip parity
-      - `q4s_fp8_linear`: GDN/QSA out (2048,1024), Shared gate_up (256,2048) & down (2048,128)
-      - `q4s_fp8_gdn_input`: fused (3072,2048) + FP16 ba (16,2048) -> (qkv, z, b, a)
-      - `q4s_fp8_qsa_input`: fused (2560+640,2048) and (3072+640,2048) -> (qkv, idx_qk)
-      - `q4s_fp8_hc_project`: use_combine=True (260->288,8192)+(8192,256) & use_combine=False
-      - Optional `lm_head`: (62080, 2048)
-    """
-    dev = torch.device(device)
-    torch.cuda.set_device(dev)
-    torch.manual_seed(42)
-    _ensure_custom_ops()
-    ext = load_q4s_fp8_ext(dev)
-    preallocate_workspaces(dev)
-
-    results: dict[str, dict[str, float]] = {}
-
-    def _record(name: str, out: torch.Tensor, ref_fp16: torch.Tensor, ref_dq: torch.Tensor) -> None:
-        ma16, re16, cos16 = _err_metrics(out, ref_fp16)
-        madq, redq, cosdq = _err_metrics(out, ref_dq)
-        results[name] = {
-            "max_abs_fp16": ma16,
-            "rel_err_fp16": re16,
-            "cos_fp16": cos16,
-            "max_abs_dq": madq,
-            "rel_err_dq": redq,
-            "cos_dq": cosdq,
-        }
-        if verbose:
-            print(
-                f"[PASS] {name:38s} | vsFP16: cos={cos16:.6f} rel={re16:.5f} max={ma16:.4f} "
-                f"| vsDQ: cos={cosdq:.6f} rel={redq:.5f} max={madq:.4f}"
-            )
-        assert not torch.isnan(out).any() and not torch.isinf(out).any(), f"{name}: NaN/Inf!"
-        # 3-bit E4M3FN mantissa has ~2.6% RMS weight error -> E[cos]~0.99966; tiny <=8-elem
-        # tensors (e.g. M=1..2 HC inj [M,4]) have higher sample variance vs FP16 while still
-        # matching dequantized-FP8 to >0.99998.
-        cos16_thresh = min_cos_fp16 if out.numel() >= 16 else min(min_cos_fp16, 0.998)
-        assert cos16 >= cos16_thresh, f"{name}: FP16 cos={cos16:.6f} < {cos16_thresh}"
-        assert cosdq >= min_cos_dequant, f"{name}: DQ cos={cosdq:.6f} < {min_cos_dequant}"
-
-    def _make_weight(n: int, k: int, pad_align: int = 64):
-        w_fp16 = (torch.randn((n, k), device=dev, dtype=torch.float32) * (1.0 / math.sqrt(k))).half()
-        codes, s16, s32, n_pad, n_out = quantize_fp16_to_qpn8(w_fp16, pad_align=pad_align)
-        w_dq = torch.empty((n_out, k), dtype=torch.float16, device=dev)
-        ext.q4s_fp8_dequant_qpn8(codes.reshape(-1), s16, w_dq, n_out, k)
-        return w_fp16, w_dq, codes, s16, s32, n_pad, n_out
-
-    # 0. Dequant round-trip check (including non-64-aligned N_out=260, N_pad=288)
-    for tag, n, k, align in (
-        ("dequant_hc_down_260x8192", 260, 8192, 32),
-        ("dequant_gdn_3072x2048", 3072, 2048, 64),
-        ("dequant_shared_down_2048x128", 2048, 128, 64),
-    ):
-        w_fp16, w_dq, _, _, s32, _, _ = _make_weight(n, k, pad_align=align)
-        wf = w_fp16.float()
-        sc = (wf.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
-        w_ref_dq = ((wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * sc[:, None]).half()
-        _record(tag, w_dq, w_fp16, w_ref_dq)
-
-    # 1. Linear shapes: out_proj (2048, 1024), shared gate_up (256, 2048), shared down (2048, 128)
-    for tag, n, k in (
-        ("lin_out_2048x1024", 2048, 1024),
-        ("lin_shared_gu_256x2048", 256, 2048),
-        ("lin_shared_dn_2048x128", 2048, 128),
-    ):
-        w_fp16, w_dq, codes, s16, s32, _, n_out = _make_weight(n, k, pad_align=64)
-        for m in ms:
-            x = torch.randn((m, k), device=dev, dtype=torch.float16)
-            y = torch.ops.vllm.q4s_fp8_linear(x, codes, s16, s32, n_out, False)
-            ref16 = F.linear(x.float(), w_fp16.float()).half()
-            refdq = F.linear(x.float(), w_dq.float()).half()
-            _record(f"{tag}_M{m}", y, ref16, refdq)
-
-    # 2. GDN fused input + split (3072x2048 QPN8 + 16x2048 FP16 ba)
-    w_qkvz16, w_qkvz_dq, qkvz_codes, qkvz_s16, _, _, _ = _make_weight(3072, 2048, pad_align=64)
-    w_ba16 = (torch.randn((16, 2048), device=dev, dtype=torch.float32) * (1.0 / math.sqrt(2048))).half()
-    for m in ms:
-        x = torch.randn((m, 2048), device=dev, dtype=torch.float16)
-        qkv, z, b, a = torch.ops.vllm.q4s_fp8_gdn_input(
-            x, qkvz_codes, qkvz_s16, w_ba16, 2048, 1024
-        )
-        ref16_qkvz = F.linear(x.float(), w_qkvz16.float()).half()
-        refdq_qkvz = F.linear(x.float(), w_qkvz_dq.float()).half()
-        ref16_ba = F.linear(x.float(), w_ba16.float()).half()
-        _record(f"gdn_qkv_M{m}", qkv, ref16_qkvz[:, :2048], refdq_qkvz[:, :2048])
-        _record(f"gdn_z_M{m}", z, ref16_qkvz[:, 2048:], refdq_qkvz[:, 2048:])
-        _record(f"gdn_b_M{m}", b, ref16_ba[:, :8], ref16_ba[:, :8])
-        _record(f"gdn_a_M{m}", a, ref16_ba[:, 8:], ref16_ba[:, 8:])
-
-    # 3. QSA fused packed input (2560+640 and 3072+640)
-    for qkv_n in (2560, 3072):
-        idx_n = 640
-        w_cat16, w_cat_dq, slab_codes, slab_s16, _, _, _ = _make_weight(
-            qkv_n + idx_n, 2048, pad_align=64
-        )
-        for m in ms:
-            x = torch.randn((m, 2048), device=dev, dtype=torch.float16)
-            qkv, idx_qk = torch.ops.vllm.q4s_fp8_qsa_input(x, slab_codes, slab_s16, qkv_n, idx_n)
-            ref16 = F.linear(x.float(), w_cat16.float()).half()
-            refdq = F.linear(x.float(), w_cat_dq.float()).half()
-            _record(f"qsa{qkv_n}_qkv_M{m}", qkv, ref16[:, :qkv_n], refdq[:, :qkv_n])
-            _record(f"qsa{qkv_n}_idx_M{m}", idx_qk, ref16[:, qkv_n:], refdq[:, qkv_n:])
-
-    # 4. HC fused project (use_combine=True: 260->288, and use_combine=False: 256)
-    def _hc_ref(xn: torch.Tensor, wd: torch.Tensor, wu: torch.Tensor, use_combine: bool):
-        down = F.linear(xn.float(), wd.float()).half()
-        lora_raw = down[:, :256].float() * 0.25
-        lora = (lora_raw * torch.sigmoid(lora_raw)).half()
-        inj = down[:, 256:260] if use_combine else xn.new_zeros((xn.shape[0], 4))
-        gate = F.linear(lora.float(), wu.float()).half()
-        sig = torch.sigmoid(gate.float()).view(-1, 4, 2048)
-        xv = xn.float().view(-1, 4, 2048)
-        out = ((sig * xv).sum(dim=1) * 0.25).half()
-        return out, inj
-
-    w_up16, w_up_dq, up_codes, up_s16, _, _, _ = _make_weight(8192, 256, pad_align=64)
-    for use_combine in (True, False):
-        n_dn = 260 if use_combine else 256
-        w_dn16, w_dn_dq, dn_codes, dn_s16, _, _, _ = _make_weight(n_dn, 8192, pad_align=32)
-        tag = "hc_comb" if use_combine else "hc_final"
-        for m in ms:
-            xn = torch.randn((m, 8192), device=dev, dtype=torch.float16)
-            out, inj = torch.ops.vllm.q4s_fp8_hc_project(
-                xn, dn_codes, dn_s16, up_codes, up_s16, use_combine
-            )
-            ref16_out, ref16_inj = _hc_ref(xn, w_dn16, w_up16, use_combine)
-            refdq_out, refdq_inj = _hc_ref(xn, w_dn_dq, w_up_dq, use_combine)
-            _record(f"{tag}_out_M{m}", out, ref16_out, refdq_out)
-            if use_combine:
-                _record(f"{tag}_inj_M{m}", inj, ref16_inj, refdq_inj)
-
-    # 5. Optional lm_head (62080, 2048)
-    if include_lm_head:
-        w_lm16, w_lm_dq, lm_codes, lm_s16, lm_s32, _, lm_n = _make_weight(62080, 2048, pad_align=64)
-        for m in (1, 4, 8, 16, 64, 128):
-            x = torch.randn((m, 2048), device=dev, dtype=torch.float16)
-            y = torch.ops.vllm.q4s_fp8_linear(x, lm_codes, lm_s16, lm_s32, lm_n, True)
-            ref16 = F.linear(x.float(), w_lm16.float()).half()
-            refdq = F.linear(x.float(), w_lm_dq.float()).half()
-            _record(f"lm_head_M{m}", y, ref16, refdq)
-
-    if verbose:
-        min_c16 = min(v["cos_fp16"] for v in results.values())
-        min_cdq = min(v["cos_dq"] for v in results.values())
-        print(
-            f"\nALL {len(results)} PARITY CHECKS PASSED! "
-            f"(min cos vs FP16 = {min_c16:.6f}, min cos vs dequant-FP8 = {min_cdq:.6f})"
-        )
-    return results
+    return verify_fp8_dense_parity(*args, **kwargs)

@@ -8,13 +8,13 @@ paged KV caches as well as `RingConv` (`N=16, cmax=1`) and paged conv caches (`N
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import os
-import pathlib
 from typing import Any
 
 import torch
+
+from ._cuda_loader import load_ext, normalize_device as _normalize_device
 
 log = logging.getLogger(__name__)
 
@@ -44,46 +44,18 @@ def dec2_enabled() -> bool:
     )
 
 
-def _ext_dir() -> pathlib.Path:
-    env_dir = os.environ.get("INKLING_V100_EXT_DIR")
-    if env_dir:
-        p = pathlib.Path(env_dir)
-    else:
-        p = pathlib.Path(__file__).resolve().parents[1] / "_ext"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def load_attn_rel_dec2_ext(verbose: bool = False) -> Any:
     """Build (if needed) and import `inkling_attn_rel_dec2` from `csrc/attn_rel_dec2.cu`."""
     global _EXT
     if _EXT is not None:
         return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc_path = pathlib.Path(__file__).resolve().parents[1] / "csrc" / "attn_rel_dec2.cu"
-    _EXT = load_sm70_cuda_ext(
-        name="inkling_attn_rel_dec2",
-        sources=[csrc_path],
-        build_dir=_ext_dir() / "attn_rel_dec2",
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
-        extra_cflags=["-O3", "-std=c++17"],
+    _EXT = load_ext(
+        "inkling_attn_rel_dec2",
+        "attn_rel_dec2.cu",
+        "attn_rel_dec2",
         verbose=verbose,
     )
     return _EXT
-
-
-def _normalize_device(device: torch.device | str | int | None) -> torch.device:
-    dev = torch.device("cuda") if device is None else torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
-    return dev
 
 
 def preallocate_dec2_workspace(
@@ -172,11 +144,132 @@ def _aligned(t: torch.Tensor, n: int) -> bool:
     return (t.data_ptr() % n) == 0
 
 
+def _is_pow2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
 def _is_supported_kv_dtype(dtype: torch.dtype) -> bool:
     if dtype in (torch.float16, torch.uint8):
         return True
     fp8_dtype = getattr(torch, "float8_e4m3fn", None)
     return fp8_dtype is not None and dtype == fp8_dtype
+
+
+def _check_tensor(
+    t: torch.Tensor,
+    dtype: torch.dtype,
+    ndim: int,
+    *,
+    shape: tuple[int, ...] | None = None,
+    tail: tuple[int, ...] | None = None,
+    stride_last: int | None = None,
+    stride1: int | None = None,
+    stride0_mod: int | None = None,
+    align: int | None = None,
+    contiguous: bool = False,
+) -> bool:
+    if t.dtype != dtype or t.dim() != ndim:
+        return False
+    if shape is not None and tuple(t.shape) != shape:
+        return False
+    if tail is not None and tuple(t.shape[-len(tail) :]) != tail:
+        return False
+    if contiguous and not t.is_contiguous():
+        return False
+    if stride_last is not None and t.stride(-1) != stride_last:
+        return False
+    if stride1 is not None and t.stride(1) != stride1:
+        return False
+    if stride0_mod is not None and (t.stride(0) % stride0_mod) != 0:
+        return False
+    return align is None or _aligned(t, align)
+
+
+def _check_dec2_caches(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    conv_cache: torch.Tensor,
+) -> int:
+    """Validate KV and conv caches; return `h_kv` (>0) on success or 0 on failure."""
+    if (
+        key_cache.dim() != 4
+        or value_cache.dim() != 4
+        or key_cache.shape != value_cache.shape
+        or key_cache.dtype != value_cache.dtype
+        or not _is_supported_kv_dtype(key_cache.dtype)
+        or conv_cache.dim() != 4
+    ):
+        return 0
+    _, page, h_kv, head_dim = key_cache.shape
+    if head_dim != 128 or h_kv <= 0 or not _is_pow2(page):
+        return 0
+    if conv_cache.shape[1] != h_kv or not _is_pow2(conv_cache.shape[2]) or conv_cache.shape[3] < 256:
+        return 0
+    kv_es = key_cache.element_size()
+    for cache in (key_cache, value_cache):
+        if cache.stride(3) != 1 or not _aligned(cache, 16):
+            return 0
+        if any((s * kv_es) % 16 != 0 for s in cache.stride()[:3]):
+            return 0
+    if (
+        conv_cache.dtype != torch.float16
+        or conv_cache.stride(3) != 1
+        or not _aligned(conv_cache, 8)
+        or any((s % 4) != 0 for s in conv_cache.stride()[:3])
+    ):
+        return 0
+    return int(h_kv)
+
+
+def _check_dec2_optional(
+    h_kv: int,
+    r: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    rel_t: torch.Tensor | None,
+    out: torch.Tensor | None,
+) -> bool:
+    fp16 = torch.float16
+    if r is not None and not _check_tensor(r, fp16, 3, tail=(3 * h_kv, 16), stride_last=1, stride1=16):
+        return False
+    if gate is not None and not _check_tensor(
+        gate, fp16, 2, tail=(3 * h_kv * 128,), stride_last=1, stride0_mod=2, align=4
+    ):
+        return False
+    if sinks is not None and not _check_tensor(sinks, fp16, 2, tail=(3 * h_kv,), stride_last=1):
+        return False
+    if rel_t is not None and not _check_tensor(rel_t, fp16, 2, tail=(16,), contiguous=True, align=16):
+        return False
+    if out is not None and not _check_tensor(out, fp16, 2, tail=(3 * h_kv * 128,), contiguous=True, align=8):
+        return False
+    return True
+
+
+def _check_dec2_weights(
+    h_kv: int,
+    k_weight: torch.Tensor,
+    v_weight: torch.Tensor,
+    k_dynamic: torch.Tensor | None,
+    v_dynamic: torch.Tensor | None,
+) -> bool:
+    if (k_dynamic is None) != (v_dynamic is None):
+        return False
+    fp16 = torch.float16
+    if k_dynamic is None:
+        return all(
+            _check_tensor(w, fp16, 2, shape=(h_kv * 128, 4), contiguous=True, align=16)
+            for w in (k_weight, v_weight)
+        )
+    assert v_dynamic is not None
+    if v_weight.stride() != k_weight.stride():
+        return False
+    return all(
+        _check_tensor(w, fp16, 2, shape=(4, h_kv * 128), stride_last=1, stride0_mod=4, align=8)
+        for w in (k_weight, v_weight)
+    ) and all(
+        _check_tensor(d, fp16, 2, tail=(h_kv * 4,), stride_last=1, stride0_mod=4, align=8)
+        for d in (k_dynamic, v_dynamic)
+    )
 
 
 def usable_dec2(
@@ -207,155 +300,22 @@ def usable_dec2(
     """
     if not dec2_enabled():
         return False
-    if (
-        key_cache.dim() != 4
-        or value_cache.dim() != 4
-        or key_cache.shape != value_cache.shape
-        or key_cache.dtype != value_cache.dtype
-        or not _is_supported_kv_dtype(key_cache.dtype)
-        or conv_cache.dim() != 4
+    h_kv = _check_dec2_caches(key_cache, value_cache, conv_cache)
+    if h_kv <= 0:
+        return False
+    fp16 = torch.float16
+    if not _check_tensor(q, fp16, 3, tail=(3 * h_kv, 128), stride_last=1, stride1=128, stride0_mod=2, align=4):
+        return False
+    if not all(
+        _check_tensor(t, fp16, 2, tail=(h_kv * 128,), stride_last=1, stride0_mod=2, align=4)
+        for t in (k, v)
     ):
         return False
-
-    page = key_cache.shape[1]
-    h_kv = key_cache.shape[2]
-    head_dim = key_cache.shape[3]
-    cn = conv_cache.shape[2]
-    kv_es = key_cache.element_size()
-
-    ok = (
-        head_dim == 128
-        and h_kv > 0
-        and page > 0
-        and (page & (page - 1)) == 0
-        and cn > 0
-        and (cn & (cn - 1)) == 0
-        and conv_cache.shape[1] == h_kv
-        and conv_cache.shape[3] >= 256
-        and q.dtype == torch.float16
-        and q.dim() == 3
-        and q.shape[1] == 3 * h_kv
-        and q.shape[2] == 128
-        and q.stride(2) == 1
-        and q.stride(1) == 128
-        and _aligned(q, 4)
-        and (q.stride(0) % 2) == 0
-        and k.dtype == torch.float16
-        and v.dtype == torch.float16
-        and k.dim() == 2
-        and v.dim() == 2
-        and k.shape[1] == h_kv * 128
-        and v.shape[1] == h_kv * 128
-        and k.stride(1) == 1
-        and v.stride(1) == 1
-        and _aligned(k, 4)
-        and _aligned(v, 4)
-        and (k.stride(0) % 2) == 0
-        and (v.stride(0) % 2) == 0
-        and key_cache.stride(3) == 1
-        and value_cache.stride(3) == 1
-        and _aligned(key_cache, 16)
-        and _aligned(value_cache, 16)
-        and all((s * kv_es) % 16 == 0 for s in key_cache.stride()[:3])
-        and all((s * kv_es) % 16 == 0 for s in value_cache.stride()[:3])
-        and conv_cache.dtype == torch.float16
-        and conv_cache.stride(3) == 1
-        and _aligned(conv_cache, 8)
-        and all((s % 4) == 0 for s in conv_cache.stride()[:3])
-        and positions.dtype == torch.int64
-        and conv_slot_mapping.dtype == torch.int64
-        and kv_slot_mapping.dtype == torch.int64
-        and positions.dim() == 1
-        and conv_slot_mapping.dim() == 1
-        and kv_slot_mapping.dim() == 1
-        and positions.stride(0) == 1
-        and conv_slot_mapping.stride(0) == 1
-        and kv_slot_mapping.stride(0) == 1
-        and k_weight.dtype == torch.float16
-        and v_weight.dtype == torch.float16
-        and (k_dynamic is None) == (v_dynamic is None)
-    )
-    if not ok:
+    if not all(_check_tensor(t, torch.int64, 1, stride_last=1) for t in (positions, conv_slot_mapping, kv_slot_mapping)):
         return False
-
-    if r is not None and not (
-        r.dtype == torch.float16
-        and r.dim() == 3
-        and r.shape[1] == 3 * h_kv
-        and r.shape[2] == 16
-        and r.stride(2) == 1
-        and r.stride(1) == 16
-    ):
+    if not _check_dec2_optional(h_kv, r, gate, sinks, rel_t, out):
         return False
-    if gate is not None and not (
-        gate.dtype == torch.float16
-        and gate.dim() == 2
-        and gate.shape[1] == 3 * h_kv * 128
-        and gate.stride(1) == 1
-        and _aligned(gate, 4)
-        and (gate.stride(0) % 2) == 0
-    ):
-        return False
-    if sinks is not None and not (
-        sinks.dtype == torch.float16
-        and sinks.dim() == 2
-        and sinks.shape[1] == 3 * h_kv
-        and sinks.stride(1) == 1
-    ):
-        return False
-    if rel_t is not None and not (
-        rel_t.dtype == torch.float16
-        and rel_t.dim() == 2
-        and rel_t.is_contiguous()
-        and rel_t.shape[1] == 16
-        and _aligned(rel_t, 16)
-    ):
-        return False
-    if out is not None and not (
-        out.dtype == torch.float16
-        and out.dim() == 2
-        and out.is_contiguous()
-        and out.shape[1] == 3 * h_kv * 128
-        and _aligned(out, 8)
-    ):
-        return False
-
-    if k_dynamic is None:
-        return (
-            k_weight.is_contiguous()
-            and v_weight.is_contiguous()
-            and k_weight.dim() == 2
-            and v_weight.dim() == 2
-            and k_weight.shape == (h_kv * 128, 4)
-            and v_weight.shape == (h_kv * 128, 4)
-            and _aligned(k_weight, 16)
-            and _aligned(v_weight, 16)
-        )
-
-    assert v_dynamic is not None
-    return (
-        k_weight.dim() == 2
-        and v_weight.dim() == 2
-        and k_weight.shape == (4, h_kv * 128)
-        and v_weight.shape == (4, h_kv * 128)
-        and k_weight.stride(1) == 1
-        and v_weight.stride() == k_weight.stride()
-        and (k_weight.stride(0) % 4) == 0
-        and _aligned(k_weight, 8)
-        and _aligned(v_weight, 8)
-        and k_dynamic.dtype == torch.float16
-        and v_dynamic.dtype == torch.float16
-        and k_dynamic.dim() == 2
-        and v_dynamic.dim() == 2
-        and k_dynamic.shape[1] == h_kv * 4
-        and v_dynamic.shape[1] == h_kv * 4
-        and k_dynamic.stride(1) == 1
-        and v_dynamic.stride(1) == 1
-        and (k_dynamic.stride(0) % 4) == 0
-        and (v_dynamic.stride(0) % 4) == 0
-        and _aligned(k_dynamic, 8)
-        and _aligned(v_dynamic, 8)
-    )
+    return _check_dec2_weights(h_kv, k_weight, v_weight, k_dynamic, v_dynamic)
 
 
 def rel_decode_attention2_cuda(

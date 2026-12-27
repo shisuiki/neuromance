@@ -6,13 +6,11 @@ Zero host synchronization, 100% CUDA-graph safe, zero lossy weight packing.
 
 from __future__ import annotations
 
-import importlib.util
-import os
-from pathlib import Path
 from types import ModuleType
 
 import torch
 
+from ._cuda_loader import load_ext
 from .moe_sm70 import ep4_route_to_skinny_groups
 
 _EXT_NAME = "inkling_mxfp8_moe"
@@ -28,50 +26,16 @@ _QPN8_KORDER16 = (0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15)
 _DEFAULT_MAX_FAST_SPAN = 22
 
 
-def _pkg_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_ext_dir() -> Path:
-    env = os.environ.get("INKLING_V100_EXT_DIR")
-    if env:
-        return Path(env)
-    return _pkg_dir() / "_ext"
-
-
-def _ensure_cuda_in_path() -> None:
-    if os.environ.get("CUDA_HOME"):
-        return
-    for cand in ("/usr/local/cuda-12.9", "/usr/local/cuda-12", "/usr/local/cuda"):
-        nvcc = Path(cand) / "bin" / "nvcc"
-        if nvcc.exists():
-            os.environ["CUDA_HOME"] = cand
-            path = os.environ.get("PATH", "")
-            bin_dir = str(Path(cand) / "bin")
-            if bin_dir not in path.split(os.pathsep):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
-            return
-
-
 def load_mxfp8_moe_ext(verbose: bool = False, force_rebuild: bool = False) -> ModuleType:
     """Compile (once, into `inkling_v100/_ext/`) and import `mlp_mxfp8_moe.cu`."""
     global _EXT
     if _EXT is not None and not force_rebuild:
         return _EXT
-
-    from ..sm70_build import load_sm70_cuda_ext
-
-    csrc = _pkg_dir() / "csrc" / "mlp_mxfp8_moe.cu"
-    _EXT = load_sm70_cuda_ext(
-        name=_EXT_NAME,
-        sources=[csrc],
-        build_dir=_default_ext_dir() / _EXT_NAME,
-        extra_cuda_cflags=[
-            "-O3",
-            "-gencode=arch=compute_70,code=sm_70",
-            "-std=c++17",
-            "--ptxas-options=-v",
-        ],
+    _EXT = load_ext(
+        _EXT_NAME,
+        "mlp_mxfp8_moe.cu",
+        _EXT_NAME,
+        extra_cflags=None,
         force_rebuild=force_rebuild,
         verbose=verbose,
     )

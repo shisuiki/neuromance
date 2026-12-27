@@ -639,48 +639,6 @@ __device__ __forceinline__ uint8_t q6k_raw_extract_u6(const uint8_t* sh, int idx
   return static_cast<uint8_t>(lo4 | (hi2 << 4));
 }
 
-// Linear split-plane Q6_K repack (standalone helper):
-__global__ void __launch_bounds__(128, 8)
-k_repack_q6_k_raw_to_split(
-    const uint8_t* __restrict__ raw,
-    uint8_t* __restrict__ out_ql,
-    uint8_t* __restrict__ out_qh,
-    int8_t* __restrict__ out_sc,
-    __half* __restrict__ out_d,
-    int total_sbs) {
-  const int sb = blockIdx.x;
-  if (sb >= total_sbs) return;
-  __shared__ uint8_t sh[210];
-  const int tid = threadIdx.x;
-  const uint8_t* src = raw + static_cast<size_t>(sb) * 210u;
-
-  sh[tid] = src[tid];
-  if (tid + 128 < 210) sh[tid + 128] = src[tid + 128];
-  __syncthreads();
-
-  const uint8_t u0 = q6k_raw_extract_u6(sh, 2 * tid + 0);
-  const uint8_t u1 = q6k_raw_extract_u6(sh, 2 * tid + 1);
-  out_ql[static_cast<size_t>(sb) * 128u + tid] =
-      static_cast<uint8_t>((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
-
-  if (tid < 64) {
-    const uint8_t h0 = q6k_raw_extract_u6(sh, 4 * tid + 0) >> 4;
-    const uint8_t h1 = q6k_raw_extract_u6(sh, 4 * tid + 1) >> 4;
-    const uint8_t h2 = q6k_raw_extract_u6(sh, 4 * tid + 2) >> 4;
-    const uint8_t h3 = q6k_raw_extract_u6(sh, 4 * tid + 3) >> 4;
-    out_qh[static_cast<size_t>(sb) * 64u + tid] =
-        static_cast<uint8_t>(h0 | (h1 << 2) | (h2 << 4) | (h3 << 6));
-  }
-  if (tid < 16) {
-    out_sc[static_cast<size_t>(sb) * 16u + tid] = static_cast<int8_t>(sh[192 + tid]);
-  }
-  if (tid == 0) {
-    const uint16_t d_bits =
-        static_cast<uint16_t>(sh[208]) | (static_cast<uint16_t>(sh[209]) << 8);
-    out_d[sb] = *reinterpret_cast<const __half*>(&d_bits);
-  }
-}
-
 // 32-col HMMA-tiled split-plane Q6_K repack (used for routed EP4 experts):
 //   raw [N, (K/256)*210] u8 ->
 //     out_ql_u2  [N/32, K/16, 32] uint2   (16 linear low nibbles)
@@ -1455,24 +1413,6 @@ void ensure_device_ready(int dev) {
   g_dev_ready[dev] = true;
 }
 
-template <int W13_TYPE, int W2_TYPE, int SH_MODE>
-std::vector<int64_t> query_kernel_info() {
-  auto fn = q4s_ep4_gguf_moe_fused_kernel<W13_TYPE, W2_TYPE, SH_MODE>;
-  cudaFuncAttributes attr{};
-  CUDA_CHECK(cudaFuncGetAttributes(&attr, fn));
-  int occ = 0;
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, kThreads, kMaxStage));
-  return {
-      static_cast<int64_t>(attr.numRegs),
-      static_cast<int64_t>(attr.sharedSizeBytes),
-      static_cast<int64_t>(attr.localSizeBytes),
-      static_cast<int64_t>(attr.maxDynamicSharedSizeBytes),
-      static_cast<int64_t>(occ),
-      static_cast<int64_t>(kMaxStage),
-      static_cast<int64_t>(kMaxStageRoutes),
-  };
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1536,44 +1476,6 @@ void repack_q8_0_raw_to_tiled(
       reinterpret_cast<__half*>(out_d.data_ptr<at::Half>()),
       n_tiles,
       static_cast<int>(nblocks));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-void repack_q6_k_raw_to_split(
-    torch::Tensor raw_u8,
-    torch::Tensor out_ql,
-    torch::Tensor out_qh,
-    torch::Tensor out_sc,
-    torch::Tensor out_d) {
-  TORCH_CHECK(raw_u8.is_cuda() && raw_u8.is_contiguous() && raw_u8.scalar_type() == torch::kUInt8 &&
-              raw_u8.dim() == 2);
-  TORCH_CHECK(out_ql.is_cuda() && out_ql.is_contiguous() && out_ql.scalar_type() == torch::kUInt8 &&
-              out_ql.dim() == 2);
-  TORCH_CHECK(out_qh.is_cuda() && out_qh.is_contiguous() && out_qh.scalar_type() == torch::kUInt8 &&
-              out_qh.dim() == 2);
-  TORCH_CHECK(out_sc.is_cuda() && out_sc.is_contiguous() && out_sc.scalar_type() == torch::kInt8 &&
-              out_sc.dim() == 2);
-  TORCH_CHECK(out_d.is_cuda() && out_d.is_contiguous() && out_d.scalar_type() == torch::kFloat16 &&
-              out_d.dim() == 2);
-  const int64_t N = out_ql.size(0);
-  const int64_t K = out_ql.size(1) * 2;
-  TORCH_CHECK(K > 0 && (K % 256 == 0));
-  const int64_t nsb = K / 256;
-  TORCH_CHECK(raw_u8.size(0) == N && raw_u8.size(1) == nsb * 210);
-  TORCH_CHECK(out_qh.size(0) == N && out_qh.size(1) == K / 4);
-  TORCH_CHECK(out_sc.size(0) == N && out_sc.size(1) == K / 16);
-  TORCH_CHECK(out_d.size(0) == N && out_d.size(1) == nsb);
-  if (N == 0) return;
-
-  const at::cuda::CUDAGuard guard(raw_u8.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  k_repack_q6_k_raw_to_split<<<static_cast<int>(N * nsb), 128, 0, stream>>>(
-      raw_u8.data_ptr<uint8_t>(),
-      out_ql.data_ptr<uint8_t>(),
-      out_qh.data_ptr<uint8_t>(),
-      out_sc.data_ptr<int8_t>(),
-      reinterpret_cast<__half*>(out_d.data_ptr<at::Half>()),
-      static_cast<int>(N * nsb));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1679,46 +1581,6 @@ void repack_vq6_split_to_tiled(
 
 void init_q4s_ep4_gguf_fused(int64_t device_index) {
   ensure_device_ready(static_cast<int>(device_index));
-}
-
-std::vector<int64_t> q4s_ep4_gguf_fused_kernel_info(
-    int64_t device_index,
-    int64_t w13_type,
-    int64_t w2_type,
-    int64_t sh_mode) {
-  const int dev = static_cast<int>(device_index);
-  ensure_device_ready(dev);
-  const at::cuda::CUDAGuard guard(dev);
-#define DISPATCH_INFO(WT13, WT2, SHM)                                          \
-  if (w13_type == (WT13) && w2_type == (WT2) && sh_mode == (SHM)) {            \
-    return query_kernel_info<(WT13), (WT2), (SHM)>();                          \
-  }
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ8_0, kShNone)
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ8_0, kShFp16)
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ8_0, kShQ8_0)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ6_K, kShNone)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ6_K, kShFp16)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ6_K, kShQ8_0)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ8_0, kShNone)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ8_0, kShFp16)
-  DISPATCH_INFO(kQTypeQ6_K, kQTypeQ8_0, kShQ8_0)
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShNone)
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShFp16)
-  DISPATCH_INFO(kQTypeQ8_0, kQTypeQ6_K, kShQ8_0)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShNone)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShFp16)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ8_G64, kShVQ8_G64)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShNone)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShFp16)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ6_G64, kShVQ8_G64)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShNone)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShFp16)
-  DISPATCH_INFO(kQTypeVQ6_G64, kQTypeVQ8_G64, kShVQ8_G64)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShNone)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShFp16)
-  DISPATCH_INFO(kQTypeVQ8_G64, kQTypeVQ6_G64, kShVQ8_G64)
-#undef DISPATCH_INFO
-  TORCH_CHECK(false, "q4s_ep4_gguf_fused_kernel_info: unsupported tuple");
 }
 
 void ep4_gguf_moe_fused_sm70(
@@ -2005,8 +1867,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "GPU repack raw GGUF Q8_0 -> linear split (q [N,K] i8, d [N,K/32] f16)");
   m.def("repack_q8_0_raw_to_tiled", &repack_q8_0_raw_to_tiled,
         "GPU repack raw GGUF Q8_0 -> 32-col HMMA-tiled split (q, d)");
-  m.def("repack_q6_k_raw_to_split", &repack_q6_k_raw_to_split,
-        "GPU repack raw GGUF Q6_K -> linear split (ql, qh, sc, d)");
   m.def("repack_q6_k_raw_to_tiled", &repack_q6_k_raw_to_tiled,
         "GPU repack raw GGUF Q6_K -> 32-col HMMA-tiled split (ql, qh, sc, d)");
   m.def("repack_vq8_split_to_tiled", &repack_vq8_split_to_tiled,
@@ -2015,8 +1875,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "GPU repack linear split VQ6 G=64 -> 32-col HMMA-tiled split (ql, qh, dm)");
   m.def("init_q4s_ep4_gguf_fused", &init_q4s_ep4_gguf_fused,
         "Configure dynamic SMEM and verify >=1 CTA/SM occupancy for Q4S EP4 GGUF fused kernels");
-  m.def("q4s_ep4_gguf_fused_kernel_info", &q4s_ep4_gguf_fused_kernel_info,
-        "Return [numRegs, staticSmem, localBytes, maxDynSmem, occupancy, reqDynSmem, maxStageRoutes]");
   m.def("ep4_gguf_moe_fused_sm70", &ep4_gguf_moe_fused_sm70,
         "1-launch persistent Volta sm_70 HMMA.884 Q4S EP=4 GGUF MoE + optional FP16/Q8_0 shared_expert");
 }

@@ -19,8 +19,6 @@ pub struct BackendRuntime {
     pub in_flight_prefill_tokens: usize,
     pub requests_total: u64,
     pub kv_usage: f64,
-    pub num_running: usize,
-    pub num_waiting: usize,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -74,8 +72,6 @@ impl ElasticScheduler {
                 in_flight_prefill_tokens: 0,
                 requests_total: 0,
                 kv_usage: 0.0,
-                num_running: 0,
-                num_waiting: 0,
             })
             .collect();
         Self {
@@ -101,12 +97,6 @@ impl ElasticScheduler {
         if let Some(b) = self.backends.get_mut(id) {
             if let Some(kv) = tel.kv_usage {
                 b.kv_usage = kv.clamp(0.0, 1.0);
-            }
-            if let Some(r) = tel.num_running {
-                b.num_running = r;
-            }
-            if let Some(w) = tel.num_waiting {
-                b.num_waiting = w;
             }
         }
     }
@@ -144,6 +134,45 @@ impl ElasticScheduler {
         has_p && has_d
     }
 
+    fn filter_vision_candidates(&self, cands: Vec<usize>, needs_vision: bool) -> Vec<usize> {
+        if !needs_vision {
+            return cands;
+        }
+        let vis: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&i| self.backends[i].spec.supports_vision)
+            .collect();
+        if vis.is_empty() {
+            cands
+        } else {
+            vis
+        }
+    }
+
+    fn lowest_cost_rr(
+        &self,
+        cand_set: &HashSet<usize>,
+        fallback: usize,
+        est_tokens: usize,
+    ) -> (usize, f64) {
+        let n = self.backends.len();
+        let mut best_idx = fallback;
+        let mut best_score = f64::INFINITY;
+        for off in 0..n {
+            let i = (self.rr_cursor + off) % n;
+            if !cand_set.contains(&i) {
+                continue;
+            }
+            let sc = self.backend_cost(i, est_tokens);
+            if sc + 1e-6 < best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        (best_idx, best_score)
+    }
+
     /// Choose a `(Prefill, Decode)` backend pair for 2-stage disaggregated serving.
     /// Vision is routed exclusively to `P`; `D` is chosen purely by decode load & prefix affinity.
     pub fn choose_pd_pair(
@@ -156,22 +185,14 @@ impl ElasticScheduler {
             return None;
         }
 
-        let mut p_cands: Vec<usize> = self
-            .backends
-            .iter()
-            .filter(|b| b.healthy && b.spec.role == BackendRole::PrefillPreferred)
-            .map(|b| b.spec.id)
-            .collect();
-        if needs_vision {
-            let vis: Vec<usize> = p_cands
+        let p_cands = self.filter_vision_candidates(
+            self.backends
                 .iter()
-                .copied()
-                .filter(|&i| self.backends[i].spec.supports_vision)
-                .collect();
-            if !vis.is_empty() {
-                p_cands = vis;
-            }
-        }
+                .filter(|b| b.healthy && b.spec.role == BackendRole::PrefillPreferred)
+                .map(|b| b.spec.id)
+                .collect(),
+            needs_vision,
+        );
         let d_cands: Vec<usize> = self
             .backends
             .iter()
@@ -196,31 +217,27 @@ impl ElasticScheduler {
             })
             .unwrap();
 
-        // Pick D pool replica using prefix affinity (for local V100 KV hits) + decode load.
+        // Pick D pool replica using prefix affinity (for local V100 KV hits) + decode load
+        // with round-robin tie-breaking across equally loaded decode replicas.
         let d_set: HashSet<usize> = d_cands.iter().copied().collect();
         let pref_d = self.prefix_table.lookup(&probe.lookup_keys, &d_set, now);
-        let best_d = *d_cands
-            .iter()
-            .min_by(|&&a, &&b| {
-                let ca = self.backend_cost(a, 1);
-                let cb = self.backend_cost(b, 1);
-                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap();
+        let (best_d, best_d_cost) = self.lowest_cost_rr(&d_set, d_cands[0], 1);
 
         let (d_id, d_hit) = if let Some((pref_idx, _)) = pref_d {
             if pref_idx == best_d
                 || self.backend_cost(pref_idx, 1)
-                    < self.backend_cost(best_d, 1) + (self.config.spill_delta as f64)
+                    < best_d_cost + (self.config.spill_delta as f64)
             {
                 self.stats.prefix_hits += 1;
                 (pref_idx, true)
             } else {
                 self.stats.prefix_misses += 1;
+                self.rr_cursor = (best_d + 1) % self.backends.len();
                 (best_d, false)
             }
         } else {
             self.stats.prefix_misses += 1;
+            self.rr_cursor = (best_d + 1) % self.backends.len();
             (best_d, false)
         };
         self.prefix_table.record(&probe.record_keys, d_id, now);
@@ -268,7 +285,7 @@ impl ElasticScheduler {
         } else {
             0.0
         };
-        // Role bias (no-op when all backends are Unified; ready for future 4090 elastic PD).
+        // Role bias (no-op when all backends are Unified; active for disaggregated / elastic PD).
         let role_bias = match b.spec.role {
             BackendRole::Unified => 0.0,
             BackendRole::PrefillPreferred => {
@@ -309,25 +326,16 @@ impl ElasticScheduler {
         needs_vision: bool,
         now: Instant,
     ) -> Option<RouteDecision> {
-        let mut live: Vec<usize> = self
-            .backends
-            .iter()
-            .filter(|b| b.healthy)
-            .map(|b| b.spec.id)
-            .collect();
+        let live = self.filter_vision_candidates(
+            self.backends
+                .iter()
+                .filter(|b| b.healthy)
+                .map(|b| b.spec.id)
+                .collect(),
+            needs_vision,
+        );
         if live.is_empty() {
             return None;
-        }
-
-        if needs_vision {
-            let vis_live: Vec<usize> = live
-                .iter()
-                .copied()
-                .filter(|&i| self.backends[i].spec.supports_vision)
-                .collect();
-            if !vis_live.is_empty() {
-                live = vis_live;
-            }
         }
 
         let est_tokens = Self::estimate_prefill_tokens(probe);
@@ -350,56 +358,35 @@ impl ElasticScheduler {
 
         // Pick lowest-cost healthy backend with round-robin tie breaking.
         let n = self.backends.len();
-        let mut best_idx = live[0];
-        let mut best_score = f64::INFINITY;
-        for off in 0..n {
-            let i = (self.rr_cursor + off) % n;
-            if !live_set.contains(&i) {
-                continue;
-            }
-            let sc = self.backend_cost(i, est_tokens);
-            if sc + 1e-6 < best_score {
-                best_score = sc;
-                best_idx = i;
-            }
-        }
+        let (best_idx, best_score) = self.lowest_cost_rr(&live_set, live[0], est_tokens);
 
         if let Some((pref_idx, matched_bytes)) = pref {
-            if pref_idx == best_idx {
+            let shared_shm = self.shares_warm_shm_pool(pref_idx, best_idx);
+            let keep_pref = if pref_idx == best_idx {
+                true
+            } else {
+                let is_long = (!probe.is_single_turn_minimal)
+                    && probe.text_bytes >= self.config.long_text_bytes;
+                let (delta_lim, hard_cap) = if probe.is_single_turn_minimal {
+                    (self.config.spill_single_delta, 14usize)
+                } else if is_long {
+                    let d = if shared_shm {
+                        self.config.spill_shm_long_delta
+                    } else {
+                        self.config.spill_long_delta
+                    };
+                    (d, 15usize)
+                } else {
+                    (self.config.spill_delta, 14usize)
+                };
+                self.backends[pref_idx].in_flight_reqs < hard_cap
+                    && self.backend_cost(pref_idx, est_tokens) < best_score + (delta_lim as f64)
+            };
+
+            if keep_pref {
                 self.stats.prefix_hits += 1;
                 self.prefix_table.record(&probe.record_keys, pref_idx, now);
                 // Matched prefix tokens won't be recomputed from scratch; only delta needs prefill.
-                let delta_bytes = probe.text_bytes.saturating_sub(matched_bytes);
-                let delta_toks = (((delta_bytes as f64) * 0.28).round() as usize).max(32);
-                return Some(RouteDecision {
-                    backend_id: pref_idx,
-                    backend_url: self.backends[pref_idx].spec.url.clone(),
-                    prefix_hit: true,
-                    est_prefill_tokens: delta_toks,
-                });
-            }
-
-            let shared_shm = self.shares_warm_shm_pool(pref_idx, best_idx);
-            let is_long =
-                (!probe.is_single_turn_minimal) && probe.text_bytes >= self.config.long_text_bytes;
-            let (delta_lim, hard_cap) = if probe.is_single_turn_minimal {
-                (self.config.spill_single_delta, 14usize)
-            } else if is_long {
-                let d = if shared_shm {
-                    self.config.spill_shm_long_delta
-                } else {
-                    self.config.spill_long_delta
-                };
-                (d, 15usize)
-            } else {
-                (self.config.spill_delta, 14usize)
-            };
-
-            let pref_score = self.backend_cost(pref_idx, est_tokens);
-            let pref_reqs = self.backends[pref_idx].in_flight_reqs;
-            if pref_reqs < hard_cap && pref_score < best_score + (delta_lim as f64) {
-                self.stats.prefix_hits += 1;
-                self.prefix_table.record(&probe.record_keys, pref_idx, now);
                 let delta_bytes = probe.text_bytes.saturating_sub(matched_bytes);
                 let delta_toks = (((delta_bytes as f64) * 0.28).round() as usize).max(32);
                 return Some(RouteDecision {
@@ -479,7 +466,7 @@ impl InFlightGuard {
         prefill_tokens: usize,
     ) -> Self {
         {
-            let mut s = sched.lock().unwrap();
+            let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
             s.begin_request(backend_id, prefill_tokens);
         }
         Self {

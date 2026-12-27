@@ -1,5 +1,3 @@
-import dataclasses
-import logging
 import os
 import sys
 import tempfile
@@ -79,7 +77,7 @@ for _pkg in ("psutil", "cloudpickle", "msgspec", "zmq", "zmq.asyncio", "ray", "c
             _stub_pkg("torch._opaque_base", {"OpaqueBase": _OpaqueBase})
             import torch._library.opaque_object as _oo
             _orig_reg = _oo.register_opaque_type
-            _oo.register_opaque_type = lambda cls, typ="value", **kw: _orig_reg(cls, typ=typ)
+            _oo.register_opaque_type = lambda cls, typ="value", _orig=_orig_reg, **kw: _orig(cls, typ=typ)
         elif _pkg == "psutil":
             class _Proc:
                 def __init__(self, *a, **k):
@@ -134,7 +132,6 @@ def test_configs():
     from vllm.transformers_utils.configs.muse_glimmer import (
         MuseGlimmerConfig,
         MuseGlimmerTextConfig,
-        MuseGlimmerVisionConfig,
         register_muse_glimmer_configs,
     )
 
@@ -271,7 +268,6 @@ def test_gguf_adapter():
     )
     from vllm.model_executor.model_loader.gguf_adapters.muse_glimmer import (
         MuseGlimmerAdapter,
-        _neox_permute_rows,
     )
     from vllm.transformers_utils.configs.muse_glimmer import (
         MuseGlimmerConfig,

@@ -36,7 +36,6 @@
 #endif
 
 namespace q4s_ep4_prefill_common {
-namespace {
 
 constexpr int MAX_DEVS = 32;
 constexpr int MAX_E_LOCAL = 128;
@@ -524,5 +523,4 @@ inline void route_from_ids_impl(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-}  // namespace
 }  // namespace q4s_ep4_prefill_common

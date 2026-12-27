@@ -64,12 +64,12 @@ def pd_api_env(monkeypatch: pytest.MonkeyPatch):
             monkeypatch.setitem(sys.modules, mod_name, m)
     v1_mod = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1"]
     if not hasattr(v1_mod, "KVConnectorBase_V1"):
-        monkeypatch.setattr(v1_mod, "KVConnectorBase_V1", object, raising=False)
-        monkeypatch.setattr(v1_mod, "KVConnectorRole", object, raising=False)
-        monkeypatch.setattr(v1_mod, "SupportsHMA", object, raising=False)
+        monkeypatch.setattr(v1_mod, "KVConnectorBase_V1", type("_KVConnectorBase_V1", (), {}), raising=False)
+        monkeypatch.setattr(v1_mod, "KVConnectorRole", type("_KVConnectorRole", (), {}), raising=False)
+        monkeypatch.setattr(v1_mod, "SupportsHMA", type("_SupportsHMA", (), {}), raising=False)
     base_mod = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.base"]
     if not hasattr(base_mod, "KVConnectorMetadata"):
-        monkeypatch.setattr(base_mod, "KVConnectorMetadata", object, raising=False)
+        monkeypatch.setattr(base_mod, "KVConnectorMetadata", type("_KVConnectorMetadata", (), {}), raising=False)
 
     import neuromance_kv.pd_api_hook as hook_mod
 

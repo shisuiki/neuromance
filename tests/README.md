@@ -108,7 +108,7 @@ WORK_DIR=/tmp/neuromance_bench \
 
 | Workflow | Trigger | Runner | What It Verifies |
 |---|---|---|---|
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Every `push` (`main`), `pull_request`, `workflow_dispatch` | `ubuntu-latest` | `ruff` lint, `compileall`, `bash -n` + `shellcheck`, `gcc` C governor check, wheel/sdist builds & `vllm.general_plugins` entry points for all 4 packages, CPU `pytest` (`py3.10` + `py3.12`), and `cargo test` on `router/` (`rust-router` job) |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Every `push` (`main`), `pull_request`, `workflow_dispatch` | `ubuntu-latest` | `ruff` lint, `compileall`, `bash -n` + `shellcheck`, `gcc` C governor check, wheel/sdist builds & `vllm.general_plugins` entry points for all 4 packages, CPU `pytest` (`py3.11` + `py3.12`), and `cargo test` on `router/` (`rust-router` job) |
 | [`.github/workflows/sm70-cuda-build.yml`](../.github/workflows/sm70-cuda-build.yml) | CUDA/C edits on `push`/`pull_request`, `workflow_dispatch` | `nvidia/cuda:12.8.0-devel-ubuntu24.04` | Parallel 4-scope `nvcc -arch=sm_70` compilation + `ptxas -v` zero-spill audit across all 55 `sm_70` `.cu` kernels (`1` standalone + `13` `q4sfuse` + `23` `q27fuse` + `18` `inkling-v100`) |
 | [`.github/workflows/v100-gpu.yml`](../.github/workflows/v100-gpu.yml) | Manual `workflow_dispatch` only *(fork-safe)* | `[self-hosted, linux, x64, v100]` | Runs `tests/ci/run_v100_suite.sh` on an isolated Tesla V100 GPU and archives benchmark JSON artifacts |
 | [`.github/workflows/release.yml`](../.github/workflows/release.yml) | Tags `v*.*.*`, `workflow_dispatch` | `ubuntu-latest` | Builds & smoke-tests wheels/sdists for all 4 packages, generates `SHA256SUMS.txt`, and publishes a GitHub Release |

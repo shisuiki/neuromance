@@ -6,7 +6,7 @@
 
 | Upstream Key | Repository | Watched Subsystems | Why We Track It |
 |---|---|---|---|
-| `vllm-core` | [`vllm-project/vllm`](https://github.com/vllm-project/vllm) | `compilation/breakable_cudagraph.py`, `v1/core/sched`, `v1/kv_offload`, `v1/worker/gpu/{async_utils,cudagraph_utils,model_runner,spec_decode,model_states}`, `distributed` | Model Runner V2 deltas, zero-`torch.compile` Breakable CUDA Graphs, async KV offload/P2P tiering, adaptive speculative decoding |
+| `vllm-core` | [`vllm-project/vllm`](https://github.com/vllm-project/vllm) | `compilation/breakable_cudagraph.py`, `v1/core/sched`, `v1/kv_offload`, `v1/worker/gpu/{async_utils,cudagraph_utils,model_runner,kv_connector,spec_decode,model_states}`, `distributed` | Model Runner V2 deltas, zero-`torch.compile` Breakable CUDA Graphs, async KV offload/P2P tiering, adaptive speculative decoding |
 | `vllm-frontend-rs` | [`vllm-project/vllm/rust/`](https://github.com/vllm-project/vllm/tree/main/rust) | `rust/src/{engine-core-client,server,parser,chat,text,mm-cache,shm-object-storage}` | Native Rust HTTP/gRPC frontend, `qwen3` / `qwen3_coder` parsers, frontend `sha256` block hashing, `vllm.KvEvents` gRPC stream |
 | `1catrt` | [`1CatAI/1CatRT`](https://github.com/1CatAI/1CatRT) | `csrc/sm70/{kernels,comm}`, `crates/onecat-models/src/qwen4_moe`, `onecat-kv`, `onecat-engine` | Zero-spill AOT Volta (`sm_70`) kernels (`gdn_chunk_prefill.cu`, NVLink P2P-LL, SM partitioning), PLE background prefetching |
 | `volta-forever` | [`nbald/volta-forever`](https://github.com/nbald/volta-forever) | `crates/`, `docs/guides/vllm.md`, `LIMITS.md`, `scripts/` | CUDA 13 compatibility shim (`vf`) for running modern CUDA 13 PyTorch/vLLM on Tesla V100 (`sm_70`) alongside newer GPUs (`sm_89+`) |
@@ -40,12 +40,12 @@ CUDA 13 dropped native `sm_70` (Volta) compiler/runtime support. Rather than sta
 
 ## Active Backport Queue (Initial Audit: `2026-12-19`)
 
-| Priority | Source | Item | Target Win |
-|---|---|---|---|
-| **P0** | `vllm-core` | `BreakableCUDAGraphWrapper` + `@eager_break_during_capture` (`breakable_cudagraph.py`) | Piecewise CUDA graphs *without* `torch.compile`; eliminates the `~110 ms` Python eager dispatch floor on `b300–b2k` prefills (`-40% to -65%` TTFT). |
-| **P0** | `vllm-core` | `torch.Event(blocking=True)` on `AsyncOutput.copy_event` (`async_utils.py`) | Eliminates busy-spin CPU lock contention across all 8 TP worker processes. |
-| **P1** | `vllm-core` | Online acceptance estimator & dynamic $K$ selection (`spec_decode/{acceptance_estimator,adaptive_verification}.py`) | Replaces static `Q4S_SPEC_K` tables with workload-adaptive DFly2 depth (skipping `sm_80+`-only CUDA-graph `WHILE` nodes). |
-| **P1** | `vllm-core` | `ThrottledDropPolicy` EMA backpressure + `AsyncLookupManager` (`v1/kv_offload/`) | Burst-safe secondary-tier offloading prerequisite for `AU10P` / NVMe / P2P KV pools. |
-| **P2** | `vllm-frontend-rs` | Selective Rust frontend adoption (`vllm-server`, `qwen3`/`qwen3_coder` parsers, `prompt_block_hasher`, `vllm.KvEvents` gRPC) | Zero-GIL per-replica tokenization/parsing & exact block-hash prefix telemetry into `router/`. |
-| **P2** | `1catrt` | `gdn_chunk_prefill.cu` (AOT WY `HMMA.884` $C=64$, `lmem=0`) + `ple_prefetch.rs` foreground-yield guard | ~`3–5%` faster long `b8k+` GDN prefill and stall-free cold PLE page-cache warmup. |
-| **P3** | `vllm-core` | `P2PSecondaryTierManager` (`v1/kv_offload/tiering/p2p/`) + `vramshare` `dma-buf` / `AU10P` BAR0 transport | Cross-node & cross-accelerator KV pooling for disaggregated `4090 + AU10P + V100` pods and rack-scale EP16–EP64 fabrics. |
+| Priority | Status | Source | Item | Target Win / Notes |
+|---|---|---|---|---|
+| **P0** | **Shipped** | `vllm-core` | `BreakableCUDAGraphWrapper` + `@eager_break_during_capture` (`breakable_cudagraph.py`) | Vendored in `engine/` + ported to `q4sfuse/breakable_cg.py`; eliminates the `~110 ms` Python eager dispatch floor on `b300–b2k` 4× V100 prefills (`-51.3%` cold TTFT, `+30.2%` `C=8`). |
+| **P0** | **Gated** | `vllm-core` | `torch.Event(blocking=True)` on `AsyncOutput.copy_event` (`async_utils.py`) | **Rejected as unconditional default** (`-19%` decode futex regression on CPU-pinned Volta workers); vendored behind opt-in `NEUROMANCE_BLOCKING_COPY_EVENT` / `Q4S_BLOCKING_COPY_EVENT=0`. |
+| **P1** | **Vendored** | `vllm-core` | Online acceptance estimator & dynamic $K$ selection (`spec_decode/{acceptance_estimator,adaptive_verification}.py`) | Vendored in `engine/`; `q4sfuse` uses concurrency schedule `Q4S_SPEC_K` (skipping `sm_80+`-only CUDA-graph `WHILE` nodes). |
+| **P1** | **Vendored** | `vllm-core` | `ThrottledDropPolicy` EMA backpressure + `AsyncLookupManager` (`v1/kv_offload/`) | Vendored in `engine/`; burst-safe secondary-tier offloading foundation for `AU10P` / NVMe / P2P KV pools. |
+| **P2** | **Vendored** | `vllm-frontend-rs` | Selective Rust frontend adoption (`vllm-server`, `qwen3`/`qwen3_coder` parsers, `prompt_block_hasher`, `vllm.KvEvents` gRPC) | Vendored under `engine/rust/`; northbound elastic & 2-stage PD routing shipped in `router/`. |
+| **P2** | **Queued** | `1catrt` | `gdn_chunk_prefill.cu` (AOT WY `HMMA.884` $C=64$, `lmem=0`) + `ple_prefetch.rs` foreground-yield guard | ~`3–5%` faster long `b8k+` GDN prefill on V100 and stall-free cold PLE page-cache warmup. |
+| **P3** | **Vendored** | `vllm-core` | `P2PSecondaryTierManager` (`v1/kv_offload/tiering/p2p/`) + `vramshare` `dma-buf` / `AU10P` BAR0 transport | Vendored in `engine/`; single-host `4090 + 8× V100` PD uses `HoneycombPDConnector` (`/dev/shm/honeycomb_pd`), with `P2PSecondaryTierManager` staged for multi-node/BAR0 pooling. |

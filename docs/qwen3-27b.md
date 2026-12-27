@@ -26,7 +26,7 @@
 
 ## Benchmarks (`4× V100-SXM2-16GB`, `1053 MHz` HBM2, `8K–32K` Mixed KV, `1Cat-vLLM v1.6.1`)
 
-All stock and Honeycomb entries below run unmodified `1Cat-vLLM v1.6.1` (`4× V100-SXM2-16GB`, `1053 MHz` HBM2 `NDIV=78`, ECC off, `250/228/242/233 W` bin-matched power limits, `util=0.88`, `max_len=32768`, `max_seqs=32`, 4-channel interleaved host DRAM; Honeycomb enables `Q27_SPEC_K="5@1,3@4,2@17"`, `TS_TOP_FRAC=0.125`, `TS_HOT_MB=256`):
+All stock and NEUROMANCE *(archived as Honeycomb v0.3.1)* entries below run unmodified `1Cat-vLLM v1.6.1` (`4× V100-SXM2-16GB`, `1053 MHz` HBM2 `NDIV=78`, ECC off, `250/228/242/233 W` bin-matched power limits, `util=0.88`, `max_len=32768`, `max_seqs=32`, 4-channel interleaved host DRAM; sweep overrides `Q27_SPEC_K="5@1,3@4,2@17"`, `Q27_TS_TOP_FRAC=0.125`, `Q27_TS_HOT_MB=256` vs serving default `512`):
 
 | Engine / Mode (`1Cat-vLLM v1.6.1`, `1053 MHz`) | `tau` | Agentic `8K–32K` (`S=1 / 4 / 8 / 16` Out @ p50 t/s/u) | Cold Prefill (`1×4K / 1×8K / 1×16K / 1×32K`) | `8K–32K` Steady Decode (`C=1 / 4 / 8 / 16 / 32`) | Served KV (`32K` Max Seq) | Notes |
 |---|---:|---:|---:|---:|---:|---|

@@ -1,8 +1,8 @@
-# Volta (`sm_70`) V100 Hardware Tuning, Power Balancing & ECC-Off Health Ops
+# Volta (`sm_70`) V100 & RTX 4090-48G Hardware Tuning, Power Balancing & Health Ops
 
-Practical host-level utilities under [`tools/v100-ops/`](../tools/v100-ops/) providing Honeycomb's **recommended default serving profile** for multi-GPU Tesla V100-SXM2 / PCIe nodes: `1053 MHz` HBM2 clock unlock via [`FBR-RAM-Downloader`](https://github.com/FBR-ROM/FBR-RAM-Downloader), ECC disabled, TP-matched power limits, warm-VRAM idle SM governance, and two-tier automated canary + full-VRAM scrubbing.
+Practical host-level utilities under [`tools/v100-ops/`](../tools/v100-ops/) providing NEUROMANCE's **recommended default serving profile** for multi-GPU Tesla V100-SXM2 / PCIe nodes (including mixed `8× V100 + RTX 4090-48G` disaggregated hosts): `1053 MHz` V100 HBM2 clock unlock via [`FBR-RAM-Downloader`](https://github.com/FBR-ROM/FBR-RAM-Downloader), ECC disabled on V100s, TP-matched V100 power limits, V100-only warm-VRAM idle SM governance, RTX 4090-48G compute Max-Q tuning, and two-tier automated canary + full-VRAM scrubbing.
 
-LLM inference workloads are memory-bandwidth-bound and tolerant of ECC-off operation when paired with automated golden-prompt canaries, periodic ECC host-RAM prefix-cache demotion, and multi-day full-VRAM scrubs. All Honeycomb `1Cat-vLLM v1.6.0` reference benchmarks run on this `1053 MHz` profile.
+LLM inference workloads are memory-bandwidth-bound and tolerant of ECC-off operation when paired with automated golden-prompt canaries, periodic ECC host-RAM prefix-cache demotion, and multi-day full-VRAM scrubs. All NEUROMANCE reference benchmarks run on this `1053 MHz` V100 profile.
 
 ---
 
@@ -42,10 +42,10 @@ sudo python3 tools/v100-ops/v100_power_balance.py balance \
 
 Holding an open CUDA context (e.g. vLLM with `14 GiB`/GPU resident) forces NVIDIA's driver on V100 to pin SM clocks at `1312 MHz` (`~58.5 W/card`, `~232 W` total) even at 0% utilization.
 
-[`tools/v100-ops/v100-idle-governor.c`](../tools/v100-ops/v100-idle-governor.c) is a tiny (~22 KB) NVML daemon that:
-- Locks SM clocks to `135 MHz` (`nvmlDeviceSetGpuLockedClocks`) after `V100_IDLE_SEC=15` seconds of `0%` GPU & memory utilization across all GPUs, dropping 4× V100 warm-VRAM idle power from **`~232 W` → `~174 W`** (`-58 W`, matching cold-empty hardware floor) with VRAM 100% warm and `1053 MHz` HBM2 untouched.
-- Wakes all GPUs **in parallel via pthreads** on any `util > 0%` (polled every `30 ms`) or `+5 W` per-card power rise (polled every `150 ms`), adding only ~`25–90 ms` TTFT on the first request after idle (`0 ms` once awake).
-- Always unlocks clocks on exit/signal and via systemd `ExecStopPost=-/usr/bin/nvidia-smi -rgc`.
+[`tools/v100-ops/v100-idle-governor.c`](../tools/v100-ops/v100-idle-governor.c) is a tiny (~22 KB) NVML daemon strictly scoped to Tesla V100 GPUs (safe on mixed `V100 + RTX 4090` hosts) that:
+- Locks V100 SM clocks to `135 MHz` (`nvmlDeviceSetGpuLockedClocks`) after `V100_IDLE_SEC=15` seconds of `0%` GPU & memory utilization across managed V100s, dropping 4× V100 warm-VRAM idle power from **`~232 W` → `~174 W`** (`-58 W`, matching cold-empty hardware floor) with VRAM 100% warm and `1053 MHz` HBM2 untouched.
+- Wakes all managed V100s **in parallel via pthreads** on any `util > 0%` (polled every `30 ms`) or `+5 W` per-card power rise (polled every `150 ms`), adding only ~`25–90 ms` TTFT on the first request after idle (`0 ms` once awake).
+- Always unlocks clocks on exit/signal and via a V100-only systemd `ExecStopPost` loop (leaving non-V100 cards such as an RTX 4090 prefill GPU untouched).
 
 ---
 
@@ -63,6 +63,22 @@ When running ECC off for multi-day uptime, [`tools/v100-ops/v100_health_guard.py
    - Waits for continuous idle (`SCRUB_IDLE_HOLD_SEC=60`, deferring cleanly if busy) and **never disturbs unmanaged/manual GPU processes** (compares `nvidia-smi` compute PIDs against the managed systemd user service).
    - Stops the active managed vLLM service, runs `v100_mem_scrub.py` across all GPUs (~`14 GiB/GPU` solid/alternating/address-walking patterns + thermal soak + deterministic `4096³` FP16 Tensor Core GEMM SHA-256 check), then restarts vLLM to reload pristine weights and re-capture fresh CUDA graphs from disk.
    - Logs structured JSONL telemetry to `/var/log/v100-smi/health.jsonl` and critical alerts to `/var/log/v100-smi/events.log`. Clock rollback (`v100-unlock restore`) is **off by default** (`FALLBACK_TO_STOCK=0`); set `FALLBACK_TO_STOCK=1` in `/etc/default/v100-health` if you want automatic fallback on scrub error.
+
+---
+
+## 5. RTX 4090-48G Compute Max-Q Tuning (`rtx4090-tune.service`)
+
+On disaggregated `RTX 4090-48G + 8× V100` hosts, [`tools/v100-ops/gpu-tune-4090.py`](../tools/v100-ops/gpu-tune-4090.py) + [`tools/v100-ops/systemd/rtx4090-tune.service`](../tools/v100-ops/systemd/rtx4090-tune.service) apply the measured Ada `sm_89` compute Max-Q curve strictly to GPUs matching `--match "RTX 4090"` (leaving V100s untouched):
+- `--lgc 210,2370 --gpc-offset 100 --mem-offset -500`: delivers **`95.6%`** mixed SM89 compute (**`100.7%`** INT8 TOPS = `532.6 TOPS`) at **`383.5 W`** vs `448.3 W` stock (`-65 W` / `-14.5%`, `+11.6%` TF/W) while holding clamshell 48G GDDR6X at `10001 MHz` under CUDA load.
+
+---
+
+## 6. Disaggregated `P + PP2-D` Systemd User Units
+
+Production Qwen4-35B-A3B serving units live under [`tools/v100-ops/systemd/`](../tools/v100-ops/systemd/):
+- `q4s-pd-prefill.service` (`:8031`): RTX 4090-48G SM89 INT8 Prefill `P` + ViT + `48 GiB` Host-DRAM prefix cache ([`serve_q4s_p_sm89.sh`](../tools/v100-ops/serve_q4s_p_sm89.sh)).
+- `q4s-pd-decode.service` (`:8021`): `8× V100` `PP2×TP4` Decode `PP2-D` (`160K`, `4.67M` KV, DFly2-v2 + GDN replay, [`serve_q4s_pp2d.sh`](../tools/v100-ops/serve_q4s_pp2d.sh)).
+- `q4s-pd-router.service` (`0.0.0.0:8001`): Rust 2-stage PD router (`neuromance-router --pd-disagg`) + 4-stage `vllm_aot_warmup.py` post-start probe.
 
 ---
 

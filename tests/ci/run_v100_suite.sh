@@ -10,7 +10,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONPATH="${REPO_ROOT}/packages/neuromance-kv:${REPO_ROOT}/packages/inkling-v100:${REPO_ROOT}/packages/q27fuse:${REPO_ROOT}/packages/q4sfuse:${REPO_ROOT}/tools:${REPO_ROOT}/tests/kv_methods${PYTHONPATH:+:${PYTHONPATH}}"
 
-echo "=== Honeycomb V100 Suite: ${SUITE} (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}) ==="
+echo "=== NEUROMANCE V100 Suite: ${SUITE} (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}) ==="
 nvidia-smi --query-gpu=index,name,power.limit,clocks.mem,memory.free --format=csv
 
 case "${SUITE}" in

@@ -18,6 +18,18 @@
     "LICENSE",
     "rust-toolchain.toml"
   ],
+  "neuromance_added_paths": [
+    "flash_attn_v100",
+    "flash_qla"
+  ],
+  "pruned_non_nvidia_paths": [
+    "csrc/cpu",
+    "csrc/rocm",
+    "csrc/attention/octave_rdna4",
+    "vllm/models/*/{amd,xpu}",
+    "requirements/{test,rocm.txt,tpu.txt,xpu.txt,cpu.txt,cpu-build.txt}",
+    "flash_qla/ops/gated_delta_rule/chunk/hopper"
+  ],
   "cuda_target": "CUDA 13 + nbald/volta-forever (vf >= 0.1.7) + AOT sm_70 HMMA.884 cubins (nvcc 12.9)",
   "neuromance_patches": [
     "First-class NEUROMANCE platform integration (sm_70 AOT CUDA 12.9 build support under CUDA 13/vf, Honeycomb/NEUROMANCE KV offload tiers, Qwen4-35B-A3B Volta kernels & DFly2-KV speculator, Rust elastic router + vllm-frontend-rs)."

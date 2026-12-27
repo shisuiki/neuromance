@@ -9,7 +9,7 @@ markers = [
     "cpu: fast CPU-only tests runnable on GitHub-hosted runners",
     "gpu: tests requiring an NVIDIA CUDA GPU",
     "sm70: tests specifically targeting NVIDIA Volta (Tesla V100, sm_70)",
-    "vllm: tests requiring 1Cat-vLLM installed in the active environment",
+    "vllm: tests requiring vLLM / 1Cat-vLLM installed in the active environment",
     "slow: long-running benchmarks or sweeps",
 ]
 
@@ -36,4 +36,3 @@ select = ["E9", "F63", "F7", "F82"]
 "packages/q4sfuse/q4sfuse/ep4_moe_gguf.py" = ["F821"]
 "packages/inkling-v100/inkling_v100/dfly2.py" = ["F821"]
 "packages/q27fuse/q27fuse/ops.py" = ["F821"]
-"tools/v100-ops/v100_mem_scrub.py" = ["F821"]

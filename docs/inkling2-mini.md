@@ -26,7 +26,7 @@
 
 ## Benchmarks (`4× V100-SXM2-16GB`, `1053 MHz` HBM2, `8K–32K` Mixed KV, `1Cat-vLLM v1.6.1`)
 
-Honeycomb entries below run unmodified `1Cat-vLLM v1.6.1` (`4× V100-SXM2-16GB`, `1053 MHz` HBM2 `NDIV=78`, ECC off, `250/228/242/233 W` bin-matched power limits, `util=0.88`, `max_len=32768`, `max_seqs=32`, 4-channel interleaved host DRAM, `INKLING_SPEC_K="7@1,5@2,3@4"`, `TS_TOP_FRAC=0.125`, `TS_HOT_MB=384`); stock `1Cat-vLLM` reference baseline runs `v1.5.5b` on the same `1053 MHz` clock profile:
+NEUROMANCE *(archived as Honeycomb v0.3.1)* entries below run unmodified `1Cat-vLLM v1.6.1` (`4× V100-SXM2-16GB`, `1053 MHz` HBM2 `NDIV=78`, ECC off, `250/228/242/233 W` bin-matched power limits, `util=0.88`, `max_len=32768`, `max_seqs=32`, 4-channel interleaved host DRAM, `INKLING_SPEC_K="7@1,5@2,3@4"`, `INKLING_TS_TOP_FRAC=0.125`, `INKLING_TS_HOT_MB=384`); stock `1Cat-vLLM` reference baseline runs `v1.5.5b` on the same `1053 MHz` clock profile:
 
 | Engine / Mode (`1053 MHz` HBM2) | `tau` | Agentic `8K–32K` (`S=1 / 4 / 8 / 16` Out @ p50 t/s/u) | Cold Prefill (`1×4K / 1×8K / 1×16K / 1×32K`) | `8K–32K` Steady Decode (`C=1 / 4 / 8 / 16 / 32`) | Served KV (`32K` Max Seq) | Notes |
 |---|---:|---:|---:|---:|---:|---|
@@ -61,7 +61,7 @@ Prebuilt LFS artifacts live under [`weights/inkling2-mini/`](../weights/inkling2
 
 Tools under [`packages/inkling-v100/tools/`](../packages/inkling-v100/tools/):
 - `quantize_dense_fp8.py --model-dir <ckpt> --out-dir <dir> --mode absmax` — optional offline generator for `INKLING_FP8_DENSE_PATH` (`auto` mode quantizes attention projections online at load without an external file).
-- `serve_inkling.sh` — serving launch helper (`DFLY2_DIR=...`); benchmark & oracle scripts (`bench_inkling.py`, `eval_fp8_oracle.py`, `eval_lossy_oracle.py`) live under [`tests/benchmarks/suites/`](../tests/benchmarks/suites/).
+- `serve_inkling.sh` — serving launch helper (`DFLY2_DIR=...`); benchmark & oracle scripts (`bench_cards.py`, `eval_fp8_oracle.py`, `eval_lossy_oracle.py`) live under [`tests/benchmarks/suites/`](../tests/benchmarks/suites/).
 
 | Env Var | Default | Description |
 |---|---|---|
@@ -72,7 +72,7 @@ Tools under [`packages/inkling-v100/tools/`](../packages/inkling-v100/tools/):
 | `INKLING_DFLY2_LM_HEAD_DTYPE` | `w4` | Draft-only `lm_head` precision (`w4`: `INT4-g32`, `65 MB/GPU`, `82.5 µs @ M=1`, exact target verify; `fp8`; `target`). |
 | `INKLING_DFLY2_FUSE_EMB_AR` | `1` | Fuses Stage C winning-token AllReduce with next-slot embedding lookup & normalization for `B≤8` (`-6` TP4 AllReduces/step). |
 | `INKLING_FP8_DENSE_PATH` | `auto` | Online per-channel FP8 QPN8 attention quantization (`auto`, default; unlocks single-launch `fp8_qpn8_linear_qkv3`) or path to offline `.safetensors` (`""` = FP16 dense). |
-| `INKLING_FP8_TIERS` | `attn` | Dense tiers quantized to FP8 (`attn` default keeps target `lm_head` exact FP16; also supports `attn,lm_head`). |
+| `INKLING_FP8_TIERS` | `attn` (`auto`) / `attn,lm_head` (file) | Dense tiers quantized to FP8 (`attn` default in `auto` mode keeps target `lm_head` exact FP16; offline `.safetensors` mode defaults to `attn,lm_head`). |
 | `INKLING_SPEC_K` | `""` | Adaptive speculative verify width by concurrency for `DFly2-KV` (recommended: `7@1,5@2,3@4`). |
 | `INKLING_MOE_CHUNK_CAP` | `4096` | Max tokens per prefill MoE dispatch chunk (default `4096` for max long-prefill throughput). |
 | `INKLING_RING_CONV` | `auto` | Lossless per-request ring conv buffer (`auto`/`1` enables `RingConv`, plus `RingAPC` automatically when `--enable-prefix-caching` is on; `0` forces legacy paged conv). |

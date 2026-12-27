@@ -16,7 +16,8 @@ including:
   - Automatic `volta-forever` guard in `vllm/utils/import_utils.py::has_humming()`
     (`NEUROMANCE_DISABLE_HUMMING` override) to avoid Humming's CUDA 13.5 NVRTC
     `getCudaTileHeader` failure under CUDA 12.9 forwarding.
-- `csrc/` & `cmake/`: CUDA/C++ extension sources and CMake build definitions.
+- `csrc/` & `cmake/`: NVIDIA CUDA/C++ extension sources and CMake build definitions (non-NVIDIA CPU/ROCm/RDNA4 trees pruned to reduce repository bloat).
+- `flash_attn_v100/` & `flash_qla/`: Volta `sm_70` FlashAttention and QLA/Gated-Delta-Rule kernels shipped alongside the vendored engine.
 - `rust/`: Upstream `vllm-frontend-rs` Rust northbound HTTP/gRPC server, ZMQ/Msgpack
   engine client, and native `qwen3` / `qwen3_coder` parsers.
 - `VENDOR_MANIFEST.json`: Pinned upstream commit metadata tracked by `tools/upstream_watch.py`.

@@ -1,12 +1,32 @@
 # Changelog
 
-All notable changes to Honeycomb are documented in this file.
+All notable changes to NEUROMANCE (formerly Honeycomb) are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **NEUROMANCE Independent Stack, Vendored Engine (`vLLM 0.35.0` + `vllm-frontend-rs`) & CUDA 13 / `volta-forever` Support**:
+  - Vendored `engine/` (`vLLM 0.35.0` MRV2 + `vllm-frontend-rs` + `flash_attn_v100` + `flash_qla`) with first-class `NeuromanceTieredOffloadingSpec`, `neuromance_shm_ring`, `neuromance_flash_ring`, pin-aware `NEUROMANCE_BLOCKING_COPY_EVENT`, and `sm70_build.py` (CUDA 12.9 AOT `sm_70` cubins inside CUDA 13 / `vf` processes).
+  - Shipped **Rust Elastic DP & 2-Stage PD Router** ([`router/`](router/), `neuromance-router`) with RAII TTFT-released prefill accounting, chunked LPM prefix affinity, read-only `ring_g0.idx` SHM-pool awareness, and `--pd-disagg` 2-stage routing.
+  - Added **Disaggregated `P (RTX 4090-48G SM89)` + `PP2-D (8× V100)` Default Serving Architecture**:
+    - `q4sfuse/sm89_prefill.py` + `q4s_sm89_gguf.cu` (W8A8 INT8 Tensor Core dense GEMMs, grouped-row QSA, direct SM89→V100 NVFP4 + Host-UVA `int8/int8` KV packing, ViT exclusively on `P`, `48 GiB` pinned Host-DRAM prefix offload).
+    - `q4sfuse/pp_fastpath.py` (V2 padded intermediate-tensor bridge, fused single-broadcast `PPHandler`, PP≥2 `sm_70` GDN speculative replay cutting fixed Mamba state blocks from 37 → 9/req for `4.67M` GPU KV @ `160K`, `pd_api_hook`) + `neuromance_kv/pd_shm_connector.py` (`HoneycombPDConnector`).
+    - `tools/v100-ops/{gpu-tune-4090.py,serve_q4s_p_sm89.sh,serve_q4s_pp2d.sh,serve_q4s_pd_cluster.sh}` and systemd units `rtx4090-tune.service` + `q4s-pd-{prefill,decode,router}.service` (homogenized for symmetric PCIe 3.0 x8 boards).
+  - Preserved 4× V100 prefill optimizations (`breakable_cg.py`, `sched_queue.py`, `ep4_moe*.py` RS-IPC prefill, `q27fuse` short/packed prefill, `inkling-v100` WMMA & NVFP4 prefill) for single-board, monolithic PP2, and elastic spill workloads.
+  - Added `tools/volta_q68_quantize.py` and Volta `Q68` / Muse-Glimmer `sm_70` support.
+
+### Changed & Cleaned Up
+- **Repository & Codebase Defragmentation**:
+  - Pruned dead non-NVIDIA build trees (`engine/csrc/{cpu,rocm,attention/octave_rdna4}`, `vllm/models/*/{amd,xpu}`, Hopper GDN chunks, backup `.cu` copies) and superseded scripts (`tools/dp2_prefix_router.py`, `bench_ts_fp16v.py`, `bench_uva.py`, `bench_inkling.py`), collapsing 14 fragmented sweep scripts into 3 unified scripts (`tests/benchmarks/sweeps/{lib_vllm_server,run_bench,sweep_cards}.sh`).
+  - Deduplicated shared helpers across `q4sfuse`, `q27fuse`, `inkling-v100`, `neuromance-kv`, `router/`, and `tools/`, pruned dead CUDA pybind exports while preserving 100% of active `sm_70` / `sm_89` kernels and performance, and scoped `v100-ops` power/scrub/health/governor utilities strictly to Tesla V100 GPUs on mixed `V100 + RTX 4090` hosts.
+
+---
 
 ## [v0.3.1] — 2026-12-10
 
 ### Added
 - **Qwen4-35B-A3B GGUF (`UD-Q6_K_XL`, `Q8_0`, `UD-Q8_K_XL`) first-class Volta `sm_70` serving stack in `packages/q4sfuse`**:
-  - Full-width **EP4 GGUF MoE** (`ep4_moe_gguf.py`, `q4s_ep4_gguf_moe.cu`, `q4s_ep4_gguf_prefill.cu`) + zero-spill **`Q8_0` dense/LM-head GEMV & `HMMA` kernels** (`gguf_dense.py`, `q4s_q8_0_dense.cu`) + seamless `1Cat-vLLM v1.6.1` GGUF adapter (`gguf_adapter.py`).
+  - Full-width **EP4 GGUF MoE** (`ep4_moe_gguf.py`, `q4s_ep4_gguf_fused.cu`, `q4s_ep4_gguf_prefill.cu`) + zero-spill **`Q8_0` dense/LM-head GEMV & `HMMA` kernels** (`gguf_dense.py`, `q4s_q8_0_dense.cu`) + seamless `1Cat-vLLM v1.6.1` GGUF adapter (`gguf_adapter.py`).
   - Delivers **`~2×` lower KLD** (`0.036–0.040`) than NVFP4 (`0.070`), **`443.1 tok/s`** `S=16` (`199 ms` `S=1` TTFT), **`1,025 tok/s`** `C=16`, and **`934.5K` GPU KV (`5.3×` stock `v1.6.1`, `84%` of NVFP4)** on `UD-Q6_K_XL`; **`382.9 tok/s`** `S=8`, **`15.92K tok/s`** `1×16K` prefill, **`995 tok/s`** `C=16`, and **`458.8K` GPU KV (`4.6×` stock)** on `UD-Q8_K_XL`.
   - Added [`qwen4_35b_a3b_gguf_performance.png`](docs/assets/qwen4_35b_a3b_gguf_performance.png) and full GGUF benchmarks & configuration reference in [`docs/qwen4-35b-a3b.md`](docs/qwen4-35b-a3b.md).
 - **`packages/honeycomb-kv`: 3-Tier Hybrid KV Cache Offloading Plugin (`VRAM → Pinned Host DRAM → Fixed-Size O_DIRECT Flash Ring`)**:
@@ -15,9 +35,9 @@ All notable changes to Honeycomb are documented in this file.
   - Configurable pinned-host PLE precision (`Q4S_PLE_PREC=auto|fp8|q8_0|bf16|off`, defaulting to `fp8` on NVFP4 / `q8_0` on GGUF) with `4×` masked TP4 gather over NVLink `HCX`.
   - Disjoint-SM `52 KiB` SMEM async Host-UVA prefill slab writes (`Q4S_UVA_SM_SPLIT=1`, `Q4S_UVA_AUX_SMEM=53248`, `Q4S_QSA_AUX_SMS=8`) overlapping PCIe/Host-DRAM transfers with Tensor-Core prefill (`>40%` wall-time reduction in `229 W` power-capped SM-split microbenchmarks; lifts Q4S NVFP4 Host-UVA `S=16` retention to **`90.9%`** `int8+kv` / **`84.1%`** `fp16+kv`).
 - **`1Cat-vLLM v1.6.1` Convex-Hull Swarm & Dynamic-Batching Optimizations**:
-  - Added `B_pad=12` FULL CUDA graph bucket (eliminating the `B=8 → 9` step-time cliff), concurrency-adaptive `Q4S_SPEC_K="7@1,5@4,4@7"` (`spec_k.py`), `Q4S_SPARSE_TARGET=1` sparse verifier pruning, deduplicated score-sieve refinement (`Q4S_REFINE_DEDUP=1`, `Q4S_QSA_SCORE_SIEVE=1`), and DP=2 prefix-cache-aware serving & startup AOT Triton warmup tools ([`tools/dp2_prefix_router.py`](tools/dp2_prefix_router.py), [`tools/vllm_aot_warmup.py`](tools/vllm_aot_warmup.py)).
+  - Added `B_pad=12` FULL CUDA graph bucket (eliminating the `B=8 → 9` step-time cliff), concurrency-adaptive `Q4S_SPEC_K="7@1,5@4,4@7"` (`spec_k.py`), `Q4S_SPARSE_TARGET=1` sparse verifier pruning, deduplicated score-sieve refinement (`Q4S_REFINE_DEDUP=1`, `Q4S_QSA_SCORE_SIEVE=1`), and DP=2 prefix-cache-aware serving & startup AOT Triton warmup tools (historical `tools/dp2_prefix_router.py`, superseded by [`router/`](router/), and [`tools/vllm_aot_warmup.py`](tools/vllm_aot_warmup.py)).
 - **Unified `tests/` Architecture, Reference Trace Archive & GitHub Actions CI/CD**:
-  - Consolidated CPU unit tests, Volta `sm_70` CUDA parity suites, microbenchmarks, multi-config sweep scripts (`tests/benchmarks/sweeps/sweep_v031_cards.sh`), and sanitized serving/benchmark traces (`tests/traces/`) with automated GitHub Actions CI (`ci.yml`), headless `sm_70` NVCC zero-spill audit (`sm70-cuda-build.yml`), V100 hardware dispatch (`v100-hardware-tests.yml`), and tagged wheel release CD (`release.yml`).
+  - Consolidated CPU unit tests, Volta `sm_70` CUDA parity suites, microbenchmarks, multi-config sweep scripts (originally `sweep_v031_cards.sh`, later unified into [`tests/benchmarks/sweeps/sweep_cards.sh`](tests/benchmarks/sweeps/sweep_cards.sh)), and sanitized serving/benchmark traces (`tests/traces/`) with automated GitHub Actions CI (`ci.yml`), headless `sm_70` NVCC zero-spill audit (`sm70-cuda-build.yml`), V100 hardware dispatch (`v100-gpu.yml`), and tagged wheel release CD (`release.yml`).
 - **Full 28-Config `1Cat-vLLM v1.6.1` (`1053 MHz` HBM2, 4-ch DRAM) 4-Card Sweep & Refreshed Assets**:
   - **Qwen4-35B-A3B NVFP4**: **`465.8 tok/s`** `S=16` (`+23.9%` vs `v0.3.0b`), **`16.73K`** `1×16K` prefill, **`275 ms`** `S=1` / **`324 ms`** `S=8` TTFT, **`1.11M` GPU KV** (`2.89×` stock `v1.6.1 MTP4`); Host-UVA `int8+kv` **`423.2`** (`+37.7%`), `fp16+v` **`408.9`** (`+44.1%`), `fp16+kv` **`391.6 tok/s`** (`+41.3%`) — all beating stock `MTP4` max (`390.8` @ `S=8`) at `2×` users.
   - **Qwen3.8-27B**: **`258.2 tok/s`** `S=16` (`2.60×` stock `v1.6.1 FP8`), **`4,809 tok/s`** `1×8K` / **`4,496 tok/s`** `1×32K` prefill, **`1,197.5 tok/s`** `C=16` (`FP8`); `TurboQuant K6V4` **`247.2 tok/s`** `S=16` (`95.7%` of FP8) and **`1,024.6 tok/s`** `C=32`; `TS-QJL2` **`179.2 / 154.4 / 142.2 tok/s`** `S=16` (`+11%..+38%` vs `v0.3.0b`).

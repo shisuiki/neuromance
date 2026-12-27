@@ -1,4 +1,4 @@
-"""Regression, schema, and hygiene checks across all checked-in Honeycomb testbench traces."""
+"""Regression, schema, and hygiene checks across all checked-in NEUROMANCE testbench traces."""
 
 from __future__ import annotations
 

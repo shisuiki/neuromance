@@ -1,4 +1,4 @@
-# Honeycomb Reference Testbench Traces & Golden Baselines
+# NEUROMANCE Reference Testbench Traces & Golden Baselines
 
 Sanitized, lightweight (`< 1 MB` total) serving traces and benchmark JSON baselines verified automatically in CI by [`test_traces.py`](test_traces.py).
 

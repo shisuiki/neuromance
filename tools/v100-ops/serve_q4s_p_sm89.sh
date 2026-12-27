@@ -27,6 +27,12 @@ GPU_UTIL="${GPU_UTIL:-0.92}"
 P_CPU_OFFLOAD_GB="${P_CPU_OFFLOAD_GB:-48}"
 MM_MAX_PIXELS="${MM_MAX_PIXELS:-1003520}"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -d "${REPO_ROOT}/packages/q4sfuse" && -d "${REPO_ROOT}/packages/neuromance-kv" ]]; then
+  export PYTHONPATH="${REPO_ROOT}/packages/q4sfuse:${REPO_ROOT}/packages/neuromance-kv${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
 if [[ -z "${CUDA_HOME:-}" || ! -x "${CUDA_HOME}/bin/nvcc" ]]; then
   for _cand in /usr/local/cuda-13.5 /usr/local/cuda-13.2 /usr/local/cuda-13.0 /usr/local/cuda-13 /usr/local/cuda-12.9 /usr/local/cuda; do
     if [[ -x "${_cand}/bin/nvcc" ]]; then

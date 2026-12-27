@@ -1,0 +1,27 @@
+[Unit]
+Description=Qwen4-35B-A3B Disaggregated Decode PP2-D (GPUs 0-7, 8x V100 PP2xTP4, 160K, DFly2-v2 + GDN Replay, :8021)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/neuromance/repo
+Environment=HOST=127.0.0.1
+Environment=PORT=8021
+Environment=GPU_UTIL=0.88
+Environment=MAX_LEN=163840
+Environment=PD_DISAGG=1
+Environment=DECODE_ONLY_NO_VIT=1
+Environment=HONEYCOMB_PD_SHM_DIR=/dev/shm/honeycomb_pd
+Environment=VLLM_CACHE_ROOT=/data/1cat/work/v161/vllm_cache_q4s_pd_decode
+ExecStart=/usr/bin/bash /data/neuromance/repo/tools/v100-ops/serve_q4s_pp2d.sh
+ExecStartPost=/usr/bin/bash -c 'for i in $(seq 1 420); do curl -sf http://127.0.0.1:8021/health >/dev/null && exit 0; kill -0 "$1" 2>/dev/null || exit 1; sleep 1; done; exit 1' _ $MAINPID
+TimeoutStartSec=480
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=append:/data/1cat/work/v161/q4s_pd_decode.server.log
+StandardError=append:/data/1cat/work/v161/q4s_pd_decode.server.log
+
+[Install]
+WantedBy=default.target

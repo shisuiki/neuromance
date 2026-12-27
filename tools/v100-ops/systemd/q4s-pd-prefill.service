@@ -1,0 +1,26 @@
+[Unit]
+Description=Qwen4-35B-A3B Disaggregated Prefill P (GPU 8 RTX 4090-48G, SM89 INT8 + ViT + 48G CPU Offload, :8031)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/neuromance/repo
+Environment=HOST=127.0.0.1
+Environment=PORT=8031
+Environment=MAX_LEN=163840
+Environment=P_CPU_OFFLOAD_GB=48
+Environment=HONEYCOMB_PD_SHM_DIR=/dev/shm/honeycomb_pd
+Environment=VLLM_CACHE_ROOT=/data/1cat/work/v161/vllm_cache_q4s_pd_prefill
+ExecStartPre=/usr/bin/bash -c 'rm -rf /dev/shm/honeycomb_kv_q4s && mkdir -p /dev/shm/honeycomb_pd && find /dev/shm/honeycomb_pd -maxdepth 1 -name "pd_*" -exec rm -rf {} +'
+ExecStart=/usr/bin/bash /data/neuromance/repo/tools/v100-ops/serve_q4s_p_sm89.sh
+ExecStartPost=/usr/bin/bash -c 'for i in $(seq 1 300); do curl -sf http://127.0.0.1:8031/health >/dev/null && exit 0; kill -0 "$1" 2>/dev/null || exit 1; sleep 1; done; exit 1' _ $MAINPID
+TimeoutStartSec=360
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=append:/data/1cat/work/v161/q4s_pd_prefill.server.log
+StandardError=append:/data/1cat/work/v161/q4s_pd_prefill.server.log
+
+[Install]
+WantedBy=default.target

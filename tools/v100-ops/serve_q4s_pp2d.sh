@@ -6,10 +6,12 @@
 #   1. Natural symmetric board order: CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 (PP0=0..3, PP1=4..7).
 #   2. Symmetric 20,20 split (5 QSA + 15 GDN per stage) — balances compute & KV under symmetric x8/x8.
 #   3. VLLM_V41_PP_RANK0=1 + q4sfuse.pp_fastpath (V2 padded intermediate-tensor bridge + fused
-#      single-broadcast PPHandler + pd_api_hook). Keep RECV_EARLY=0, RECV_SIDE=0, SEND_DEFER=0.
+#      single-broadcast PPHandler + PP>=2 SM70 GDN spec-replay + pd_api_hook). Keep RECV_EARLY=0,
+#      RECV_SIDE=0, SEND_DEFER=0.
 #   4. DECODE_ONLY_NO_VIT=1 + PD_DISAGG=1 (HoneycombPDConnector kv_consumer):
 #      Offloads Vision tower & all prefill compute to SM89 Prefill GPU (`serve_q4s_p_sm89.sh`),
-#      dedicating all 8x V100s exclusively to DFly2-KV speculative decode (~2.49M GPU KV tokens).
+#      dedicating all 8x V100s exclusively to DFly2-KV speculative decode (~4.68M GPU KV tokens
+#      with SM70 GDN spec-replay: 9 fixed state blocks/req vs 37 without replay).
 set -euo pipefail
 
 VENV="${VENV:-/data/venvs/1cat_161}"
@@ -26,6 +28,11 @@ DECODE_ONLY_NO_VIT="${DECODE_ONLY_NO_VIT:-1}"
 PD_DISAGG="${PD_DISAGG:-1}"
 MM_MAX_PIXELS="${MM_MAX_PIXELS:-1003520}"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -d "${REPO_ROOT}/packages/q4sfuse" && -d "${REPO_ROOT}/packages/neuromance-kv" ]]; then
+  export PYTHONPATH="${REPO_ROOT}/packages/q4sfuse:${REPO_ROOT}/packages/neuromance-kv${PYTHONPATH:+:${PYTHONPATH}}"
+fi
 export PATH="/usr/local/cuda-12.9/bin:${VENV}/bin:${PATH}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-12.9}"
 export HF_HUB_OFFLINE=1
@@ -69,6 +76,7 @@ export Q4S_DFLY2_W4="${Q4S_DFLY2_W4-1}"
 export Q4S_SPEC_K="${Q4S_SPEC_K-7@1,5@2,3@6,2@17,1@33}"
 export Q4S_PP_FASTPATH="${Q4S_PP_FASTPATH-1}"
 export Q4S_PP_FUSE_BCAST="${Q4S_PP_FUSE_BCAST-1}"
+export Q4S_PP_GDN_SPEC_REPLAY="${Q4S_PP_GDN_SPEC_REPLAY-1}"
 export Q4S_SPARSE_TARGET="${Q4S_SPARSE_TARGET-1}"
 export Q4S_REFINE="${Q4S_REFINE:-kv}"
 export Q4S_HOST_KV="${Q4S_HOST_KV:-int8}"

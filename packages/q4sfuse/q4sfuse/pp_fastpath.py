@@ -61,6 +61,10 @@ def fused_bcast_enabled() -> bool:
     return enabled() and _env_bool("Q4S_PP_FUSE_BCAST", True)
 
 
+def pp_gdn_spec_replay_enabled() -> bool:
+    return enabled() and _env_bool("Q4S_PP_GDN_SPEC_REPLAY", True)
+
+
 def blocking_copy_event_enabled() -> bool:
     return (os.environ.get("Q4S_BLOCKING_COPY_EVENT", "0") or "0").strip().lower() in (
         "1",
@@ -378,6 +382,148 @@ def _patch_ple_offload_queue() -> bool:
     return True
 
 
+def _pp_gdn_spec_replay_qualified(
+    model_config: Any,
+    cache_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """True when a PP>=2 SM70 Qwen4 MTP run qualifies for native GDN spec replay.
+
+    1Cat-vLLM's ``sm70_mtp_verifier_qualified`` gates on ``pipeline_parallel_size == 1``,
+    disabling ``sm70_gdn_spec_replay`` under PP=2 and forcing ``num_speculative_blocks=K``
+    (37 fixed state blocks/req instead of 9, burning 70% of PP2-D's GPU KV pool at B=48).
+    V2's ``PPHandler.drain_ready_sampled_outputs`` + ``postprocess_sampled`` already
+    propagates ``num_sampled`` / ``replay_accepted_out`` from PP1 to PP0 before each
+    request's next step, so native SM70 GDN verify + replay is safe under PP>=2.
+    """
+    if any(
+        c is None
+        for c in (model_config, cache_config, speculative_config, parallel_config)
+    ):
+        return False
+    pp_size = int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1)
+    if pp_size < 2:
+        return False
+    if getattr(parallel_config, "enable_dbo", False):
+        return False
+    if int(getattr(parallel_config, "ubatch_size", 0) or 0) > 1:
+        return False
+    if getattr(model_config, "dtype", None) != torch.float16:
+        return False
+    if getattr(model_config, "enforce_eager", False):
+        return False
+
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    if not (
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+    ):
+        return False
+
+    text = getattr(model_config, "hf_text_config", None)
+    if not (
+        getattr(text, "hidden_size", None) in (2048, 2560)
+        and getattr(text, "num_attention_heads", None) in (16, 24)
+        and getattr(text, "num_key_value_heads", None) in (1, 2)
+        and getattr(text, "head_dim", None) == 256
+        and getattr(text, "linear_key_head_dim", None) == 128
+        and getattr(text, "linear_value_head_dim", None) == 128
+    ):
+        return False
+
+    if getattr(cache_config, "mamba_cache_mode", None) not in ("align", "none"):
+        return False
+    if getattr(cache_config, "mamba_ssm_cache_dtype", "auto") not in (
+        "auto",
+        "float32",
+    ):
+        return False
+
+    if getattr(speculative_config, "method", None) != "mtp":
+        return False
+    steps = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    if not (1 <= steps <= 7):
+        return False
+    state_toks_fn = getattr(speculative_config, "num_speculative_state_tokens", None)
+    state_toks = int(state_toks_fn()) if callable(state_toks_fn) else steps
+    if not (0 < state_toks < 8):
+        return False
+
+    try:
+        from vllm.platforms import current_platform
+
+        return bool(current_platform.is_device_capability(70))
+    except Exception:
+        return False
+
+
+def _patch_pp_gdn_spec_replay() -> bool:
+    """Enable ``sm70_gdn_verify`` + ``sm70_gdn_spec_replay`` on qualified PP>=2 SM70 Qwen4 runs."""
+    if not pp_gdn_spec_replay_enabled():
+        return False
+    try:
+        from vllm.config.kernel import KernelConfig
+    except Exception as exc:
+        log.debug("q4sfuse.pp_fastpath: KernelConfig unavailable (%s)", exc)
+        return False
+
+    if getattr(KernelConfig, "_q4s_pp_gdn_spec_replay_patched", False):
+        return True
+
+    orig_resolve_spec = getattr(KernelConfig, "resolve_speculative_defaults", None)
+    orig_resolve_gdn = getattr(KernelConfig, "resolve_gdn", None)
+    if orig_resolve_spec is None or orig_resolve_gdn is None:
+        return False
+
+    @functools.wraps(orig_resolve_spec)
+    def _wrapped_resolve_spec(self: Any, cfg: Any) -> None:
+        explicit_off = self.sm70_gdn_spec_replay is False
+        orig_resolve_spec(self, cfg)
+        if explicit_off or not pp_gdn_spec_replay_enabled():
+            return
+        if _pp_gdn_spec_replay_qualified(
+            getattr(cfg, "model_config", None),
+            getattr(cfg, "cache_config", None),
+            getattr(cfg, "speculative_config", None),
+            getattr(cfg, "parallel_config", None),
+        ):
+            self.sm70_gdn_verify = True
+            self.sm70_gdn_spec_replay = True
+            log.info(
+                "q4sfuse.pp_fastpath: enabled SM70 GDN spec-replay under PP>=2 "
+                "(sm70_gdn_verify=True, sm70_gdn_spec_replay=True; 0 speculative Mamba blocks/req)"
+            )
+
+    @functools.wraps(orig_resolve_gdn)
+    def _wrapped_resolve_gdn(
+        self: Any,
+        model_config: Any,
+        additional_config: Any,
+        speculative_config: Any = None,
+        parallel_config: Any = None,
+    ) -> None:
+        if pp_gdn_spec_replay_enabled() and self.sm70_gdn_spec_replay:
+            self.sm70_gdn_verify = True
+        orig_resolve_gdn(
+            self,
+            model_config,
+            additional_config,
+            speculative_config=speculative_config,
+            parallel_config=parallel_config,
+        )
+
+    KernelConfig.resolve_speculative_defaults = _wrapped_resolve_spec  # type: ignore[method-assign]
+    KernelConfig.resolve_gdn = _wrapped_resolve_gdn  # type: ignore[method-assign]
+    KernelConfig._q4s_pp_gdn_spec_replay_patched = True  # type: ignore[attr-defined]
+    return True
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED or not enabled():
@@ -386,6 +532,7 @@ def install() -> None:
 
     pad_ok = _patch_v2_runner_pp_pad()
     bcast_ok = _patch_pp_handler_fused_bcast()
+    gdn_replay_ok = _patch_pp_gdn_spec_replay()
     ple_q_ok = _patch_ple_offload_queue()
     blocking_ev_ok = _install_blocking_copy_event()
     pd_hook_ok = False
@@ -395,12 +542,14 @@ def install() -> None:
         pd_hook_ok = install_pd_decode_api_hook()
     except Exception:
         pass
-    if pad_ok or bcast_ok or pd_hook_ok or ple_q_ok or blocking_ev_ok:
+    if pad_ok or bcast_ok or gdn_replay_ok or pd_hook_ok or ple_q_ok or blocking_ev_ok:
         log.info(
             "q4sfuse.pp_fastpath: installed V2 PP fastpaths "
-            "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s, ple_q_guard=%s, blocking_ev=%s, pd_api_hook=%s)",
+            "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s, pp_gdn_spec_replay=%s, "
+            "ple_q_guard=%s, blocking_ev=%s, pd_api_hook=%s)",
             pad_ok,
             bcast_ok,
+            gdn_replay_ok,
             ple_q_ok,
             blocking_ev_ok,
             pd_hook_ok,

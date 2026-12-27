@@ -335,6 +335,13 @@ class HoneycombPDConnector(KVConnectorBase_V1, SupportsHMA):
     # Helpers
     # ------------------------------------------------------------------
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        """All HoneycombPDConnector transfers complete synchronously in wait_for_save / start_load_kv,
+        so polling is trivially supported (preserves OffloadingConnector async polling inside MultiConnector).
+        """
+        return True
+
     def _slot_dir(self, pd_id: str) -> Path:
         return self._shm_dir / pd_id
 

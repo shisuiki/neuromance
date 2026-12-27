@@ -407,3 +407,164 @@ def test_start_load_kv_exact_block_boundary_with_spec_blocks_cpu(pd_mod, tmp_pat
     assert np.array_equal(conn._gdn[0][0][4].view(torch.uint8).reshape(-1).numpy(), conv_bytes[1])
     assert np.array_equal(conn._gdn[0][1][4].view(torch.uint8).reshape(-1).numpy(), ssm_bytes[1])
     assert np.array_equal(conn._ple[1][4].view(torch.uint8).reshape(-1).numpy(), ple_bytes)
+
+
+def test_producer_multi_connector_after_cpu_offload_hit(pd_mod, tmp_path: Path):
+    """Inside MultiConnector([OffloadingConnector, HoneycombPDConnector]), OffloadingConnector
+    restores prefix blocks asynchronously before P computes the final delta; verify
+    HoneycombPDConnector exports ALL blocks 0..total_blks-1 + final state and advertises
+    supports_transfer_polling=True.
+    """
+    conn = object.__new__(pd_mod.HoneycombPDConnector)
+    conn._is_consumer = False
+    conn._is_producer = True
+    conn._shm_dir = tmp_path
+    conn._block_size = 2048
+    conn._qsa_gids = {0}
+    conn._include_mamba_snaps = True
+    conn._prod_reqs = {}
+    conn._pending_loads = []
+    conn._last_gc_t = 1e18
+
+    assert conn.supports_transfer_polling is True
+
+    # Step 0: OffloadingConnector hits 3 blocks (6144 tokens) async; MultiConnector calls
+    # HoneycombPDConnector.update_state_after_alloc(req, blocks, num_external_tokens=0).
+    req = types.SimpleNamespace(
+        request_id="req-offload-1",
+        num_prompt_tokens=7000,
+        kv_transfer_params={"do_remote_decode": True, "pd_id": "pd_offload_hit"},
+    )
+    blocks_step0 = types.SimpleNamespace(get_block_ids=lambda: ([10, 11, 12], [20, 21, 22]))
+    conn.update_state_after_alloc(req, blocks_step0, num_external_tokens=0)
+
+    # Step 0 schedule does NOT compute req yet (parked in WAITING_FOR_REMOTE_KVS).
+    meta0 = conn.build_connector_meta(
+        types.SimpleNamespace(
+            num_scheduled_tokens={},
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=None,
+        )
+    )
+    assert meta0.save_blocks == []
+    assert meta0.save_finals == []
+
+    # Step 1: Async CPU->GPU load finished; req scheduled with prev_comp=6144, n_sched=856
+    # and full block_ids including newly allocated tail block (13 / 23).
+    nr = types.SimpleNamespace(
+        req_id="req-offload-1",
+        num_computed_tokens=6144,
+        block_ids=([10, 11, 12, 13], [20, 21, 22, 23]),
+    )
+    meta1 = conn.build_connector_meta(
+        types.SimpleNamespace(
+            num_scheduled_tokens={"req-offload-1": 856},
+            scheduled_new_reqs=[nr],
+            scheduled_cached_reqs=None,
+        )
+    )
+    assert [t.logical_block_idx for t in meta1.save_blocks] == [0, 1, 2, 3]
+    assert [t.include_mamba_snap for t in meta1.save_blocks] == [True, True, True, False]
+    assert len(meta1.save_finals) == 1
+    assert meta1.save_finals[0].prompt_len == 7000
+    assert meta1.save_finals[0].num_blocks == 4
+    assert meta1.save_finals[0].last_phys_by_gid == {0: 13, 1: 23}
+
+
+def test_start_load_kv_no_spec_blocks_exact_boundary(pd_mod, tmp_path: Path):
+    """With PP>=2 SM70 GDN spec-replay enabled (num_speculative_blocks=0), Mamba groups
+    allocate [prefix_blk, run_blk] (no trailing spec blocks). Verify exact L % bs == 0
+    writes final GDN/PLE state into both prefix_blk and run_blk cleanly.
+    """
+    bs, sb, h_kv, target_tp = 64, 64, 2, 4
+    kv_per_head = (bs // sb) * 2 * sb * 148
+    ref_per_head = bs * pd_mod.REFINE_INT8_BYTES_PER_TOK
+    idx_comp_bytes = 16 * 128 * 2
+    conv_bpl = target_tp * 3 * 16 * 2
+    ssm_bpl = target_tp * 2 * 4 * 4 * 4
+    ple_b = 9 * 16 * 2
+
+    pd_id = "pd_nospec_boundary"
+    sdir = tmp_path / pd_id
+    sdir.mkdir(parents=True)
+    rng = np.random.default_rng(7)
+    conv_bytes = rng.integers(0, 256, size=(target_tp, conv_bpl // target_tp), dtype=np.uint8)
+    ssm_bytes = rng.integers(0, 256, size=(target_tp, ssm_bpl // target_tp), dtype=np.uint8)
+    ple_bytes = rng.integers(0, 256, size=(ple_b,), dtype=np.uint8)
+
+    with open(sdir / "blk_0000.bin", "wb") as f:
+        f.write(np.zeros((h_kv, kv_per_head), dtype=np.uint8).tobytes())
+        f.write(np.zeros((h_kv, ref_per_head), dtype=np.uint8).tobytes())
+        f.write(np.zeros((idx_comp_bytes,), dtype=np.uint8).tobytes())
+    with open(sdir / "state.bin", "wb") as f:
+        f.write(conv_bytes.tobytes())
+        f.write(ssm_bytes.tobytes())
+        f.write(ple_bytes.tobytes())
+
+    pd_mod._atomic_write_json(
+        sdir / "meta.json",
+        {
+            "version": 3,
+            "pd_id": pd_id,
+            "prompt_len": bs,
+            "num_blocks": 1,
+            "block_size": bs,
+            "sub_block_size": sb,
+            "compress_ratio": 4,
+            "total_kv_heads": h_kv,
+            "target_tp": target_tp,
+            "include_refine": True,
+            "include_mamba_snapshots": False,
+            "qsa_layers": [3],
+            "gdn_layers": [0],
+            "ple_layers": [1],
+            "idx_comp_bytes_per_block": idx_comp_bytes,
+            "gdn_conv_bytes_per_layer": conv_bpl,
+            "gdn_ssm_bytes_per_layer": ssm_bpl,
+            "ple_bytes": ple_b,
+            "raw_rem": 0,
+            "raw_width": 140,
+            "raw_bytes_per_layer": 0,
+        },
+    )
+
+    conn = object.__new__(pd_mod.HoneycombPDConnector)
+    conn._is_consumer = True
+    conn._is_producer = False
+    conn._shm_dir = tmp_path
+    conn._xfer_stream = None
+    conn._tp_size = target_tp
+    conn._tp_rank = 2
+    conn._layer_to_gid = {("qsa_kv", 3): 0, ("idx_comp", 3): 0, ("gdn", 0): 2, ("ple", 1): 3}
+    conn._qsa_kv = {3: torch.zeros((6, 2, sb, 1, 148), dtype=torch.uint8)}
+    conn._idx_comp = {3: torch.zeros((6, 16, 1, 128), dtype=torch.float16)}
+    conn._idx_raw = {}
+    conn._gdn = {
+        0: (
+            torch.zeros((6, 3, 16), dtype=torch.float16),
+            torch.zeros((6, 2, 4, 4), dtype=torch.float32),
+        )
+    }
+    conn._ple = {1: torch.zeros((6, 9, 16), dtype=torch.float16)}
+
+    # num_speculative_blocks=0: exactly 2 blocks [prefix_blk=1, run_blk=4] (no spec blocks!)
+    conn.bind_connector_metadata(
+        pd_mod.HoneycombPDMetadata(
+            load_reqs=[
+                pd_mod.LoadRequestTask(
+                    req_id="req-nospec-boundary",
+                    pd_id=pd_id,
+                    prompt_len=bs,
+                    start_block_idx=0,
+                    num_blocks=1,
+                    phys_blocks_by_gid={0: [2, 3], 2: [1, 4], 3: [1, 4]},
+                )
+            ]
+        )
+    )
+    conn.start_load_kv(forward_context=None)
+
+    for blk in (1, 4):
+        assert np.array_equal(conn._gdn[0][0][blk].view(torch.uint8).reshape(-1).numpy(), conv_bytes[2])
+        assert np.array_equal(conn._gdn[0][1][blk].view(torch.uint8).reshape(-1).numpy(), ssm_bytes[2])
+        assert np.array_equal(conn._ple[1][blk].view(torch.uint8).reshape(-1).numpy(), ple_bytes)

@@ -15,7 +15,7 @@ D_PORT="${D_PORT:-8021}"
 SHM_DIR="${HONEYCOMB_PD_SHM_DIR:-/dev/shm/honeycomb_pd}"
 
 mkdir -p "$LOG_DIR" "$SHM_DIR"
-rm -rf "${SHM_DIR:?}"/pd_*
+find "$SHM_DIR" -maxdepth 1 -name 'pd_*' -exec rm -rf {} +
 
 echo "[cluster] Starting SM89 Prefill Node P on :${P_PORT} (log: ${LOG_DIR}/p_sm89.log)..."
 PORT="$P_PORT" HONEYCOMB_PD_SHM_DIR="$SHM_DIR" \

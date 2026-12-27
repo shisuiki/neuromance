@@ -182,3 +182,120 @@ def test_fused_pphandler_broadcast_and_receive_roundtrip(
     assert torch.equal(slot.draft_tokens, drafts)
     assert slot.num_sampled.dtype == torch.int32 and torch.equal(slot.num_sampled, n_samp)
     assert slot.num_rejected.dtype == torch.int32 and torch.equal(slot.num_rejected, n_rej)
+
+
+def test_pp_gdn_spec_replay_patch_enables_only_qualified_pp2_sm70(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PP>=2 SM70 Qwen4 MTP activates sm70_gdn_verify + sm70_gdn_spec_replay,
+    respects explicit False opt-outs, and leaves PP=1 or non-SM70 untouched.
+    """
+    plat_mod = types.ModuleType("vllm.platforms")
+    plat_state = {"is_sm70": True}
+    plat_mod.current_platform = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_device_capability=lambda cap: plat_state["is_sm70"] and cap == 70
+    )
+
+    class _StubGdn:
+        def __init__(self):
+            self.resolved_native_verify: list[bool] = []
+
+        def resolve(self, *, additional_config=None, native_verify=False):
+            self.resolved_native_verify.append(bool(native_verify))
+
+    class _StubKernelConfig:
+        def __init__(self, spec_replay=None):
+            self.sm70_gdn_verify = False
+            self.sm70_gdn_spec_replay = spec_replay
+            self.gdn = _StubGdn()
+
+        def resolve_speculative_defaults(self, cfg):
+            # Emulate 1Cat-vLLM's PP==1 gate leaving sm70_gdn_spec_replay=False under PP>=2.
+            if self.sm70_gdn_spec_replay is None:
+                self.sm70_gdn_spec_replay = (
+                    getattr(cfg.parallel_config, "pipeline_parallel_size", 1) == 1
+                )
+
+        def resolve_gdn(
+            self, model_config, additional_config, speculative_config=None, parallel_config=None
+        ):
+            self.gdn.resolve(
+                additional_config=additional_config,
+                native_verify=self.sm70_gdn_verify,
+            )
+
+    cfg_pkg = types.ModuleType("vllm.config")
+    kernel_mod = types.ModuleType("vllm.config.kernel")
+    kernel_mod.KernelConfig = _StubKernelConfig  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", plat_mod)
+    monkeypatch.setitem(sys.modules, "vllm.config", cfg_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.config.kernel", kernel_mod)
+    monkeypatch.setenv("Q4S_PP_FASTPATH", "1")
+    monkeypatch.setenv("Q4S_PP_GDN_SPEC_REPLAY", "1")
+
+    assert pp_fastpath._patch_pp_gdn_spec_replay() is True
+
+    def _make_cfg(pp_size=2, k=7, mode="align", dtype=torch.float16, eager=False):
+        return types.SimpleNamespace(
+            model_config=types.SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"],
+                dtype=dtype,
+                enforce_eager=eager,
+                hf_text_config=types.SimpleNamespace(
+                    hidden_size=2560,
+                    num_attention_heads=16,
+                    num_key_value_heads=2,
+                    head_dim=256,
+                    linear_key_head_dim=128,
+                    linear_value_head_dim=128,
+                ),
+            ),
+            cache_config=types.SimpleNamespace(
+                mamba_cache_mode=mode,
+                mamba_ssm_cache_dtype="float32",
+            ),
+            speculative_config=types.SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=k,
+                num_speculative_state_tokens=lambda: k,
+            ),
+            parallel_config=types.SimpleNamespace(
+                pipeline_parallel_size=pp_size,
+                enable_dbo=False,
+                ubatch_size=0,
+            ),
+        )
+
+    # 1. Qualified PP=2 SM70 Qwen4 MTP(k=7) -> enabled + native_verify=True!
+    kc = _StubKernelConfig(spec_replay=None)
+    cfg_pp2 = _make_cfg(pp_size=2, k=7)
+    kc.resolve_speculative_defaults(cfg_pp2)
+    kc.resolve_gdn(cfg_pp2.model_config, None, cfg_pp2.speculative_config, cfg_pp2.parallel_config)
+    assert kc.sm70_gdn_spec_replay is True
+    assert kc.sm70_gdn_verify is True
+    assert kc.gdn.resolved_native_verify == [True]
+
+    # 2. Explicit sm70_gdn_spec_replay=False opt-out is honored.
+    kc_off = _StubKernelConfig(spec_replay=False)
+    kc_off.resolve_speculative_defaults(cfg_pp2)
+    kc_off.resolve_gdn(cfg_pp2.model_config, None, cfg_pp2.speculative_config, cfg_pp2.parallel_config)
+    assert kc_off.sm70_gdn_spec_replay is False
+    assert kc_off.sm70_gdn_verify is False
+    assert kc_off.gdn.resolved_native_verify == [False]
+
+    # 3. Non-SM70 GPU (e.g. SM89 4090) -> never enabled.
+    plat_state["is_sm70"] = False
+    kc_sm89 = _StubKernelConfig(spec_replay=None)
+    kc_sm89.resolve_speculative_defaults(cfg_pp2)
+    assert kc_sm89.sm70_gdn_spec_replay is False
+    assert kc_sm89.sm70_gdn_verify is False
+    plat_state["is_sm70"] = True
+
+    # 4. Env opt-out Q4S_PP_GDN_SPEC_REPLAY=0 -> leaves stock PP=2 behavior.
+    monkeypatch.setenv("Q4S_PP_GDN_SPEC_REPLAY", "0")
+    kc_env = _StubKernelConfig(spec_replay=None)
+    kc_env.resolve_speculative_defaults(cfg_pp2)
+    assert kc_env.sm70_gdn_spec_replay is False
+    assert kc_env.sm70_gdn_verify is False

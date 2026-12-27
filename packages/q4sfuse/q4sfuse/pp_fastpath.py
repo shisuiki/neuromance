@@ -20,9 +20,9 @@ Transfers cleanly to both monolithic PP2 and Disaggregated Prefill + PP2-Decode 
      fused `(num_reqs, packet_width + 2)` int64 broadcast backed by an 8-slot persistent GPU
      ring buffer (~70 KB VRAM total), cutting reverse-path NCCL collectives in half.
 
-Verified on 8x V100-SXM2-16GB (`PP0` on PCIe Gen3 x16 GPUs 4..7, `PP1` on x8 GPUs 0..3,
-`VLLM_PP_LAYER_PARTITION=23,17`, `DECODE_ONLY_NO_VIT=1`, `GPU_UTIL=0.92`, `MAX_BATCHED=2048`):
-3.43M unified GPU KV tokens (20.95x 160K ctx), 2,312.7 tok/s zero-prefill decode at B=32.
+Target deployment: homogenized symmetric 8x V100-SXM2-16GB (`4x PCIe 3.0 x8` per board,
+`CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`, `VLLM_PP_LAYER_PARTITION=20,20`, `DECODE_ONLY_NO_VIT=1`,
+`GPU_UTIL=0.92`, `MAX_BATCHED=2048`) paired with a disaggregated SM89 prefill GPU.
 """
 
 from __future__ import annotations

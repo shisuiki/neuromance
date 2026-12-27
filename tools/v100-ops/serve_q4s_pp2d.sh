@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
-# Verified Disaggregated Decode-Ready Contiguous PP2 x TP4 launcher for Qwen4-35B-A3B on 8x V100-SXM2-16GB.
+# Disaggregated Decode-Ready Contiguous PP2 x TP4 launcher for Qwen4-35B-A3B on 8x V100-SXM2-16GB.
 #
-# Key verified PP2-D optimizations (all transferable to Disagg P + PP2-D):
-#   1. PCIe Gen3 x16 board placement for PP0 (20.3 GiB Host-UVA PLE + 5 QSA refine):
-#      CUDA_VISIBLE_DEVICES=4,5,6,7,0,1,2,3 (GPUs 4..7 are Gen3 x16; GPUs 0..3 are Gen3 x8).
-#   2. Compute + VRAM balanced 23,17 split (5 QSA + 18 GDN on PP0 x16; 5 QSA + 12 GDN + lm_head + DFly2-KV on PP1 x8).
-#      Equalizes PP0/PP1 GPU decode step time (~11.0 vs ~11.1 ms at B=16) while preserving 5 QSA/stage.
+# Homogenized for symmetric PCIe 3.0 x8 backplane topology (both 4-GPU boards treated as 4x PCIe 3.0 x8;
+# zero asymmetric x16 board placement or x16-skewed layer splits):
+#   1. Natural symmetric board order: CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 (PP0=0..3, PP1=4..7).
+#   2. Symmetric 20,20 split (5 QSA + 15 GDN per stage) — balances compute & KV under symmetric x8/x8.
 #   3. VLLM_V41_PP_RANK0=1 + q4sfuse.pp_fastpath (V2 padded intermediate-tensor bridge + fused single-broadcast PPHandler).
 #      Keep RECV_EARLY=0, RECV_SIDE=0, SEND_DEFER=0 on 1Cat-vLLM 1.6.1 V2 runner.
 #   4. DECODE_ONLY_NO_VIT=1 + MAX_BATCHED=2048 + GPU_UTIL=0.92:
-#      Offloads Vision tower to Prefill node and reclaims 1.29 GiB/GPU of PP0 M=8192 prefill scratch,
-#      yielding 3,432,838 unified GPU KV tokens (20.95x 160K ctx) and 2,312.7 tok/s pure decode at B=32.
+#      Offloads Vision tower to the disaggregated SM89 Prefill GPU and reclaims PP0 M=8192 prefill scratch.
 set -euo pipefail
 
 VENV="${VENV:-/data/venvs/1cat_161}"
@@ -32,18 +30,17 @@ export CUDA_HOME=/usr/local/cuda-12.9
 export HF_HUB_OFFLINE=1
 export PYTHONHASHSEED="${PYTHONHASHSEED:-42}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-# PP0 (Host-UVA PLE + 18 GDN + 5 QSA) on PCIe Gen3 x16 board (GPUs 4..7);
-# PP1 (12 GDN + 5 QSA + lm_head + DFly2-KV v2) on Gen3 x8 board (GPUs 0..3).
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4,5,6,7,0,1,2,3}"
+# Homogenized symmetric 4x PCIe 3.0 x8 per board (PP0=GPUs 0..3, PP1=GPUs 4..7).
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export CUDA_DISABLE_PERF_BOOST=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_SPINLOOP_EXT=1
-export VLLM_V41_PIN_CORES="${VLLM_V41_PIN_CORES:-12,13,14,15,6,7,8,9}"
+export VLLM_V41_PIN_CORES="${VLLM_V41_PIN_CORES:-6,7,8,9,12,13,14,15}"
 export VLLM_V41_PIN_ENGINE="${VLLM_V41_PIN_ENGINE:-10}"
-export VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-23,17}"
+export VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-20,20}"
 export VLLM_V41_PP_MICRO="${VLLM_V41_PP_MICRO:-1}"
 export VLLM_V41_DECODE_PROTECT="${VLLM_V41_DECODE_PROTECT:-1}"
 export VLLM_V41_PP_RANK0="${VLLM_V41_PP_RANK0:-1}"

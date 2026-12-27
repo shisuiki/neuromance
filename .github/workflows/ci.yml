@@ -140,7 +140,7 @@ jobs:
       - name: Install CPU test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy aiohttp safetensors tomli transformers pydantic urllib3 regex
+          python -m pip install pytest numpy aiohttp safetensors tomli transformers pydantic urllib3 regex pillow
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Run CPU unit & trace regression suites

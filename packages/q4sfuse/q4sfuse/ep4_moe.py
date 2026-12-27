@@ -74,9 +74,7 @@ _DEVICE_FUSED_OK: dict[int, bool] = {}
 _FUSED_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _ROUTE_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 _PREFILL_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
-_SKINNY_TOPK_SCRATCH: dict[int, dict[str, Any]] = {}
 _PREFILL_HOT_DEPS: dict[str, Any] | None = None
-_LOGGED_SKINNY_RS_IPC = False
 
 _INSTALLED = False
 _CUSTOM_OP_REGISTERED = False
@@ -93,15 +91,6 @@ def is_ep4_enabled() -> bool:
 
 def is_ep4_moe_fused_enabled() -> bool:
     return (os.environ.get("Q4S_EP4_FUSED", "1") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def is_ep4_skinny_prefill_enabled() -> bool:
-    return (os.environ.get("Q4S_EP4_SKINNY_PREFILL", "1") or "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -1085,19 +1074,6 @@ def _get_prefill_hot_deps() -> dict[str, Any]:
     except Exception:
         pass
 
-    skinny_max_chunk = 2048
-    get_skinny_ws = None
-    try:
-        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
-            _SKINNY_PREFILL_MAX_CHUNK as _smc,
-            _get_skinny_prefill_ws as _gsw,
-        )
-
-        skinny_max_chunk = min(int(_smc), 2048)
-        get_skinny_ws = _gsw
-    except Exception:
-        pass
-
     cur_rt_res = None
     try:
         from vllm.runtime_resources import current_runtime_resources as _crr
@@ -1134,225 +1110,22 @@ def _get_prefill_hot_deps() -> dict[str, Any]:
         "hc_sp_active": hc_prefill_sequence_parallel_active,
         "wait_hc_ag": wait_hc_ag,
         "pop_pending_gl": pop_pending_gl,
-        "skinny_max_chunk": skinny_max_chunk,
-        "get_skinny_ws": get_skinny_ws,
         "cur_rt_res": cur_rt_res,
         "skip_padding": skip_padding,
         "get_fc": get_fc,
         "is_fc_avail": is_fc_avail,
-        "skinny_enabled": is_ep4_skinny_prefill_enabled(),
-        "skinny_min_m": int(os.environ.get("Q4S_EP4_SKINNY_PREFILL_MIN_M", "448")),
-        "has_skinny_op": hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70") and get_skinny_ws is not None,
         "chunk_cap": _chunk_cap(),
     }
     return _PREFILL_HOT_DEPS
-
-
-def _get_skinny_topk_scratch(dev: torch.device, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Persistent per-device (tw, tids, tei, neg_one_i32) buffers to avoid 120 allocs/step."""
-    dev_idx = dev.index if dev.index is not None else 0
-    ws = _SKINNY_TOPK_SCRATCH.get(dev_idx)
-    if ws is None or ws["cap"] < rows:
-        cap = max(rows, 2048)
-        ws = {
-            "cap": cap,
-            "tw": torch.empty((cap, _Q4S_TOPK), dtype=torch.float32, device=dev),
-            "tids": torch.empty((cap, _Q4S_TOPK), dtype=torch.int32, device=dev),
-            "tei": torch.empty((cap, _Q4S_TOPK), dtype=torch.int32, device=dev),
-            "neg1": torch.tensor(-1, dtype=torch.int32, device=dev),
-        }
-        _SKINNY_TOPK_SCRATCH[dev_idx] = ws
-    return ws["tw"][:rows], ws["tids"][:rows], ws["tei"][:rows], ws["neg1"]
-
-
-def _run_ep4_skinny_prefill_block(
-    x: torch.Tensor,
-    block: Any,
-    *,
-    allow_rs_ipc: bool,
-    deps: dict[str, Any] | None = None,
-) -> tuple[torch.Tensor, bool] | None:
-    """Fast SM70 prefill EP4 MoE via v1.6.0 `skinny_moe_qpn_prefill_sm70` + direct-to-RS-IPC.
-
-    Reuses `Q4SEp4Sm70Experts`'s bit-identical QPN-prepacked local expert weights (`E_local=64`,
-    `I=512`), overlaps `shared_expert` with deferred HC AllGather, fuses `shared*sigmoid(gate) +
-    routed` in the W2 epilogue, and writes directly into `hc_prefill_peer`'s RS IPC buffer with
-    `scale_0125=True` when HC sequence-parallel prefill is active.
-    """
-    global _LOGGED_SKINNY_RS_IPC
-    d = _get_prefill_hot_deps() if deps is None else deps
-    rows = int(x.shape[0])
-    # Microbenchmarked crossover on Volta sm_70 (E_local=64, I=512):
-    #   M = 9..447:   q4s_ep4_prefill.cu (BM=8/16) is faster than skinny_EP4 (BM=64).
-    #   M >= 448:     skinny_moe_qpn_prefill_sm70 + fused shared + direct-to-RS-IPC wins up to 1.48x.
-    if (
-        not d["skinny_enabled"]
-        or rows < d["skinny_min_m"]
-        or x.dtype != torch.float16
-        or x.ndim != 2
-        or int(x.shape[1]) != _Q4S_H
-        or not d["has_skinny_op"]
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return None
-
-    ops = d["ops"]
-    chunk_max = d["skinny_max_chunk"]
-    get_skinny_ws = d["get_skinny_ws"]
-    wait_hc_ag = d["wait_hc_ag"]
-    pop_pending_gl = d["pop_pending_gl"]
-
-    x_c = x if x.is_contiguous() else x.contiguous()
-    dev = x_c.device
-    dev_idx = dev.index or 0
-
-    # 1. Run shared_expert FIRST without waiting for HC AG peers so v1.6.0's
-    #    `_fn_shared_expert_prefill` overlaps its local-row GEMM with NVLink AG and defers
-    #    the sigmoid gate multiply into skinny_moe_qpn_prefill_sm70's W2 epilogue.
-    sh: torch.Tensor | None = None
-    pending_gl: torch.Tensor | None = None
-    shared_mlp = block.shared_expert
-    if shared_mlp is not None:
-        prev_defer = bool(getattr(shared_mlp, "_fn_defer_gate_to_moe", False))
-        shared_mlp._fn_defer_gate_to_moe = True
-        try:
-            sh = shared_mlp(x_c)
-        finally:
-            shared_mlp._fn_defer_gate_to_moe = prev_defer
-        if isinstance(sh, torch.Tensor):
-            if not sh.is_contiguous():
-                sh = sh.contiguous()
-            if pop_pending_gl is not None:
-                down_w = getattr(getattr(shared_mlp, "down_proj", None), "weight", None)
-                if isinstance(down_w, torch.Tensor):
-                    pending_gl = pop_pending_gl(dev_idx, int(down_w.data_ptr()))
-                    if pending_gl is not None and not pending_gl.is_contiguous():
-                        pending_gl = pending_gl.contiguous()
-
-    # 2. Ensure HC AG peers are ready (instant no-op if shared_expert already waited), then
-    #    compute FP32 softmax + top-8 + renormalize + EP4 local ID mask (-1 for remote experts).
-    if wait_hc_ag is not None:
-        wait_hc_ag(x_c)
-
-    logits = F.linear(x_c, block.gate.weight)
-    tw, tids, tei, neg1 = _get_skinny_topk_scratch(dev, rows)
-    ops.topk_softmax(tw, tids, tei, logits, renormalize=True)
-
-    experts = block.experts
-    views = getattr(experts, "_q4s_skinny_views", None)
-    if views is None:
-        views = (
-            _as_u8(experts.w13_weight),
-            _as_u8(experts.w13_weight_scale),
-            experts.w13_weight_scale_2.contiguous(),
-            _as_u8(experts.w2_weight),
-            _as_u8(experts.w2_weight_scale),
-            experts.w2_weight_scale_2.contiguous(),
-            int(experts.num_experts),
-            int(experts.expert_lo),
-            int(experts.expert_hi),
-            bool(getattr(experts, "_hc_prefill_peer_consumer", False)),
-        )
-        experts._q4s_skinny_views = views
-    w1_u8, s1_u8, g1_t, w2_u8, s2_u8, g2_t, e_local, lo, hi, is_peer_consumer = views
-
-    tids_local = tids - lo
-    local_ids = torch.where((tids_local >= 0) & (tids_local < e_local), tids_local, neg1)
-
-    if d["skip_padding"] and d["is_fc_avail"] is not None and d["is_fc_avail"]():
-        is_padding = getattr(d["get_fc"](), "is_padding", None)
-        if is_padding is not None and int(is_padding.shape[0]) >= rows:
-            local_ids = torch.where(is_padding[:rows].unsqueeze(1), neg1, local_ids)
-
-    skinny_op = torch.ops._C.skinny_moe_qpn_prefill_sm70
-
-    def _run_chunks(dst: torch.Tensor, padded_end: int, scale_0125: bool) -> None:
-        for start in range(0, rows, chunk_max):
-            end = min(start + chunk_max, rows)
-            n_c = end - start
-            out_end = padded_end if end == rows else end
-            ws = get_skinny_ws(dev, n_c, n_c * _Q4S_TOPK, e_local, _Q4S_I, _Q4S_H)
-            ws_act = ws["act_flat"][: n_c * _Q4S_TOPK * _Q4S_I].view(n_c * _Q4S_TOPK, _Q4S_I)
-            skinny_op(
-                dst[start:out_end],
-                x_c[start:end],
-                local_ids[start:end],
-                tw[start:end],
-                w1_u8,
-                s1_u8,
-                g1_t,
-                w2_u8,
-                s2_u8,
-                g2_t,
-                ws["counts"],
-                ws["offsets"],
-                ws["cursors"],
-                ws["sorted_tok"],
-                ws["sorted_wt"],
-                ws["tile_exp"],
-                ws["tile_start"],
-                ws["tile_count"],
-                ws["num_tiles"],
-                ws_act,
-                ws["accum_f32"],
-                0,
-                sh[start:end] if sh is not None else None,
-                pending_gl[start:end] if pending_gl is not None else None,
-                bool(scale_0125),
-            )
-
-    # 3. Case A: TP4 HC sequence-parallel direct-to-RS-IPC zero-copy prestaging!
-    if allow_rs_ipc and rows >= 320 and is_peer_consumer and d["cur_rt_res"] is not None:
-        if d["hc_sp_active"]():
-            resources = d["cur_rt_res"]()
-            owner = resources.get("hc_prefill_peer") if resources is not None else None
-            if owner is not None and getattr(owner, "p2p_enabled", False):
-                padded_rows = ((rows + 3) // 4) * 4
-                ipc_view = owner.get_next_rs_view(padded_rows)
-                if ipc_view is not None:
-                    _run_chunks(ipc_view, padded_rows, scale_0125=True)
-                    out = ipc_view[:rows]
-                    owner.mark_rs_prestaged(
-                        int(out.data_ptr()),
-                        0,
-                        True,
-                        int(ipc_view.data_ptr()),
-                        False,
-                    )
-                    if not _LOGGED_SKINNY_RS_IPC:
-                        _LOGGED_SKINNY_RS_IPC = True
-                        log.info(
-                            "q4sfuse.ep4_moe: SM70 EP4 skinny prefill MoE direct-to-RS-IPC "
-                            "(E_local=64, I=512, fused shared*sigmoid(gate)+routed*0.125f) enabled."
-                        )
-                    return out, True
-
-    # 4. Case B: Standard prefill buffer with fused shared*sigmoid(gate)+routed in W2 epilogue.
-    out = torch.empty((rows, _Q4S_H), dtype=torch.float16, device=dev)
-    _run_chunks(out, rows, scale_0125=False)
-    return out, False
 
 
 def _q4s_ep4_moe_block_prefill_impl(
     x: torch.Tensor,
     block_key: str,
 ) -> torch.Tensor:
-    """Dynamo-opaque prefill/general EP4 MoE + shared_expert partial for v1.6.0 HCX/SP lanes."""
+    """Dynamo-opaque decode-verify / general EP4 MoE + shared_expert partial for HCX lanes."""
     d = _get_prefill_hot_deps()
     block = _EP4_BLOCKS[block_key]
-    fast = _run_ep4_skinny_prefill_block(x, block, allow_rs_ipc=True, deps=d)
-    if fast is not None:
-        out, prestaged = fast
-        rows = int(out.shape[0])
-        if (
-            prestaged
-            or 0 < rows <= d["hcx_batch_m"]
-            or d["hc_sp_active"]()
-            or d["can_defer_ll_ar"](rows)
-        ):
-            return out
-        return d["tp_all_reduce"](out)
-
     wait_hc_ag = d["wait_hc_ag"]
     if wait_hc_ag is not None:
         wait_hc_ag(x)

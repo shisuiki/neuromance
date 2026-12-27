@@ -1,20 +1,17 @@
-"""q27fuse - vLLM plugin for serving Qwen3.8-27B-NVFP4 on 4x Tesla V100-SXM2 (sm_70, 1Cat-vLLM v1.6.0).
+"""q27fuse - vLLM decode plugin for serving Qwen3.8-27B-NVFP4 on 4x Tesla V100-SXM2 (sm_70).
 
 Master switch:
-  Q27_FUSE unset or 0 -> plugin is inert; any non-zero value enables the serving stack:
+  Q27_FUSE unset or 0 -> plugin is inert; any non-zero value enables the V100 decode stack:
     - Decode & DFly2-KV verify: single-copy NVFP4 MLP (mlp_fp4.cu), single-pass QPN8 FP8 projections
       (fp8_lin.cu, fp8_gdn_in.cu), single-copy FP8 LM head (fp8_head.cu), split-KV verify attention
       (attn_mq.cu, attn_dec.cu), fused GDN decode/verify cores (gdn_core.cu, gdn_verify.cu, gdn_decode.cu),
       zero-KV DFly2-KV V2 drafter (dfly2_w4.cu W4-g32, tp4_dp.cu sentinel DirectPush, draft_screen.cu
       rotated 1-bit head, dfly2_ops.cu), step-tail fusions (tail_ops.cu), and batch-adaptive
       speculative length (Q27_SPEC_K).
-    - Exact prefill (default ON): unified CUDA-graph-safe TP4 all-reduce + Gemma norm (arn.cu, M = 65..4608,
-      Q27_ARN=1), cuBLAS algo 6 FP8 prefill GEMMs (pf_gemm.cu), and short/agentic W4/W8 GEMMs
-      (mlp_short.cu, fp8_short.cu; Q27_SPF=0 opts out).
+    - Prefill is offloaded to the disaggregated SM89 prefill node (all V100-only prefill kernels
+      deleted).
 
-Opt-in acceleration & KV compression modes (default OFF):
-  - Packed long prefill (Q27_PF_PK=1, optional Q27_PF_H32_PLANE=<dir> for 1-bit BF16 plane):
-      Online H_32 Walsh-Hadamard INT4-(1,256) packed NVFP4 MLP (pk_h32.cu) with zero-sync Freivalds guard.
+Opt-in KV compression modes (default OFF):
   - Opt-in TurboQuant K6V4 paged KV cache (Q27_K6V4=1, default Q27_K6V4_SINKS=64 Q27_K6V4_RECENT=256):
       336 B/tok (1.524x KV layout over FP8) with full H_256 randomized Hadamard rotation, 6-bit sphere
       Lloyd-Max K6 + 4-bit sphere Lloyd-Max V4, zero-SMEM warp-shuffle LUTs, and Exact-FP8 V side-pool
@@ -42,11 +39,9 @@ def register():
             log.warning("q27fuse: Q27_SPEC_K is set but Q27_FUSE is unset/0; ignored")
         return
     log.info(
-        "q27fuse: enabled (Q27_FUSE=%s, Q27_SPEC_K=%s, Q27_SPF=%s, Q27_PF_PK=%s, Q27_K8V4=%s, Q27_K6V4=%s, Q27_TS_QJL2=%s, Q27_DFLY2=%s)",
+        "q27fuse: enabled (Q27_FUSE=%s, Q27_SPEC_K=%s, Q27_K8V4=%s, Q27_K6V4=%s, Q27_TS_QJL2=%s, Q27_DFLY2=%s)",
         os.environ.get("Q27_FUSE"),
         os.environ.get("Q27_SPEC_K", ""),
-        os.environ.get("Q27_SPF", "1"),
-        os.environ.get("Q27_PF_PK", "0"),
         (os.environ.get("Q27_K8V4", "0") or "0").strip() not in ("", "0", "false", "False"),
         (os.environ.get("Q27_K6V4", "0") or "0").strip() not in ("", "0", "false", "False"),
         (os.environ.get("Q27_TS_QJL2", "0") or "0").strip() not in ("", "0", "false", "False"),
@@ -72,14 +67,6 @@ def register():
             gdnv.install_ckpt_fix()
         except (ImportError, AttributeError) as exc:
             log.info("q27fuse: skipped gdnv.install_ckpt_fix on this vLLM version (%s)", exc)
-
-    if (os.environ.get("Q27_SPF", "1") or "1").strip() != "0":
-        try:
-            from . import shortpf
-
-            shortpf.apply()
-        except (ImportError, AttributeError) as exc:
-            log.info("q27fuse: skipped 1Cat-only hook shortpf on this vLLM version (%s)", exc)
 
     if (os.environ.get("Q27_TS_QJL2", "0") or "0").strip() not in ("", "0", "false", "False"):
         from . import ts_qjl2

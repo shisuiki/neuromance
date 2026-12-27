@@ -11,7 +11,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .fp8_sm70 import f32_to_e4m3_u8
-from .norm import qr_clip_rel_tokens, rsqrt
+from .norm import _l2_clip, qr_clip_rel_tokens, rsqrt
 
 
 @triton.jit
@@ -1478,3 +1478,81 @@ def qr_clip_rel_only(
         num_warps=4,
         enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _qr_clip_kernel(
+    Q,
+    R,
+    QScale,
+    RScale,
+    Tau,
+    QOut,
+    ROut,
+    stride_q,
+    stride_r,
+    q_threshold,
+    r_threshold,
+    eps,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    D_REL: tl.constexpr,
+    HAS_TAU: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, BLOCK_H)[:, None]
+    h_mask = heads < H
+    q_cols = tl.arange(0, D)[None, :]
+    r_cols = tl.arange(0, D_REL)[None, :]
+    tau = tl.load(Tau + t) if HAS_TAU else 1.0
+    q = _l2_clip(
+        Q + t * stride_q, QScale, heads, q_cols, h_mask, q_threshold, eps, tau, HAS_TAU
+    )
+    tl.store(QOut + t * H * D + heads * D + q_cols, q, h_mask)
+    r = _l2_clip(
+        R + t * stride_r, RScale, heads, r_cols, h_mask, r_threshold, eps, tau, HAS_TAU
+    )
+    tl.store(ROut + t * H * D_REL + heads * D_REL + r_cols, r, h_mask)
+
+
+def clip_qr(
+    q: torch.Tensor,
+    r: torch.Tensor,
+    q_scale: torch.Tensor,
+    r_scale: torch.Tensor,
+    tau: torch.Tensor | None,
+    *,
+    clip_threshold: float,
+    rel_threshold: float,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """L2-clip `q * q_scale` `(T, H, D)` and `r * r_scale` `(T, H, d_rel)` into contiguous outputs."""
+    num_tokens, num_heads, head_dim = q.shape
+    d_rel = r.shape[-1]
+    q_out = torch.empty((num_tokens, num_heads, head_dim), dtype=q.dtype, device=q.device)
+    r_out = torch.empty((num_tokens, num_heads, d_rel), dtype=r.dtype, device=r.device)
+    if num_tokens:
+        has_tau = tau is not None
+        tau_arg = tau if has_tau else q_scale
+        _qr_clip_kernel[(num_tokens,)](
+            q,
+            r,
+            q_scale,
+            r_scale,
+            tau_arg,
+            q_out,
+            r_out,
+            q.stride(0),
+            r.stride(0),
+            clip_threshold,
+            rel_threshold,
+            eps,
+            H=num_heads,
+            D=head_dim,
+            D_REL=d_rel,
+            HAS_TAU=has_tau,
+            BLOCK_H=triton.next_power_of_2(num_heads),
+            num_warps=4,
+        )
+    return q_out, r_out

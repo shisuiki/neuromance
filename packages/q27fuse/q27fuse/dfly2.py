@@ -236,16 +236,8 @@ class NVFP4MLP(nn.Module):
 
     def forward(self, x: torch.Tensor, ws: torch.Tensor,
                 mid_buf: torch.Tensor | None = None, out_buf: torch.Tensor | None = None) -> torch.Tensor:
-        from . import ops, shortpf
-        m = int(x.shape[0])
-        if (m >= 169 and m <= 448 and shortpf.SPF_MLP and mid_buf is not None and out_buf is not None
-                and (x.data_ptr() & 15) == 0 and (self.wgu.data_ptr() & 15) == 0 and (self.wd.data_ptr() & 15) == 0):
-            gu_cfg, dn_cfg = shortpf._pick(shortpf.MLP_CFG, m)
-            mid = mid_buf[:m]
-            out = out_buf[:m]
-            shortpf.mlp_short_ext().mlp_short_into(x, self.wgu, self.wd, self.epi_gu, self.epi_d,
-                                                   self.ir, mid, out, gu_cfg, dn_cfg)
-            return out
+        del mid_buf, out_buf
+        from . import ops
         return ops.mlp_ext().mlp(x, self.wgu, self.wd, self.epi_gu, self.epi_d, self.ir, ws)
 
     def forward_dp(self, x: torch.Tensor) -> None:
@@ -799,13 +791,8 @@ class Q27DFly2Speculator(_SpeculatorBase):
     def _ensure_kv_ready(self) -> None:
         if self._kv_ready:
             return
-        from . import attnv, k8v4, shortpf
+        from . import attnv, k8v4
         attnv.workspace(self.device, 1)
-        dev_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
-        if shortpf.SPF_FP8 and self.max_num_reqs * BLK >= 100:
-            shortpf.fp8_short_ext().init(dev_idx)
-        if shortpf.SPF_MLP and self.max_num_reqs * BLK >= 169:
-            shortpf.mlp_short_ext().init(dev_idx)
         if any(getattr(m, "_k8v4_active", False) for m in self.target_attn_mods):
             from vllm.v1.attention.backends.flash_v100 import kv_layout as _kv_layout
             k8v4._ensure_workspace(self.device, 1)

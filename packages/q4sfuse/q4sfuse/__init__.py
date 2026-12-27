@@ -57,8 +57,18 @@ def register() -> None:
         return
     _REGISTERED = True
 
+    from . import sm89_prefill
+
+    if sm89_prefill.is_sm89_platform():
+        sm89_prefill.install()
+        log.info(
+            "q4sfuse: registered SM89 disaggregated prefill stack (mode=%s, moe=%s)",
+            sm89_prefill.sm89_mode(),
+            sm89_prefill.sm89_moe_mode(),
+        )
+        return
+
     from . import (
-        breakable_cg,
         dfly2,
         ep4_moe,
         ep4_moe_gguf,
@@ -69,7 +79,6 @@ def register() -> None:
         pp_fastpath,
         profile,
         qsa_nvfp4,
-        sched_queue,
         spec_k,
     )
 
@@ -82,9 +91,7 @@ def register() -> None:
     ple_bf16.install()
     dfly2.install()
     spec_k.install()
-    sched_queue.install()
     pp_fastpath.install()
-    breakable_cg.install()
     profile.install()
 
     # Optional online FP8 dense override (default OFF on v1.6.0, which already runs native
@@ -95,8 +102,8 @@ def register() -> None:
         fp8_dense.install()
 
     log.info(
-        "q4sfuse: registered Qwen4-35B-A3B v1.6.0 stack (EP4 NVFP4=%s / EP4 GGUF=%s MoE + "
-        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s, sched_queue=%s, pp_fastpath=%s, breakable_cg=%s, blocking_ev=%s)",
+        "q4sfuse: registered Qwen4-35B-A3B V100 decode stack (EP4 NVFP4=%s / EP4 GGUF=%s MoE + "
+        "Q8_0 GGUF dense=%s, QSA NVFP4 KV=%s, HC-LL-chunk64=%s, PLE UVA=%s[nvfp4=%s,gguf=%s], Zero-KV DFly2-KV=%s, pp_fastpath=%s, blocking_ev=%s)",
         ep4_moe.is_ep4_enabled(),
         ep4_moe_gguf.is_ep4_gguf_enabled(),
         gguf_dense.gguf_dense_enabled(),
@@ -106,8 +113,6 @@ def register() -> None:
         ple_bf16.active_label(is_gguf=False),
         ple_bf16.active_label(is_gguf=True),
         dfly2.enabled(),
-        sched_queue.enabled(),
         pp_fastpath.enabled(),
-        breakable_cg.breakable_cg_enabled(),
-        breakable_cg.blocking_copy_event_enabled(),
+        pp_fastpath.blocking_copy_event_enabled(),
     )

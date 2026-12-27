@@ -25,8 +25,6 @@ from inkling_v100.ops import (
     attn_rel_dec_cuda,
     attn_rel_k6v4_cuda,
     attn_rel_k8v4_cuda,
-    attn_rel_pf_cuda,
-    attn_rel_pf_wmma_cuda,
     attn_rel_ts_qjl2_cuda,
     dfly2_ops_cuda,
     dfly2_screen_cuda,
@@ -36,7 +34,6 @@ from inkling_v100.ops import (
     fp8_dense_cuda,
     loop_blend_cuda,
     mxfp8_moe_cuda,
-    nvfp4_prefill_cuda,
     tp4_dp_cuda,
 )
 
@@ -45,9 +42,6 @@ print("package:", inkling_v100.__file__, flush=True)
 exts = [
     ("fp8_dense", fp8_dense_cuda.load_fp8_dense_ext),
     ("ep4_moe_fused", ep4_moe_fused_cuda.load_ep4_moe_fused_ext),
-    ("nvfp4_prefill_moe", nvfp4_prefill_cuda.load_nvfp4_prefill_ext),
-    ("attn_rel_pf_wmma", attn_rel_pf_wmma_cuda.load_attn_rel_pf_wmma_ext),
-    ("attn_rel_pf", attn_rel_pf_cuda.load_attn_rel_pf_ext),
     ("attn_rel_dec2", attn_rel_dec2_cuda.load_attn_rel_dec2_ext),
     ("attn_rel_dec", attn_rel_dec_cuda.load_attn_rel_dec_ext),
     ("attn_rel_k8v4", attn_rel_k8v4_cuda.load_attn_rel_k8v4_ext),

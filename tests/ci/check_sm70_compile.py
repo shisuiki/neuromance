@@ -44,9 +44,13 @@ STRICT_ZERO_SPILL_FILES = {
     "q4s_ep4_route.cu",
     "q4s_ep4_moe_fused.cu",
     "q4s_ep4_gguf_fused.cu",
-    "q4s_ep8_p2p.cu",
     "q4s_fp8_dense.cu",
     "q4s_q8_0_dense.cu",
+}
+
+# SM89-only prefill kernels compiled for sm_89 (excluded from sm_70 Volta compile sweep).
+SM89_ONLY_FILES = {
+    "q4s_sm89_gguf.cu",
 }
 
 
@@ -240,6 +244,8 @@ def main() -> None:
                 if torch_flags is None:
                     torch_flags, torch_std = _torch_include_flags()
                 for cu in sorted(pkg_map[s].glob("*.cu")):
+                    if cu.name in SM89_ONLY_FILES:
+                        continue
                     cu_jobs.append((cu, torch_flags, torch_std))
 
         print(f"Compiling {len(cu_jobs)} Volta sm_70 .cu file(s) with jobs={args.jobs} ({torch_std})...")

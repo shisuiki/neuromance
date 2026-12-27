@@ -96,11 +96,6 @@ def apply():
         smallrows.apply()
     except (ImportError, AttributeError) as exc:
         log.info("q27fuse.patch: skipped 1Cat-only smallrows (%s)", exc)
-    try:
-        from . import pf2            # [prefill2] prefill paths above the graph range (pf2.py; opt-out knobs Q27_PF_*)
-        pf2.apply()                  # [prefill2]
-    except (ImportError, AttributeError) as exc:
-        log.info("q27fuse.patch: skipped 1Cat-only pf2 (%s)", exc)
     def _patch_decoder_layer(L):
         if getattr(L, "_q27_patched", False):
             return
@@ -133,17 +128,12 @@ def apply():
                     self._q27_attn_has_output = "output" in inspect.signature(self.self_attn.forward).parameters
                 if self.layer_idx != cfg.num_hidden_layers - 1:
                     self.mlp.down_proj.reduce_results = False
-                else:   # [prefill3] the model's final norm reads the WHOLE residual after this layer's post-attention boundary,
-                    from . import pf2   # so pf2's prefill boundary must not leave it row-sharded there (target-only route)
-                    pf2.FULL_RESIDUAL.append(self.post_attention_layernorm)
             from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 \
                 import CompressedTensorsW4A4Fp4
             self._q27_mlp = False
             if isinstance(getattr(self.mlp.gate_up_proj, "scheme", None), CompressedTensorsW4A4Fp4) and isinstance(
                     getattr(self.mlp.down_proj, "scheme", None), CompressedTensorsW4A4Fp4):
                 ops._MLPS[self.layer_idx] = self.mlp
-                from . import pf3                                        # [prefill3] Job 5: the norm feeding this MLP
-                pf3.POSTNORMS[self.layer_idx] = self.post_attention_layernorm
                 # with 1Cat's own layer forward (MTP's verifier route) or vLLM 0.35's nvidia forward,
                 # the sole-copy weights are reached through Qwen2MoeMLP/Qwen3MoeMLP.forward (apply_mlp)
                 self.mlp._q27_idx = self.layer_idx

@@ -436,8 +436,8 @@ def test_m7_m8_full_exercised_parity_ports_ast_and_contracts() -> None:
         PKGS_ROOT / "q27fuse/q27fuse/patch.py",
         PKGS_ROOT / "q27fuse/q27fuse/smallrows.py",
         PKGS_ROOT / "q27fuse/q27fuse/tail.py",
-        PKGS_ROOT / "q4sfuse/q4sfuse/breakable_cg.py",
         PKGS_ROOT / "q4sfuse/q4sfuse/ep4_moe.py",
+        PKGS_ROOT / "q4sfuse/q4sfuse/pp_fastpath.py",
         PKGS_ROOT / "q4sfuse/q4sfuse/spec_k.py",
     ]
     for p in new_and_updated:
@@ -502,7 +502,7 @@ def test_m7_m8_full_exercised_parity_ports_ast_and_contracts() -> None:
     qpn_src = (ENGINE_ROOT / "vllm/platforms/sm70_qpn.py").read_text(encoding="utf-8")
     assert "sm70_fp8_qpn8" in qpn_src and "weight_scale_inv" in qpn_src
 
-    # 5. Volta capability guards (vf 0.1.7 spoofed-capability safe) + breakable_cg TLS bridge
+    # 5. Volta capability guards (vf 0.1.7 spoofed-capability safe)
     for p in (
         ENGINE_ROOT / "vllm/model_executor/layers/fused_moe/sm70/mtp_projection.py",
         PKGS_ROOT / "q27fuse/q27fuse/tail.py",
@@ -511,9 +511,6 @@ def test_m7_m8_full_exercised_parity_ports_ast_and_contracts() -> None:
         txt = p.read_text(encoding="utf-8")
         assert "is_volta_device" in txt or "is_volta_gpu" in txt
 
-    bcg_src = (PKGS_ROOT / "q4sfuse/q4sfuse/breakable_cg.py").read_text(encoding="utf-8")
-    assert "BreakableCUDAGraphCapture" in bcg_src
-    assert "_tls.active" in bcg_src
     ep4_src = (PKGS_ROOT / "q4sfuse/q4sfuse/ep4_moe.py").read_text(encoding="utf-8")
     assert '"Q4S_EP4_PREALLOC_TOKENS", "1024"' in ep4_src
     ds_src = (PKGS_ROOT / "q27fuse/q27fuse/draftscreen.py").read_text(encoding="utf-8")

@@ -47,11 +47,6 @@ from .ops.mxfp8_moe_cuda import (
     mxfp8_qpn8_prepack,
     run_mxfp8_experts_cuda,
 )
-from .ops.nvfp4_prefill_cuda import (
-    load_nvfp4_prefill_ext,
-    preallocate_nvfp4_prefill_scratch,
-    run_nvfp4_experts_prefill_cuda,
-)
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
 
@@ -128,9 +123,6 @@ class Inkling2Sm70Experts(nn.Module):
         self._use_cuda_mxfp8: bool = (
             not self.nvfp4 and os.environ.get("INKLING_USE_CUDA_MXFP8", "1") != "0"
         )
-        self._use_cuda_nvfp4_pf: bool = (
-            self.nvfp4 and os.environ.get("INKLING_USE_CUDA_NVFP4_PF", "1") != "0"
-        )
         self._use_ep4_moe_fused: bool = (
             self.nvfp4
             and is_ep4_moe_fused_enabled()
@@ -181,15 +173,6 @@ class Inkling2Sm70Experts(nn.Module):
         if os.environ.get("INKLING_USE_CUDA_ROUTE", "1") != "0":
             load_ep4_route_ext()
             preallocate_ep4_route_scratch(self.w13_weight.device)
-        if self._use_cuda_nvfp4_pf:
-            load_nvfp4_prefill_ext()
-            preallocate_nvfp4_prefill_scratch(
-                self.w13_weight.device,
-                h=self.hidden_size,
-                inter=self.intermediate_size,
-                e_local=self.num_experts,
-                topk=self.topk,
-            )
         if self._use_ep4_moe_fused:
             load_ep4_moe_fused_ext()
             preallocate_ep4_moe_fused_scratch(self.w13_weight.device)
@@ -254,44 +237,6 @@ class Inkling2Sm70Experts(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.nvfp4:
             assert self._g13_t is not None and self._g2_t is not None
-            if self._use_cuda_nvfp4_pf:
-                if return_unreduced_pair:
-                    down = run_nvfp4_experts_prefill_cuda(
-                        x,
-                        self.w13_weight.data,
-                        self.w13_weight_scale.data.view(torch.uint8),
-                        self._g13_t,
-                        self.w2_weight.data,
-                        self.w2_weight_scale.data.view(torch.uint8),
-                        self._g2_t,
-                        ids,
-                        weights,
-                        src2dst,
-                        self.gate_cap,
-                        self.up_cap,
-                        precomputed_route=precomputed_route,
-                        combine=False,
-                    )
-                    return down, src2dst
-                out = run_nvfp4_experts_prefill_cuda(
-                    x,
-                    self.w13_weight.data,
-                    self.w13_weight_scale.data.view(torch.uint8),
-                    self._g13_t,
-                    self.w2_weight.data,
-                    self.w2_weight_scale.data.view(torch.uint8),
-                    self._g2_t,
-                    ids,
-                    weights,
-                    src2dst,
-                    self.gate_cap,
-                    self.up_cap,
-                    precomputed_route=precomputed_route,
-                    combine=True,
-                )
-                if not reduce or self.ep_size == 1:
-                    return out
-                return tensor_model_parallel_all_reduce(out)
             down = run_nvfp4_experts_sm70(
                 x,
                 self.w13_weight.data,

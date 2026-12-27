@@ -27,6 +27,7 @@ Target deployment: homogenized symmetric 8x V100-SXM2-16GB (`4x PCIe 3.0 x8` per
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import Any
@@ -58,6 +59,54 @@ def enabled() -> bool:
 
 def fused_bcast_enabled() -> bool:
     return enabled() and _env_bool("Q4S_PP_FUSE_BCAST", True)
+
+
+def blocking_copy_event_enabled() -> bool:
+    return (os.environ.get("Q4S_BLOCKING_COPY_EVENT", "0") or "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _install_blocking_copy_event() -> bool:
+    """Optional blocking=True (cudaEventBlockingSync) on AsyncOutput.copy_event."""
+    if not blocking_copy_event_enabled():
+        return False
+    try:
+        from vllm.v1.worker.gpu import async_utils as _au
+    except Exception as exc:
+        log.debug("q4sfuse.pp_fastpath: async_utils unavailable (%s)", exc)
+        return False
+
+    patched_any = False
+    for cls_name in ("AsyncOutput", "AsyncPoolingOutput"):
+        cls = getattr(_au, cls_name, None)
+        if cls is None or getattr(cls, "_q4s_blocking_event_patched", False):
+            continue
+        orig_init = cls.__init__
+
+        @functools.wraps(orig_init)
+        def _wrapped_init(self: Any, *args: Any, _orig=orig_init, **kwargs: Any) -> None:
+            _orig(self, *args, **kwargs)
+            copy_stream = getattr(self, "copy_stream", None)
+            if copy_stream is None and len(args) >= 5:
+                copy_stream = args[4]
+            if copy_stream is not None and torch.cuda.is_available():
+                ev = torch.cuda.Event(blocking=True)
+                ev.record(copy_stream)
+                self.copy_event = ev
+
+        cls.__init__ = _wrapped_init  # type: ignore[method-assign]
+        cls._q4s_blocking_event_patched = True  # type: ignore[attr-defined]
+        patched_any = True
+
+    if patched_any:
+        log.info(
+            "q4sfuse.pp_fastpath: enabled blocking=True (cudaEventBlockingSync) on AsyncOutput.copy_event"
+        )
+    return patched_any
 
 
 def _pad_tail_end(m: int, max_rows: int) -> int:
@@ -305,6 +354,30 @@ def _patch_pp_handler_fused_bcast() -> bool:
     return True
 
 
+def _patch_ple_offload_queue() -> bool:
+    """Prevent transient `queue.Full` in PleOffloadConnector under PP2 rapid warmup/micro-batches."""
+    try:
+        from vllm.v1.ple_offload import connector as _ple_conn
+    except Exception:
+        return False
+    cls = getattr(_ple_conn, "PleOffloadConnector", None)
+    if cls is None or getattr(cls, "_q4s_ple_q_patched", False):
+        return cls is not None
+    orig_init = cls.__init__
+
+    def _wrapped_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        import queue as _q
+
+        rq = getattr(self, "_request_queue", None)
+        if isinstance(rq, _q.Queue) and rq.maxsize > 0 and rq.maxsize < 8:
+            rq.maxsize = 8
+
+    cls.__init__ = _wrapped_init  # type: ignore[method-assign]
+    cls._q4s_ple_q_patched = True  # type: ignore[attr-defined]
+    return True
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED or not enabled():
@@ -313,10 +386,22 @@ def install() -> None:
 
     pad_ok = _patch_v2_runner_pp_pad()
     bcast_ok = _patch_pp_handler_fused_bcast()
-    if pad_ok or bcast_ok:
+    ple_q_ok = _patch_ple_offload_queue()
+    blocking_ev_ok = _install_blocking_copy_event()
+    pd_hook_ok = False
+    try:
+        from neuromance_kv.pd_api_hook import install_pd_decode_api_hook
+
+        pd_hook_ok = install_pd_decode_api_hook()
+    except Exception:
+        pass
+    if pad_ok or bcast_ok or pd_hook_ok or ple_q_ok or blocking_ev_ok:
         log.info(
             "q4sfuse.pp_fastpath: installed V2 PP fastpaths "
-            "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s)",
+            "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s, ple_q_guard=%s, blocking_ev=%s, pd_api_hook=%s)",
             pad_ok,
             bcast_ok,
+            ple_q_ok,
+            blocking_ev_ok,
+            pd_hook_ok,
         )

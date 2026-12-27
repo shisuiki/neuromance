@@ -32,7 +32,6 @@ import logging
 import os
 from typing import Any
 
-import numpy as np
 import torch
 
 try:
@@ -66,51 +65,9 @@ def pp_gdn_spec_replay_enabled() -> bool:
 
 
 def blocking_copy_event_enabled() -> bool:
-    return (os.environ.get("Q4S_BLOCKING_COPY_EVENT", "0") or "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    from . import breakable_cg
 
-
-def _install_blocking_copy_event() -> bool:
-    """Optional blocking=True (cudaEventBlockingSync) on AsyncOutput.copy_event."""
-    if not blocking_copy_event_enabled():
-        return False
-    try:
-        from vllm.v1.worker.gpu import async_utils as _au
-    except Exception as exc:
-        log.debug("q4sfuse.pp_fastpath: async_utils unavailable (%s)", exc)
-        return False
-
-    patched_any = False
-    for cls_name in ("AsyncOutput", "AsyncPoolingOutput"):
-        cls = getattr(_au, cls_name, None)
-        if cls is None or getattr(cls, "_q4s_blocking_event_patched", False):
-            continue
-        orig_init = cls.__init__
-
-        @functools.wraps(orig_init)
-        def _wrapped_init(self: Any, *args: Any, _orig=orig_init, **kwargs: Any) -> None:
-            _orig(self, *args, **kwargs)
-            copy_stream = getattr(self, "copy_stream", None)
-            if copy_stream is None and len(args) >= 5:
-                copy_stream = args[4]
-            if copy_stream is not None and torch.cuda.is_available():
-                ev = torch.cuda.Event(blocking=True)
-                ev.record(copy_stream)
-                self.copy_event = ev
-
-        cls.__init__ = _wrapped_init  # type: ignore[method-assign]
-        cls._q4s_blocking_event_patched = True  # type: ignore[attr-defined]
-        patched_any = True
-
-    if patched_any:
-        log.info(
-            "q4sfuse.pp_fastpath: enabled blocking=True (cudaEventBlockingSync) on AsyncOutput.copy_event"
-        )
-    return patched_any
+    return breakable_cg.blocking_copy_event_enabled()
 
 
 def _pad_tail_end(m: int, max_rows: int) -> int:
@@ -534,7 +491,6 @@ def install() -> None:
     bcast_ok = _patch_pp_handler_fused_bcast()
     gdn_replay_ok = _patch_pp_gdn_spec_replay()
     ple_q_ok = _patch_ple_offload_queue()
-    blocking_ev_ok = _install_blocking_copy_event()
     pd_hook_ok = False
     try:
         from neuromance_kv.pd_api_hook import install_pd_decode_api_hook
@@ -542,15 +498,14 @@ def install() -> None:
         pd_hook_ok = install_pd_decode_api_hook()
     except Exception:
         pass
-    if pad_ok or bcast_ok or gdn_replay_ok or pd_hook_ok or ple_q_ok or blocking_ev_ok:
+    if pad_ok or bcast_ok or gdn_replay_ok or pd_hook_ok or ple_q_ok:
         log.info(
             "q4sfuse.pp_fastpath: installed V2 PP fastpaths "
             "(v2_rank0_pad_bridge=%s, fused_pphandler_bcast=%s, pp_gdn_spec_replay=%s, "
-            "ple_q_guard=%s, blocking_ev=%s, pd_api_hook=%s)",
+            "ple_q_guard=%s, pd_api_hook=%s)",
             pad_ok,
             bcast_ok,
             gdn_replay_ok,
             ple_q_ok,
-            blocking_ev_ok,
             pd_hook_ok,
         )

@@ -77,6 +77,10 @@ export Q4S_SPEC_K="${Q4S_SPEC_K-7@1,5@2,3@6,2@17,1@33}"
 export Q4S_PP_FASTPATH="${Q4S_PP_FASTPATH-1}"
 export Q4S_PP_FUSE_BCAST="${Q4S_PP_FUSE_BCAST-1}"
 export Q4S_PP_GDN_SPEC_REPLAY="${Q4S_PP_GDN_SPEC_REPLAY-1}"
+if [[ "${PD_DISAGG}" == "1" ]]; then
+  # Pure decode pool receives prefilled KV from P; skip prefill breakable-CG capture to save VRAM.
+  export Q4S_BREAKABLE_CG="${Q4S_BREAKABLE_CG:-0}"
+fi
 export Q4S_SPARSE_TARGET="${Q4S_SPARSE_TARGET-1}"
 export Q4S_REFINE="${Q4S_REFINE:-kv}"
 export Q4S_HOST_KV="${Q4S_HOST_KV:-int8}"

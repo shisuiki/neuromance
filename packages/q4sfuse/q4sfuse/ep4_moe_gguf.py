@@ -88,6 +88,7 @@ _REPACK_STAGE: dict[int, torch.Tensor] = {}
 _EP4_GGUF_EXPERTS: dict[str, Q4SEp4GgufExperts] = {}
 _EP4_GGUF_BLOCKS: dict[str, Any] = {}
 _GGUF_PREFILL_HOT_DEPS: dict[str, Any] | None = None
+_LOGGED_GGUF_RS_IPC = False
 
 _INSTALLED = False
 _CUSTOM_OP_REGISTERED = False
@@ -1326,7 +1327,8 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
     x: torch.Tensor,
     block_key: str,
 ) -> torch.Tensor:
-    """Dynamo-opaque decode-verify / general EP4 GGUF MoE + shared_expert partial."""
+    """Dynamo-opaque prefill/general EP4 GGUF MoE + shared_expert partial (with HC RS-IPC)."""
+    global _LOGGED_GGUF_RS_IPC
     d = _get_gguf_prefill_hot_deps()
 
     block = _EP4_GGUF_BLOCKS[block_key]
@@ -1406,7 +1408,38 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(
                 out=dst[t0:out_end],
             )
 
-    # 2. Standard decode-verify / fallback path with fused combine (+ shared_out).
+    # 2. Zero-copy direct-to-RS-IPC prestaging when HC sequence-parallel prefill is active!
+    if (
+        rows >= 320
+        and not torch.cuda.is_current_stream_capturing()
+        and getattr(experts, "_hc_prefill_peer_consumer", False)
+        and d["cur_rt_res"] is not None
+    ):
+        if d["hc_sp_active"]():
+            resources = d["cur_rt_res"]()
+            owner = resources.get("hc_prefill_peer") if resources is not None else None
+            if owner is not None and getattr(owner, "p2p_enabled", False):
+                padded_rows = ((rows + 3) // 4) * 4
+                ipc_view = owner.get_next_rs_view(padded_rows)
+                if ipc_view is not None:
+                    _run_prefill_chunks(ipc_view, padded_rows, scale_0125=True)
+                    out = ipc_view[:rows]
+                    owner.mark_rs_prestaged(
+                        int(out.data_ptr()),
+                        0,
+                        True,
+                        int(ipc_view.data_ptr()),
+                        False,
+                    )
+                    if not _LOGGED_GGUF_RS_IPC:
+                        _LOGGED_GGUF_RS_IPC = True
+                        log.info(
+                            "q4sfuse.ep4_moe_gguf: SM70 EP4 GGUF prefill MoE direct-to-RS-IPC "
+                            "(E_local=64, I=512, fused shared+routed*0.125f) enabled."
+                        )
+                    return out
+
+    # 3. Standard prefill path with fused combine (+ shared_out).
     if rows <= MAX_FUSED_TOKENS and sh is None:
         combined = _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding)
     else:

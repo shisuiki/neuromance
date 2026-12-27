@@ -249,6 +249,15 @@ def mlp_prepack(layer, codes: torch.Tensor, scales: torch.Tensor, global_scale_c
     layer.q27_epi = 16384.0 / g
     layer.q27_gated = gated
     layer.q27_k = codes.shape[1] * 2
+    if PF_PK:                                                   # [prefill2] Job P / [prefill3]: the packed format's arrays
+        from . import pf3
+        pf3.prepare(layer, codes, scales, g, gated)
+
+
+# Opt-in H_32 packed prefill MLP (pf3.py + pk_h32.py + csrc/pk_h32.cu).
+# Q27_PF_PK=1 (default 0 = off): runs 3-for-2 INT4-(1,256) FOLD HMMA GEMMs with zero-sync Freivalds guard for
+# M >= Q27_PF_PK_MIN (default 1024), using Q27_PF_H32_PLANE=<dir> (1-bit plane) or zero-plane NVFP4 scales if unset.
+PF_PK = int(os.environ.get("Q27_PF_PK", "0") or 0)
 
 
 def workspace(dev: torch.device, numel: int) -> torch.Tensor:
@@ -276,7 +285,12 @@ def _mlp_run(mlp, x: torch.Tensor, reduce: bool) -> torch.Tensor:
             dp.mark_pending(out.data_ptr(), m)
             return out
     ws = workspace(x.device, max(2 * ir * h, h * ir)) if m > MLP_MAX else x.new_empty(0)
-    out = mlp_ext().mlp(x.contiguous(), gu.q27_w, dn.q27_w, gu.q27_epi, dn.q27_epi, ir, ws)
+    out = None
+    if PF_PK and m > MLP_MAX:                                   # [prefill2] Job P / [prefill3]
+        from . import pf3
+        out = pf3.run(x.contiguous(), gu, dn, ir, ws)
+    if out is None:
+        out = mlp_ext().mlp(x.contiguous(), gu.q27_w, dn.q27_w, gu.q27_epi, dn.q27_epi, ir, ws)
     if reduce and dn.reduce_results and dn.tp_size > 1:
         from vllm.distributed import tensor_model_parallel_all_reduce
         out = tensor_model_parallel_all_reduce(out)

@@ -146,6 +146,16 @@ from .ops.attn_rel_ts_qjl2_cuda import (
     ts_qjl2_sinks_cfg,
     ts_qjl2_top_frac_cfg,
 )
+from .ops.attn_rel_pf_cuda import (
+    load_attn_rel_pf_ext,
+    rel_prefill_attention_cuda,
+)
+from .ops.attn_rel_pf_wmma_cuda import (
+    clip_qr,
+    load_attn_rel_pf_wmma_ext,
+    rel_prefill_attention_wmma_cuda,
+    supports_prefill_wmma,
+)
 from .ops.fp8_dense_cuda import (
     fp8_enabled_tiers,
     fp8_qpn8_linear,
@@ -157,7 +167,6 @@ from .ops.fp8_dense_cuda import (
 )
 from .ops.sconv import (
     attention_prologue,
-    clip_qr,
     kv_conv_prologue,
     qr_clip_rel_only,
     shift_rel_proj,
@@ -664,6 +673,19 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 ),
             )
         )
+        self._use_cuda_attn_pf = (
+            self.head_dim == 128 and os.environ.get("INKLING_USE_CUDA_ATTN_PF", "1") != "0"
+        )
+        self._use_cuda_attn_pf_wmma = (
+            self._use_cuda_attn_pf
+            and not self.use_k8v4
+            and not self.use_k6v4
+            and not self.use_ts_qjl2
+            and os.environ.get("INKLING_USE_CUDA_ATTN_PF_WMMA", "1") != "0"
+            and supports_prefill_wmma(
+                self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
+            )
+        )
         self.rel_proj_t: torch.Tensor | None = None
         self.kv_cache = torch.tensor([])
         forward_context = vllm_config.compilation_config.static_forward_context
@@ -683,6 +705,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if self._use_cuda_attn_dec2:
             load_attn_rel_dec2_ext()
             preallocate_dec2_workspace(device=dev, max_slots=8192)
+        if self._use_cuda_attn_pf:
+            load_attn_rel_pf_ext()
+        if self._use_cuda_attn_pf_wmma or (
+            (self.use_k6v4 or self.use_ts_qjl2)
+            and supports_prefill_wmma(
+                self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, torch.float16
+            )
+        ):
+            load_attn_rel_pf_wmma_ext()
         if "attn" in fp8_enabled_tiers() and not self._fp8_attn:
             self._load_offline_fp8_weights(dev)
         if self.use_k8v4:
@@ -1001,6 +1032,78 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         md._tok_seq_lens = tok_sl
         return tok_sl
 
+    def _try_cold_fp16_prefill_wmma(
+        self,
+        pf_q: torch.Tensor,
+        pf_r: torch.Tensor,
+        k_scratch: torch.Tensor,
+        v_scratch: torch.Tensor,
+        gate_pf: torch.Tensor,
+        sinks_pf: torch.Tensor,
+        out_pf: torch.Tensor,
+        cu_q: torch.Tensor,
+        pf_slens: torch.Tensor,
+        num_decode_tokens: int,
+        num_tokens: int,
+        nt: int,
+        max_query_len: int,
+        pf_qlens_cpu: torch.Tensor | None = None,
+        pf_slens_cpu: torch.Tensor | None = None,
+    ) -> bool:
+        """Fast path for cold (past == 0) uniform-length prefill directly from FP16 k_scratch/v_scratch."""
+        if (
+            nt <= 0
+            or torch.cuda.is_current_stream_capturing()
+            or not supports_prefill_wmma(
+                self.num_heads, self.num_kv_heads, self.head_dim, self.d_rel, pf_q.dtype
+            )
+        ):
+            return False
+        num_pf = int(cu_q.numel()) - 1
+        if num_pf <= 0 or pf_slens.numel() < num_pf:
+            return False
+        if pf_slens_cpu is not None and pf_slens_cpu.numel() >= num_pf:
+            sl_cpu = pf_slens_cpu[:num_pf]
+        else:
+            sl_cpu = pf_slens[:num_pf].cpu()
+        if pf_qlens_cpu is not None and pf_qlens_cpu.numel() >= num_pf:
+            ql_cpu = pf_qlens_cpu[:num_pf]
+        else:
+            ql_cpu = (cu_q[1:] - cu_q[:-1]).cpu()
+        q0 = int(ql_cpu[0].item())
+        if q0 <= 0 or not bool((sl_cpu == ql_cpu).all().item()):
+            return False
+        if num_pf > 1 and not bool((ql_cpu == q0).all().item()):
+            return False
+        pf_tot = num_pf * q0
+        if num_decode_tokens + pf_tot > num_tokens:
+            return False
+        k_cold = k_scratch[0, num_decode_tokens : num_decode_tokens + pf_tot].view(
+            num_pf, q0, self.num_kv_heads, self.head_dim
+        )
+        v_cold = v_scratch[0, num_decode_tokens : num_decode_tokens + pf_tot].view(
+            num_pf, q0, self.num_kv_heads, self.head_dim
+        )
+        bt_cold = torch.arange(num_pf, dtype=torch.int32, device=pf_q.device).unsqueeze(1)
+        rel_prefill_attention_wmma_cuda(
+            pf_q,
+            pf_r,
+            self.rel_logits_proj,
+            k_cold,
+            v_cold,
+            gate_pf,
+            sinks_pf,
+            out_pf,
+            block_table=bt_cold,
+            cache_seqlens=pf_slens[:num_pf],
+            cu_seqlens_q=cu_q,
+            max_query_len=max_query_len,
+            softmax_scale=self.scaling,
+            window=0,
+            num_actual_tokens=nt,
+        )
+        return True
+
     @eager_break_during_capture
     def _attention(
         self,
@@ -1245,18 +1348,29 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_q = md.query_start_loc[num_decodes:]
             if num_decodes:
                 cu_q = cu_q - md.num_decode_tokens
+            pf_qlens_cpu = (
+                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
+            )
             pf_slens_cpu = (
                 md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
             )
-            rel_ts_qjl2_prefill_wmma_cuda(
-                pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+            if not self._try_cold_fp16_prefill_wmma(
+                pf_q, pf_r, k_scratch, v_scratch,
                 gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
-                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
-                num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
-                pool=pool, seed_k=seed_k, seed_v=seed_v,
-                seq_lens_cpu=pf_slens_cpu,
-            )
+                cu_q, md.seq_lens[num_decodes:],
+                num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
+                pf_qlens_cpu=pf_qlens_cpu,
+                pf_slens_cpu=pf_slens_cpu,
+            ):
+                rel_ts_qjl2_prefill_wmma_cuda(
+                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+                    gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+                    block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
+                    cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+                    num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
+                    pool=pool, seed_k=seed_k, seed_v=seed_v,
+                    seq_lens_cpu=pf_slens_cpu,
+                )
             return
 
         # Global TurboQuant K6V4 path (336 B/tok, 1.524x over FP8, exact 1.50x 64/96; composable with ELR, RingAPC & ExactVPool).
@@ -1363,14 +1477,28 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_q = md.query_start_loc[num_decodes:]
             if num_decodes:
                 cu_q = cu_q - md.num_decode_tokens
-            rel_k6v4_prefill_wmma_cuda(
-                pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
-                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
-                block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
-                cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
-                num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
-                seed_k=seed_k, seed_v=seed_v, pool=pool,
+            pf_qlens_cpu = (
+                md.query_lens_cpu[num_decodes:] if md.query_lens_cpu is not None else None
             )
+            pf_slens_cpu = (
+                md.seq_lens_cpu[num_decodes:] if md.seq_lens_cpu is not None else None
+            )
+            if not self._try_cold_fp16_prefill_wmma(
+                pf_q, pf_r, k_scratch, v_scratch,
+                gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+                cu_q, md.seq_lens[num_decodes:],
+                num_decode_tokens, num_tokens, max(nt, 0), md.max_query_len,
+                pf_qlens_cpu=pf_qlens_cpu,
+                pf_slens_cpu=pf_slens_cpu,
+            ):
+                rel_k6v4_prefill_wmma_cuda(
+                    pf_q, pf_r, self.rel_logits_proj, key_cache, value_cache,
+                    gate[num_decode_tokens:], sinks[num_decode_tokens:], output[num_decode_tokens:],
+                    block_table=md.block_table[num_decodes:], cache_seqlens=md.seq_lens[num_decodes:],
+                    cu_seqlens_q=cu_q, max_query_len=md.max_query_len,
+                    num_actual_tokens=max(nt, 0), softmax_scale=self.scaling,
+                    seed_k=seed_k, seed_v=seed_v, pool=pool,
+                )
             return
 
         # Global K8V4 path (400 B/tok, 1.28x over FP8; composable with ELR, RingAPC, H32 & ExactVPool).
@@ -1485,6 +1613,116 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             )
             return
 
+        # Fast path 2: On-the-fly Tensor-Core R @ rel_proj WMMA prefill (eliminates global rel_logits!).
+        if (
+            self._use_cuda_attn_pf_wmma
+            and num_decode_tokens < num_tokens
+        ):
+            kv_conv_prologue(
+                k,
+                v,
+                self.k_sconv.conv_weight,
+                self.v_sconv.conv_weight,
+                k_dynamic,
+                v_dynamic,
+                conv_state.kv_cache,
+                positions,
+                conv_md.block_table,
+                conv_md.seq_idx,
+                conv_md.slot_mapping,
+                conv_md.query_start,
+                key_cache,
+                value_cache,
+                md.slot_mapping,
+                clip_threshold=self.qk_clip,
+                norm_eps=self.eps,
+                tail_src_toks=conv_md.tail_src_toks,
+                tail_req_slots=conv_md.tail_req_slots,
+                num_tail_writes=conv_md.num_tail_writes,
+                ckpt_dst=conv_md.layer_ckpt_dst(conv_state.ring_layer_idx),
+                ckpt_b_pos=conv_md.ckpt_b_pos,
+                ckpt_qstart=conv_md.ckpt_qstart,
+                ckpt_start_pos=conv_md.ckpt_start_pos,
+                ckpt_req_slots=conv_md.ckpt_req_slots,
+                num_ckpt_writes=conv_md.num_ckpt_writes,
+            )
+            if decode_splits:
+                # Mixed batch: materialize tiny sheared rel_logits ONLY for the decode prefix.
+                dec_q = torch.empty(
+                    (num_decode_tokens, self.num_heads, self.head_dim),
+                    dtype=q.dtype,
+                    device=q.device,
+                )
+                dec_rel = q.new_empty(
+                    (num_decode_tokens + 128, self.num_heads, self.rel_extent + 256)
+                )
+                qr_clip_rel_only(
+                    q[:num_decode_tokens],
+                    r[:num_decode_tokens],
+                    self.q_scale,
+                    self.r_scale,
+                    None if tau is None else tau[:num_decode_tokens],
+                    self.rel_proj_shifted,
+                    dec_q,
+                    dec_rel,
+                    conv_md.seq_idx[:num_decode_tokens],
+                    md.query_start_loc[: num_decodes + 1],
+                    md.seq_lens[:num_decodes],
+                    clip_threshold=self.qk_clip,
+                    rel_threshold=self.rel_clip,
+                )
+                dec_actual = md.num_decode_tokens
+                max_q = min(self.max_decode_query_len, dec_actual - num_decodes + 1)
+                dec_fn = rel_decode_attention_cuda if self._use_cuda_attn else rel_decode_attention
+                dec_fn(
+                    dec_q,
+                    key_cache,
+                    value_cache,
+                    dec_rel,
+                    gate[:num_decode_tokens],
+                    sinks[:num_decode_tokens],
+                    output[:num_decode_tokens],
+                    block_table=md.block_table[:num_decodes],
+                    cache_seqlens=md.seq_lens[:num_decodes],
+                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
+                    max_query_len=max_q,
+                    num_actual_tokens=dec_actual,
+                    softmax_scale=self.scaling,
+                    is_local=self.is_local,
+                    num_splits=decode_splits,
+                )
+            pf_q, pf_r = clip_qr(
+                q[num_decode_tokens:],
+                r[num_decode_tokens:],
+                self.q_scale,
+                self.r_scale,
+                None if tau is None else tau[num_decode_tokens:],
+                clip_threshold=self.qk_clip,
+                rel_threshold=self.rel_clip,
+            )
+            nt = md.num_actual_tokens - (md.num_decode_tokens if num_decodes else 0)
+            cu_q = md.query_start_loc[num_decodes:]
+            if num_decodes:
+                cu_q = cu_q - md.num_decode_tokens
+            rel_prefill_attention_wmma_cuda(
+                pf_q,
+                pf_r,
+                self.rel_logits_proj,
+                key_cache,
+                value_cache,
+                gate[num_decode_tokens:],
+                sinks[num_decode_tokens:],
+                output[num_decode_tokens:],
+                block_table=md.block_table[num_decodes:],
+                cache_seqlens=md.seq_lens[num_decodes:],
+                cu_seqlens_q=cu_q,
+                max_query_len=md.max_query_len,
+                softmax_scale=self.scaling,
+                window=self.sliding_window if self.is_local else 0,
+                num_actual_tokens=max(nt, 0),
+            )
+            return
+
         clipped_q = q.new_empty(q.shape)
         rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
 
@@ -1558,35 +1796,53 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_q = md.query_start_loc[num_decodes:]
             if num_decodes:
                 cu_q = cu_q - md.num_decode_tokens
-            pf_out = q.new_empty(
-                (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
-                dtype=torch.float32,
-            )
-            lse = q.new_empty((self.num_heads, pf_out.shape[0]), dtype=torch.float32)
-            if nt > 0:
-                rel_attention(
-                    clipped_q[num_decode_tokens : num_decode_tokens + nt],
+            if self._use_cuda_attn_pf:
+                rel_prefill_attention_cuda(
+                    clipped_q[num_decode_tokens:],
                     key_cache,
                     value_cache,
-                    pf_out[:nt],
-                    lse[:, :nt],
                     rel_logits[num_decode_tokens:],
+                    gate[num_decode_tokens:],
+                    sinks[num_decode_tokens:],
+                    output[num_decode_tokens:],
                     block_table=md.block_table[num_decodes:],
                     cache_seqlens=md.seq_lens[num_decodes:],
                     cu_seqlens_q=cu_q,
                     max_query_len=md.max_query_len,
                     softmax_scale=self.scaling,
                     window=self.sliding_window if self.is_local else 0,
-                    num_splits=1,
-                    mode=MODE_OUT_LSE,
+                    num_actual_tokens=max(nt, 0),
                 )
-            if nt < pf_out.shape[0]:
-                pf_out[nt:].zero_()
-                lse[:, nt:].zero_()
-            gate_sink(
-                pf_out,
-                gate[num_decode_tokens:],
-                lse.t(),
-                sinks[num_decode_tokens:],
-                output[num_decode_tokens:],
-            )
+            else:
+                pf_out = q.new_empty(
+                    (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
+                    dtype=torch.float32,
+                )
+                lse = q.new_empty((self.num_heads, pf_out.shape[0]), dtype=torch.float32)
+                if nt > 0:
+                    rel_attention(
+                        clipped_q[num_decode_tokens : num_decode_tokens + nt],
+                        key_cache,
+                        value_cache,
+                        pf_out[:nt],
+                        lse[:, :nt],
+                        rel_logits[num_decode_tokens:],
+                        block_table=md.block_table[num_decodes:],
+                        cache_seqlens=md.seq_lens[num_decodes:],
+                        cu_seqlens_q=cu_q,
+                        max_query_len=md.max_query_len,
+                        softmax_scale=self.scaling,
+                        window=self.sliding_window if self.is_local else 0,
+                        num_splits=1,
+                        mode=MODE_OUT_LSE,
+                    )
+                if nt < pf_out.shape[0]:
+                    pf_out[nt:].zero_()
+                    lse[:, nt:].zero_()
+                gate_sink(
+                    pf_out,
+                    gate[num_decode_tokens:],
+                    lse.t(),
+                    sinks[num_decode_tokens:],
+                    output[num_decode_tokens:],
+                )

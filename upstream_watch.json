@@ -5,8 +5,8 @@
     "vllm-core": {
       "repo": "vllm-project/vllm",
       "branch": "main",
-      "pinned_sha": "8ed3d748fb90d0b07d95bc55e99167490ef9c0e2",
-      "pinned_date": "2026-12-19",
+      "pinned_sha": "cfafcf14164b6e54868c8fe9164c90e72509705d",
+      "pinned_date": "2026-12-28",
       "role": "Official vLLM Python/C++ core (MRV2, Breakable CUDA Graphs, KV offload, scheduler, spec decode)",
       "watch_paths": [
         "vllm/compilation/breakable_cudagraph.py",
@@ -20,13 +20,13 @@
         "vllm/v1/worker/gpu/model_states",
         "vllm/distributed"
       ],
-      "notes": "Audited BreakableCUDAGraphWrapper (P0), blocking=True AsyncOutput events (P0), adaptive spec_decode (P1), AsyncLookupManager + backpressure + P2P tiering (P1/P3)."
+      "notes": "Audited 8ed3d748..cfafcf14 (514 commits): folded #65880 (BlockTables dirty-flag UVA skip), #74588 (NaN draft logit rejection), #70439 (MTP shift debug_barrier), #65820 (padding-masked FP8 scale), #77150 (CPU offload LRU prefix refresh), #77508 (tiering capacity short-circuit); confirmed #63851 already present."
     },
     "vllm-frontend-rs": {
       "repo": "vllm-project/vllm",
       "branch": "main",
-      "pinned_sha": "8ed3d748fb90d0b07d95bc55e99167490ef9c0e2",
-      "pinned_date": "2026-12-19",
+      "pinned_sha": "cfafcf14164b6e54868c8fe9164c90e72509705d",
+      "pinned_date": "2026-12-28",
       "role": "Official vLLM Rust northbound frontend (Axum HTTP/gRPC, ZMQ/Msgpack client, Qwen3 parsers, prompt block hasher, KvEvents)",
       "watch_paths": [
         "rust/src/engine-core-client",
@@ -37,13 +37,13 @@
         "rust/src/mm-cache",
         "rust/src/shm-object-storage"
       ],
-      "notes": "Wire protocol matches 1Cat-vLLM v1.6.1 EngineCoreRequest on first 20 tuple fields; native qwen3 reasoning & qwen3_coder tool parsers already present."
+      "notes": "Audited 8ed3d748..cfafcf14: rust frontend multimodal/chat updates tracked; northbound routing remains on router/."
     },
     "1catrt": {
       "repo": "1CatAI/1CatRT",
       "branch": "main",
-      "pinned_sha": "c961b11df2b84d3869cdaeaf89e9e6a9a9d9bae1",
-      "pinned_date": "2026-12-19",
+      "pinned_sha": "008994d2ff25cc0134afeb4c6f8beeb722221082",
+      "pinned_date": "2026-12-28",
       "role": "AOT SM70 Volta CUDA kernels, GDN WY chunk prefill, PLE prefetch, and high-EP/PD runtime ideas",
       "watch_paths": [
         "csrc/sm70/kernels/ssm",
@@ -55,7 +55,7 @@
         "crates/onecat-kv",
         "crates/onecat-engine"
       ],
-      "notes": "Audited v2.0.0+: gdn_chunk_prefill.cu (WY HMMA884 C=64, lmem=0) and ple_prefetch.rs yield guard are P2 backport candidates; hc_prefill_peer.cu already matches v1.6.1."
+      "notes": "Audited c961b11d..008994d2 (212 commits incl. v2.1.0; note MITNC-1.0 license -> independent re-implementations only): folded #2176 (evict-first ld.global.cs/__ldcs across 30 sm_70 decode files), #2180 (longest-expert-first MoE prefill tile scheduling in q4sfuse & inkling-v100), #2160 (finer B_pad graph buckets 5/7/14/20 + TP-safe 128 MiB VRAM capture guard); confirmed peer-rotated DirectPush & argmax DFly2 drafting already present."
     },
     "volta-forever": {
       "repo": "nbald/volta-forever",

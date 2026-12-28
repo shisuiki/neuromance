@@ -14,6 +14,11 @@ All notable changes to NEUROMANCE (formerly Honeycomb) are documented in this fi
     - `tools/v100-ops/{gpu-tune-4090.py,serve_q4s_p_sm89.sh,serve_q4s_pp2d.sh,serve_q4s_pd_cluster.sh}` and systemd units `rtx4090-tune.service` + `q4s-pd-{prefill,decode,router}.service` (homogenized for symmetric PCIe 3.0 x8 boards).
   - Preserved 4× V100 prefill optimizations (`breakable_cg.py`, `sched_queue.py`, `ep4_moe*.py` RS-IPC prefill, `q27fuse` short/packed prefill, `inkling-v100` WMMA & NVFP4 prefill) for single-board, monolithic PP2, and elastic spill workloads.
   - Added `tools/volta_q68_quantize.py` and Volta `Q68` / Muse-Glimmer `sm_70` support.
+- **Upstream Optimization Fold-In (`1CatRT → 008994d2`, `vLLM → cfafcf14`)**:
+  - **Evict-First Streaming Loads (`ld.global.cs` / `__ldcs` → `LDG.E.EF`)** across 30 Volta `sm_70` decode kernel files (`q4sfuse`, `q27fuse`, `inkling-v100`) so single-use weights, weight scales, paged KV rows/scales, Host-UVA refine rows, and GDN recurrence states no longer evict CUDA-graph SASS I-cache from V100's 6 MB L2 cache (`100%` bit-identical, `0` register spills).
+  - **Longest-Expert-First MoE Prefill Tile Scheduling** in `q4s_ep4_prefill_common.cuh` (NVFP4 + GGUF) and `inkling-v100/csrc/nvfp4_prefill_moe.cu` to eliminate wave-tail SM stragglers (`100%` bit-exact).
+  - **Finer `B_pad` CUDA-Graph Buckets (`5, 7, 14, 20`) + TP-Safe `128 MiB` Free-VRAM Capture Guard** across `q4sfuse`, `q27fuse`, and `inkling-v100` (`*_GRAPH_MIN_FREE_MB=128`).
+  - **Apache-2.0 `vLLM` Backports into `engine/` & `neuromance-kv`**: no-op `BlockTables.num_blocks` UVA flush skip (`#65880`), NaN draft logit rejection (`#74588`), MTP in-place shift `tl.debug_barrier()` (`#70439`), padding-masked dynamic FP8 scales (`#65820`), CPU offload LRU prefix refresh & primary-tier capacity check (`#77150`, `#77508`), and cross-DP epoch sync in `flash_ring.py:touch()`.
 
 ### Changed & Cleaned Up
 - **Repository & Codebase Defragmentation**:

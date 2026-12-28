@@ -49,3 +49,18 @@ CUDA 13 dropped native `sm_70` (Volta) compiler/runtime support. Rather than sta
 | **P2** | **Vendored** | `vllm-frontend-rs` | Selective Rust frontend adoption (`vllm-server`, `qwen3`/`qwen3_coder` parsers, `prompt_block_hasher`, `vllm.KvEvents` gRPC) | Vendored under `engine/rust/`; northbound elastic & 2-stage PD routing shipped in `router/`. |
 | **P2** | **Queued** | `1catrt` | `gdn_chunk_prefill.cu` (AOT WY `HMMA.884` $C=64$, `lmem=0`) + `ple_prefetch.rs` foreground-yield guard | ~`3–5%` faster long `b8k+` GDN prefill on V100 and stall-free cold PLE page-cache warmup. |
 | **P3** | **Vendored** | `vllm-core` | `P2PSecondaryTierManager` (`v1/kv_offload/tiering/p2p/`) + `vramshare` `dma-buf` / `AU10P` BAR0 transport | Vendored in `engine/`; single-host `4090 + 8× V100` PD uses `HoneycombPDConnector` (`/dev/shm/honeycomb_pd`), with `P2PSecondaryTierManager` staged for multi-node/BAR0 pooling. |
+
+## Upstream Fold-In Log (`2026-12-28`, `1catrt → 008994d2`, `vllm → cfafcf14`)
+
+*(Note: `1CatRT` adopted `MITNC-1.0` on `2026-12-20`; all `1CatRT`-inspired items below are clean, independent implementations tailored to NEUROMANCE kernels. `vllm-project/vllm` backports are Apache-2.0.)*
+
+- **`1CatRT #2176` (Evict-First Streaming Loads)**: Switched single-use decode weight, weight-scale, paged KV row/scale, Host-UVA refine, and GDN recurrence-state loads to `ld.global.cs` / `__ldcs` (`LDG.E.EF` on `sm_70`) across **30** CUDA files in `q4sfuse`, `q27fuse`, and `inkling-v100` so streaming decode no longer evicts CUDA-graph SASS I-cache and shared activations from V100's 6 MB L2 cache (`100%` bit-identical, `0` spills).
+- **`1CatRT #2180` (Longest-Expert-First MoE Prefill Scheduling)**: Updated `k_prepare_prefill_tiles_*` in `q4sfuse/csrc/q4s_ep4_prefill_common.cuh` (NVFP4 + GGUF) and `inkling-v100/csrc/nvfp4_prefill_moe.cu` to schedule full/longer expert tiles ahead of short remainder tiles (`100%` bit-exact, eliminates wave-tail SM stragglers).
+- **`1CatRT #2160` (Finer Graph `B_pad` Buckets + `128 MiB` Free-VRAM Guard)**: Expanded `spec_k.capture_counts` / `dfly2` capture buckets to include `{5, 7, 14, 20}` across `q4sfuse`, `q27fuse`, and `inkling-v100`, with two-tier capture ordering (primary coarse buckets first, optional fine buckets gated by TP-wide `MIN` free VRAM `>= 128 MiB` via `*_GRAPH_MIN_FREE_MB`).
+- **`vLLM` Apache-2.0 Backports into `engine/` & `neuromance-kv`**:
+  - `#65880` (`block_table.py`): skip no-op `BlockTables.num_blocks.copy_to_uva()` when no blocks were appended.
+  - `#74588` (`rejection_sampler_utils.py`): propagate & reject NaN draft logits instead of accepting or collapsing to token 0.
+  - `#70439` (`multi_module_mtp/speculator.py`): add `tl.debug_barrier()` to in-place MTP shift kernels.
+  - `#65820` (`input_quant_fp8.py`, `model_runner.py`): exclude CUDA-graph padding rows from dynamic per-tensor FP8 activation scales.
+  - `#77150` & `#77508` (`kv_offload/cpu/`, `kv_offload/tiering/`): batch `mark_evictable` & sort LRU prefix refreshes + short-circuit `commit_hits` when request exceeds primary CPU cache capacity (directly benefiting RTX 4090 `P` node's 48 GiB Host-DRAM prefix cache).
+  - `neuromance-kv/flash_ring.py`: sync stale cross-DP `_local_epoch` before `touch()` clock-bit refreshes.

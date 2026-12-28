@@ -1155,6 +1155,9 @@ class HoneycombFlashRingTier(SecondaryTierManager):
     ) -> None:
         if not keys:
             return
+        if self._read_epoch() != self._local_epoch:
+            with self._locked(exclusive=False):
+                self._sync_if_stale_locked()
         digests = [_key_digest(k) for k in keys]
         # Only take lock if at least one key is locally known ready
         if not any(d in self._ready_map for d in digests):

@@ -279,7 +279,7 @@ __device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
 
 template <int GATED, int DIRECT_IN, int WK>
 __global__ void __launch_bounds__(32 * WK, (WK <= 4) ? 8 : 5)
-k_nvfp4_hmma_bm8(
+cutlass_k_nvfp4_hmma_bm8(
     const uint4* __restrict__ X_u4,
     const uint2* __restrict__ W_qpn_u2,
     const uint8_t* __restrict__ S_qpn,
@@ -476,7 +476,7 @@ k_nvfp4_hmma_bm8(
 // with 0 bytes stack frame and 0 bytes register spills across all specializations.
 template <int BM, int GATED, int DIRECT_IN, int MIN_BLOCKS>
 __global__ void __launch_bounds__(128, MIN_BLOCKS)
-k_nvfp4_hmma_bn64(
+cutlass_k_nvfp4_hmma_bn64(
     const uint4* __restrict__ X_u4,
     const uint2* __restrict__ W_qpn_u2,
     const uint8_t* __restrict__ S_qpn,
@@ -1164,7 +1164,7 @@ void launch_hmma_single_bn64(
       perm_ptr, gids_ptr, goff_ptr, combine ? inv_perm_ptr : nullptr, tile_desc_ptr, tile_count_ptr, max_g, BM);
 
   const dim3 grid13((N13 + 63) / 64, max_tiles, 1);
-  k_nvfp4_hmma_bn64<BM, 1, 0, MIN_BLOCKS><<<grid13, 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<BM, 1, 0, MIN_BLOCKS><<<grid13, 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr),
       reinterpret_cast<const uint2*>(w13_ptr),
       s13_ptr, g13_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
@@ -1172,7 +1172,7 @@ void launch_hmma_single_bn64(
 
   const dim3 grid2((H + 63) / 64, max_tiles, 1);
   __half* w2_dst = combine ? y2_ptr : out_ptr;
-  k_nvfp4_hmma_bn64<BM, 0, 1, MIN_BLOCKS><<<grid2, 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<BM, 0, 1, MIN_BLOCKS><<<grid2, 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr),
       reinterpret_cast<const uint2*>(w2_ptr),
       s2_ptr, g2_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
@@ -1226,7 +1226,7 @@ void launch_hmma_single_bm8(
       perm_ptr, gids_ptr, goff_ptr, combine ? inv_perm_ptr : nullptr, tile_desc_ptr, tile_count_ptr, max_g, 8);
 
   const dim3 grid13(N13 / 32, max_tiles, 1);
-  k_nvfp4_hmma_bm8<1, 0, WK><<<grid13, 32 * WK, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bm8<1, 0, WK><<<grid13, 32 * WK, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr),
       reinterpret_cast<const uint2*>(w13_ptr),
       s13_ptr, g13_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
@@ -1234,7 +1234,7 @@ void launch_hmma_single_bm8(
 
   const dim3 grid2(H / 32, max_tiles, 1);
   __half* w2_dst = combine ? y2_ptr : out_ptr;
-  k_nvfp4_hmma_bm8<0, 1, WK><<<grid2, 32 * WK, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bm8<0, 1, WK><<<grid2, 32 * WK, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr),
       reinterpret_cast<const uint2*>(w2_ptr),
       s2_ptr, g2_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
@@ -1290,12 +1290,12 @@ void launch_hmma_small_2b(
       perm_ptr, gids_ptr, goff_ptr, combine ? inv_perm_ptr : nullptr, tiles_16, tiles_8, counts2, max_g);
 
   if (max_16 > 0) {
-    k_nvfp4_hmma_bn64<16, 1, 0, 8><<<dim3((N13 + 63) / 64, max_16, 1), 128, 0, stream>>>(
+    cutlass_k_nvfp4_hmma_bn64<16, 1, 0, 8><<<dim3((N13 + 63) / 64, max_16, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr, g13_ptr,
         perm_ptr, wt_ptr, tiles_16, counts2 + 0, reinterpret_cast<uint4*>(inter_ptr),
         N13, H, topk, gate_cap, up_cap, 0);
   }
-  k_nvfp4_hmma_bm8<1, 0, 4><<<dim3(N13 / 32, max_8, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bm8<1, 0, 4><<<dim3(N13 / 32, max_8, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr, g13_ptr,
       perm_ptr, wt_ptr, tiles_8, counts2 + 1, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, gate_cap, up_cap, 0);
@@ -1303,12 +1303,12 @@ void launch_hmma_small_2b(
   __half* w2_dst = combine ? y2_ptr : out_ptr;
   const int scat = combine ? 0 : 1;
   if (max_16 > 0) {
-    k_nvfp4_hmma_bn64<16, 0, 1, 8><<<dim3((H + 63) / 64, max_16, 1), 128, 0, stream>>>(
+    cutlass_k_nvfp4_hmma_bn64<16, 0, 1, 8><<<dim3((H + 63) / 64, max_16, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr, g2_ptr,
         perm_ptr, wt_ptr, tiles_16, counts2 + 0, reinterpret_cast<uint4*>(w2_dst),
         H, I, topk, 0.0f, 0.0f, scat);
   }
-  k_nvfp4_hmma_bm8<0, 1, 4><<<dim3(H / 32, max_8, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bm8<0, 1, 4><<<dim3(H / 32, max_8, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr, g2_ptr,
       perm_ptr, wt_ptr, tiles_8, counts2 + 1, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, 0.0f, 0.0f, scat);
@@ -1369,16 +1369,16 @@ void launch_hmma_exact_fit_multi(
   // w13 + fused SiTU across all 3 exact-fit buckets
   const int gx13 = (N13 + 63) / 64;
   if (max_64 > 0) {
-    k_nvfp4_hmma_bn64<64, 1, 0, 5><<<dim3(gx13, max_64, 1), 128, 0, stream>>>(
+    cutlass_k_nvfp4_hmma_bn64<64, 1, 0, 5><<<dim3(gx13, max_64, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr, g13_ptr,
         perm_ptr, wt_ptr, tiles_64, counts3 + 0, reinterpret_cast<uint4*>(inter_ptr),
         N13, H, topk, gate_cap, up_cap, 0);
   }
-  k_nvfp4_hmma_bn64<32, 1, 0, 6><<<dim3(gx13, max_32, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<32, 1, 0, 6><<<dim3(gx13, max_32, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr, g13_ptr,
       perm_ptr, wt_ptr, tiles_32, counts3 + 1, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, gate_cap, up_cap, 0);
-  k_nvfp4_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr, g13_ptr,
       perm_ptr, wt_ptr, tiles_16, counts3 + 2, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, gate_cap, up_cap, 0);
@@ -1388,16 +1388,16 @@ void launch_hmma_exact_fit_multi(
   const int scat = combine ? 0 : 1;
   const int gx2 = (H + 63) / 64;
   if (max_64 > 0) {
-    k_nvfp4_hmma_bn64<64, 0, 1, 5><<<dim3(gx2, max_64, 1), 128, 0, stream>>>(
+    cutlass_k_nvfp4_hmma_bn64<64, 0, 1, 5><<<dim3(gx2, max_64, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr, g2_ptr,
         perm_ptr, wt_ptr, tiles_64, counts3 + 0, reinterpret_cast<uint4*>(w2_dst),
         H, I, topk, 0.0f, 0.0f, scat);
   }
-  k_nvfp4_hmma_bn64<32, 0, 1, 6><<<dim3(gx2, max_32, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<32, 0, 1, 6><<<dim3(gx2, max_32, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr, g2_ptr,
       perm_ptr, wt_ptr, tiles_32, counts3 + 1, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, 0.0f, 0.0f, scat);
-  k_nvfp4_hmma_bn64<16, 0, 1, 8><<<dim3(gx2, max_16, 1), 128, 0, stream>>>(
+  cutlass_k_nvfp4_hmma_bn64<16, 0, 1, 8><<<dim3(gx2, max_16, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr, g2_ptr,
       perm_ptr, wt_ptr, tiles_16, counts3 + 2, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, 0.0f, 0.0f, scat);

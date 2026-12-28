@@ -52,12 +52,15 @@ from ._ep4_common import (
     get_route_scratch,
     import_ep4_block_vllm_syms,
     init_ep4_moe_block_common,
+    is_ep4_overlap_shared_enabled,
     is_fused_device_supported as _is_fused_device_supported,
     load_ep4_ext,
     load_ep4_route_ext,
     maybe_all_reduce_partial,
+    preallocate_ep4_shared_overlap_state,
     register_vllm_custom_ops,
     run_shared_expert_deferred_gate,
+    run_shared_expert_overlapped,
     select_and_route_ep4_common,
     should_activate_q4s_ep4_common,
     try_acquire_rs_ipc_view,
@@ -262,6 +265,8 @@ def preallocate_ep4_prefill_scratch(
     dev, _ = _device_index(device)
     toks = _prealloc_tokens() if max_tokens is None else max_tokens
     _get_prefill_scratch(dev, 2 * inter, h, inter, e_local, toks * topk, 0, True)
+    if is_ep4_overlap_shared_enabled():
+        preallocate_ep4_shared_overlap_state(dev)
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +447,7 @@ def run_nvfp4_experts_prefill_cuda(
     mode: int | None = None,
     use_direct_dequant: bool = False,
     shared_out: torch.Tensor | None = None,
+    shared_ready_event: int = 0,
 ) -> torch.Tensor:
     """Exact native Volta sm_70 HMMA.884 Q4S EP=4 NVFP4 MoE for `M = 1..4096`."""
     ext = load_ep4_prefill_ext()
@@ -482,7 +488,7 @@ def run_nvfp4_experts_prefill_cuda(
         if (combine and shared_out is not None)
         else None
     )
-    ext.q4s_ep4_prefill_moe_forward(
+    fwd_args = (
         x.contiguous(),
         _as_u8(w13_qpn),
         _as_u8(s13_qpn),
@@ -507,6 +513,10 @@ def run_nvfp4_experts_prefill_cuda(
         bool(use_direct_dequant),
         sh_c,
     )
+    if shared_ready_event:
+        ext.q4s_ep4_prefill_moe_forward(*fwd_args, int(shared_ready_event))
+    else:
+        ext.q4s_ep4_prefill_moe_forward(*fwd_args)
     return out
 
 
@@ -528,6 +538,7 @@ def _run_q4s_ep4_chunk(
     expert_hi: int,
     is_padding: torch.Tensor | None,
     shared_out: torch.Tensor | None = None,
+    shared_ready_event: int = 0,
 ) -> torch.Tensor:
     if shared_out is None and is_ep4_moe_fused_eligible(
         x, gate_weight, w13_qpn, w2_qpn, expert_lo, expert_hi
@@ -570,6 +581,7 @@ def _run_q4s_ep4_chunk(
         precomputed_route=(perm, gids, goff),
         combine=True,
         shared_out=shared_out,
+        shared_ready_event=shared_ready_event,
     )
 
 
@@ -721,7 +733,7 @@ def _run_ep4_block_combined_partial(
 
     cap = deps["chunk_cap"] if deps is not None else _chunk_cap()
     if block.shared_expert is not None and MAX_FUSED_TOKENS < m <= cap and x_c.dtype == torch.float16:
-        sh_out = block.shared_expert(x_c)
+        sh_out, sh_ev = run_shared_expert_overlapped(block, x_c, m=m, use_q8_smem=False)
         return (
             _run_q4s_ep4_chunk(
                 x_c,
@@ -736,6 +748,7 @@ def _run_ep4_block_combined_partial(
                 experts.expert_hi,
                 current_is_padding(deps),
                 shared_out=sh_out,
+                shared_ready_event=sh_ev,
             ),
             False,
         )

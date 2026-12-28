@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from ._utils import env_bool, env_int
 from .sm70_build import is_volta_device, is_volta_sm_at_least, load_pkg_sm70_ext
 
 Q4S_E = 256
@@ -29,6 +31,101 @@ _EXT_ROUTE_NAME = "q4s_ep4_route"
 _DEVICE_SM70: dict[int, bool] = {}
 _DEVICE_FUSED_OK: dict[int, bool] = {}
 _EP4_HOT_DEPS: dict[str, Any] | None = None
+_SHARED_OVERLAP_STATE: dict[int, dict[str, Any]] = {}
+
+
+def is_ep4_overlap_shared_enabled() -> bool:
+    """Overlap `shared_expert` on a dedicated aux stream against `router+route+MoE` in CUDA graphs."""
+    raw = os.environ.get("Q4S_EP4_OVERLAP_SHARED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def ep4_shared_overlap_eager() -> bool:
+    return os.environ.get("Q4S_EP4_OVERLAP_SHARED", "1").strip().lower() == "always"
+
+
+def ep4_shared_smem_bytes() -> int:
+    """Volta 52 KiB dynamic SMEM opt-in for SM-sharded Q8_0 `shared_expert` (0 = unsharded)."""
+    if not env_bool("Q4S_UVA_SM_SPLIT", True):
+        return 0
+    return max(0, min(53248, env_int("Q4S_EP4_SHARED_SMEM", 53248)))
+
+
+def ep4_shared_smem_max_m() -> int:
+    """Max token count M using high-pri + 52 KiB SM-sharded aux stream (above uses pri=0, 0 B)."""
+    return env_int("Q4S_EP4_SHARED_SMEM_MAX_M", 160, min_val=0)
+
+
+def preallocate_ep4_shared_overlap_state(device: torch.device | str | int | None = None) -> dict[str, Any]:
+    """Pre-allocate per-device aux streams + 64 per-layer CUDA events before graph capture."""
+    dev, idx = device_index(device)
+    state = _SHARED_OVERLAP_STATE.get(idx)
+    if state is None:
+        state = {
+            "aux_hi": torch.cuda.Stream(device=dev, priority=-1),
+            "aux_p0": torch.cuda.Stream(device=dev, priority=0),
+            "ev_start": [torch.cuda.Event() for _ in range(64)],
+            "ev_done": [torch.cuda.Event() for _ in range(64)],
+        }
+        _SHARED_OVERLAP_STATE[idx] = state
+    return state
+
+
+def run_shared_expert_overlapped(
+    block: Any,
+    x_c: torch.Tensor,
+    *,
+    m: int,
+    use_q8_smem: bool = False,
+) -> tuple[torch.Tensor, int]:
+    """Run `block.shared_expert(x_c)` overlapped on aux stream during CUDA graph capture.
+
+    Returns `(shared_out_contiguous, shared_ready_event_ptr)` where `shared_ready_event_ptr`
+    is `0` when executed synchronously on the current stream (eager mode or disabled), or a
+    `cudaEvent_t` integer pointer waited on right before `launch_combine` in C++.
+    """
+    capturing = torch.cuda.is_current_stream_capturing()
+    if (
+        not is_ep4_overlap_shared_enabled()
+        or m <= MAX_FUSED_TOKENS
+        or x_c.dtype != torch.float16
+        or (not capturing and not ep4_shared_overlap_eager())
+    ):
+        sh = block.shared_expert(x_c)
+        return (sh if sh.is_contiguous() else sh.contiguous()), 0
+
+    _, dev_idx = device_index(x_c.device)
+    state = _SHARED_OVERLAP_STATE.get(dev_idx)
+    if state is None:
+        if capturing:
+            sh = block.shared_expert(x_c)
+            return (sh if sh.is_contiguous() else sh.contiguous()), 0
+        state = preallocate_ep4_shared_overlap_state(x_c.device)
+
+    use_hi = m <= ep4_shared_smem_max_m()
+    aux_stream: torch.cuda.Stream = state["aux_hi"] if use_hi else state["aux_p0"]
+    smem = ep4_shared_smem_bytes() if (use_q8_smem and use_hi) else 0
+    slot = int(getattr(block, "layer_idx", 0) or 0) % 64
+    ev_start: torch.cuda.Event = state["ev_start"][slot]
+    ev_done: torch.cuda.Event = state["ev_done"][slot]
+
+    cur_stream = torch.cuda.current_stream(x_c.device)
+    ev_start.record(cur_stream)
+    x_c.record_stream(aux_stream)
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(ev_start)
+        if smem > 0:
+            from .gguf_dense import q8_0_hmma_dyn_smem
+
+            with q8_0_hmma_dyn_smem(smem):
+                sh = block.shared_expert(x_c)
+        else:
+            sh = block.shared_expert(x_c)
+        if not sh.is_contiguous():
+            sh = sh.contiguous()
+        ev_done.record(aux_stream)
+    sh.record_stream(cur_stream)
+    return sh, int(ev_done.cuda_event)
 
 try:
     from vllm.model_executor.layers.quantization.base_config import (

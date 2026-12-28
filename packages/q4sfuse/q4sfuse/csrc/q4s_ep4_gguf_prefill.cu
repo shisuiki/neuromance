@@ -190,8 +190,7 @@ __device__ __forceinline__ void mma_vq6_k8(
 // 2a. Zero-Syncthreads-K-Loop BM=8 HMMA.884 GGUF MoE Kernel (Stacked W13 / W2)
 // ---------------------------------------------------------------------------
 template <int QTYPE, int GATED, int DIRECT_IN, int WK>
-__global__ void __launch_bounds__(32 * (GATED ? (2 * WK) : WK), GATED ? 4 : ((WK <= 4) ? 6 : 4))
-k_q4s_gguf_hmma_bm8(
+__device__ __forceinline__ void q4s_gguf_hmma_bm8_body(
     const uint4* __restrict__ X_u4,
     const uint8_t* __restrict__ W_p0,
     const uint8_t* __restrict__ W_p1,
@@ -536,6 +535,36 @@ k_q4s_gguf_hmma_bm8(
       }
     }
   }
+}
+
+template <int QTYPE, int GATED, int DIRECT_IN, int WK>
+__global__ void __launch_bounds__(32 * (GATED ? (2 * WK) : WK), GATED ? 4 : ((WK <= 4) ? 6 : 4))
+k_q4s_gguf_hmma_bm8(
+    const uint4* __restrict__ X_u4, const uint8_t* __restrict__ W_p0,
+    const uint8_t* __restrict__ W_p1, const int8_t* __restrict__ W_p2,
+    const __half* __restrict__ W_d, const int32_t* __restrict__ perm,
+    const float* __restrict__ weights, const int4* __restrict__ tile_desc,
+    const int32_t* __restrict__ tile_count, uint4* __restrict__ Y_u4,
+    int N_full, int K, int topk, int scatter_out) {
+  q4s_gguf_hmma_bm8_body<QTYPE, GATED, DIRECT_IN, WK>(
+      X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+      N_full, K, topk, scatter_out);
+}
+
+// ptxas sm_70 HMMA heuristic: dispatched only at T >= 256 (wins +0.9%..+2.1% and +1.84% lower J/iter @ 228 W;
+// T <= 192 stays on normal symbol to avoid tiny-tile EP4 overhead).
+template <int QTYPE, int GATED, int DIRECT_IN, int WK>
+__global__ void __launch_bounds__(32 * (GATED ? (2 * WK) : WK), GATED ? 4 : ((WK <= 4) ? 6 : 4))
+cutlass_k_q4s_gguf_hmma_bm8(
+    const uint4* __restrict__ X_u4, const uint8_t* __restrict__ W_p0,
+    const uint8_t* __restrict__ W_p1, const int8_t* __restrict__ W_p2,
+    const __half* __restrict__ W_d, const int32_t* __restrict__ perm,
+    const float* __restrict__ weights, const int4* __restrict__ tile_desc,
+    const int32_t* __restrict__ tile_count, uint4* __restrict__ Y_u4,
+    int N_full, int K, int topk, int scatter_out) {
+  q4s_gguf_hmma_bm8_body<QTYPE, GATED, DIRECT_IN, WK>(
+      X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+      N_full, K, topk, scatter_out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,8 +1330,29 @@ inline void dispatch_bm8(
     int K,
     int topk,
     int scatter_out,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool use_cutlass = false) {
   const int threads = 32 * (GATED ? (2 * WK) : WK);
+  if (use_cutlass) {
+    if (qtype == kQTypeQ8_0) {
+      cutlass_k_q4s_gguf_hmma_bm8<kQTypeQ8_0, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+          X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+          N_full, K, topk, scatter_out);
+    } else if (qtype == kQTypeVQ8_G64) {
+      cutlass_k_q4s_gguf_hmma_bm8<kQTypeVQ8_G64, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+          X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+          N_full, K, topk, scatter_out);
+    } else if (qtype == kQTypeVQ6_G64) {
+      cutlass_k_q4s_gguf_hmma_bm8<kQTypeVQ6_G64, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+          X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+          N_full, K, topk, scatter_out);
+    } else {
+      cutlass_k_q4s_gguf_hmma_bm8<kQTypeQ6_K, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
+          X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
+          N_full, K, topk, scatter_out);
+    }
+    return;
+  }
   if (qtype == kQTypeQ8_0) {
     k_q4s_gguf_hmma_bm8<kQTypeQ8_0, GATED, DIRECT_IN, WK><<<grid, threads, 0, stream>>>(
         X_u4, W_p0, W_p1, W_p2, W_d, perm, weights, tile_desc, tile_count, Y_u4,
@@ -1375,6 +1425,7 @@ struct CombineEpilogue {
   int T_shared;
   int padded_T;
   float out_scale;
+  cudaEvent_t shared_ready_event;
 };
 
 inline void launch_combine(
@@ -1386,6 +1437,9 @@ inline void launch_combine(
     int topk,
     int H,
     cudaStream_t stream) {
+  if (epi.shared_ready_event != nullptr) {
+    CUDA_CHECK(cudaStreamWaitEvent(stream, epi.shared_ready_event, 0));
+  }
   const int H8 = H / 8;
   const int comb_th = pick_row_threads(H8);
   k_combine_from_sorted<true><<<epi.padded_T, comb_th, 0, stream>>>(
@@ -1477,18 +1531,19 @@ void launch_hmma_single_bm8(
       perm_ptr, gids_ptr, goff_ptr, combine ? inv_perm_ptr : nullptr,
       tile_desc_ptr, tile_count_ptr, max_g, 8);
 
+  const bool use_cutlass_bm8 = (T >= 256);
   dispatch_bm8<1, 0, WK>(
       w13.qtype, dim3(I / 32, max_tiles, 1),
       reinterpret_cast<const uint4*>(x_ptr), w13.p0, w13.p1, w13.p2, w13.d,
       perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
-      reinterpret_cast<uint4*>(inter_ptr), N13, H, topk, 0, stream);
+      reinterpret_cast<uint4*>(inter_ptr), N13, H, topk, 0, stream, use_cutlass_bm8);
 
   __half* w2_dst = combine ? y2_ptr : out_ptr;
   dispatch_bm8<0, 1, WK>(
       w2.qtype, dim3(H / 32, max_tiles, 1),
       reinterpret_cast<const uint4*>(inter_ptr), w2.p0, w2.p1, w2.p2, w2.d,
       perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
-      reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1, stream);
+      reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1, stream, use_cutlass_bm8);
 
   if (combine) {
     launch_combine(y2_ptr, inv_perm_ptr, epi, out_ptr, T, topk, H, stream);
@@ -1765,7 +1820,8 @@ void q4s_ep4_gguf_prefill_moe_forward(
     int64_t topk,
     bool combine,
     bool scale_0125,
-    int64_t mode) {
+    int64_t mode,
+    int64_t shared_ready_event = 0) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kFloat16 && x.dim() == 2);
   TORCH_CHECK(perm.is_cuda() && perm.is_contiguous() && perm.scalar_type() == torch::kInt32);
   TORCH_CHECK(gids.is_cuda() && gids.is_contiguous() && gids.scalar_type() == torch::kInt32);
@@ -1796,7 +1852,15 @@ void q4s_ep4_gguf_prefill_moe_forward(
   const int padded_T = combine ? static_cast<int>(out.size(0)) : T;
   TORCH_CHECK(!combine || (padded_T >= T && out.size(1) == H), "out shape mismatch for combine");
 
-  CombineEpilogue epi{nullptr, nullptr, 0, 0, padded_T, scale_0125 ? 0.125f : 1.0f};
+  CombineEpilogue epi{
+      nullptr,
+      nullptr,
+      0,
+      0,
+      padded_T,
+      scale_0125 ? 0.125f : 1.0f,
+      (shared_ready_event != 0) ? reinterpret_cast<cudaEvent_t>(shared_ready_event) : nullptr,
+  };
   if (shared_out.has_value() && shared_out.value().defined() && shared_out.value().numel() > 0) {
     const auto& sh = shared_out.value();
     const int sh_rows = static_cast<int>(sh.size(0));
@@ -2024,5 +2088,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("q4s_gguf_route_from_ids", &q4s_gguf_route_from_ids,
         "Fast CUDA EP=4 routing (ids -> perm, gids, goff) for prefill MoE");
   m.def("q4s_ep4_gguf_prefill_moe_forward", &q4s_ep4_gguf_prefill_moe_forward,
-        "Native Volta sm_70 HMMA.884 GGUF (Q8_0 / Q6_K) EP=4 prefill/batch MoE + fused combine");
+        "Native Volta sm_70 HMMA.884 GGUF (Q8_0 / Q6_K) EP=4 prefill/batch MoE + fused combine",
+        py::arg("x"), py::arg("w13_type"), py::arg("w13_p0"), py::arg("w13_p1"), py::arg("w13_p2"), py::arg("w13_d"),
+        py::arg("w2_type"), py::arg("w2_p0"), py::arg("w2_p1"), py::arg("w2_p2"), py::arg("w2_d"),
+        py::arg("perm"), py::arg("gids"), py::arg("goff"), py::arg("weights"),
+        py::arg("w_buf0"), py::arg("tile_desc_buf"), py::arg("tile_count_buf"),
+        py::arg("inter_scratch"), py::arg("y2_scratch"), py::arg("inv_perm_scratch"),
+        py::arg("out"), py::arg("shared_out"), py::arg("shared_gate_logits"),
+        py::arg("topk"), py::arg("combine"), py::arg("scale_0125"), py::arg("mode"),
+        py::arg("shared_ready_event") = 0);
 }

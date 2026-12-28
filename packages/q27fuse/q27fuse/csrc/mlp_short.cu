@@ -176,7 +176,7 @@ struct SP4 {
 // zero: runtime 0 (opaque offset forcing scoreboard separation between double-buffered K-chunks).
 template <int WM, int WN, int RB, int CB, int EPI, int MB, int WLD = 0>
 __global__ void __launch_bounds__(SP4<WM, WN, RB, CB, EPI>::NTH, MB)
-k_mlp_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half* __restrict__ Y,
+cutlass_k_mlp_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half* __restrict__ Y,
             int M, int N, int K, float epi, int gridM, int zero) {
   using P = SP4<WM, WN, RB, CB, EPI>;
   constexpr int NTH = P::NTH, BM = P::BM, STRIDE = P::STRIDE, STAGE_U4 = P::STAGE_U4, NPC = P::NPC;
@@ -391,7 +391,7 @@ k_mlp_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, __half*
 template <int WM, int WN, int RB, int CB, int EPI, int MB, int WLD>
 void init_w4_dev(int dev, cudaStream_t st) {
   using P = SP4<WM, WN, RB, CB, EPI>;
-  auto fn = k_mlp_short<WM, WN, RB, CB, EPI, MB, WLD>;
+  auto fn = cutlass_k_mlp_short<WM, WN, RB, CB, EPI, MB, WLD>;
   static std::once_flag flags[MAX_DEVS];
   TORCH_CHECK(dev >= 0 && dev < MAX_DEVS, "mlp_short: device index out of range [0, 32)");
   std::call_once(flags[dev], [&]() {
@@ -412,7 +412,7 @@ void init_w4_dev(int dev, cudaStream_t st) {
 template <int WM, int WN, int RB, int CB, int EPI, int MB, int WLD>
 void launch_w4(const uint8_t* W, const __half* X, __half* Y, int M, int N, int K, float epi, int dev, cudaStream_t st) {
   using P = SP4<WM, WN, RB, CB, EPI>;
-  auto fn = k_mlp_short<WM, WN, RB, CB, EPI, MB, WLD>;
+  auto fn = cutlass_k_mlp_short<WM, WN, RB, CB, EPI, MB, WLD>;
   init_w4_dev<WM, WN, RB, CB, EPI, MB, WLD>(dev, st);
   const int gridM = (M + P::BM - 1) / P::BM;
   const int gridN = (N + P::BN - 1) / P::BN;

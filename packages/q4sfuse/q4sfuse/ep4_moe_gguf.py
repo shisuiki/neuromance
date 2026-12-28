@@ -50,12 +50,16 @@ from ._ep4_common import (
     get_route_scratch,
     import_ep4_block_vllm_syms,
     init_ep4_moe_block_common,
+    is_ep4_overlap_shared_enabled,
     is_fused_device_supported as _is_fused_device_supported,
     load_ep4_ext,
     load_ep4_route_ext,
     maybe_all_reduce_partial,
+    preallocate_ep4_shared_overlap_state,
     register_vllm_custom_ops,
     run_shared_expert_deferred_gate,
+    run_shared_expert_overlapped,
+    ep4_shared_smem_bytes,
     select_and_route_ep4_common,
     should_activate_q4s_ep4_common,
     try_acquire_rs_ipc_view,
@@ -241,6 +245,8 @@ def preallocate_ep4_gguf_prefill_scratch(
     dev, _ = _device_index(device)
     toks = _prealloc_tokens() if max_tokens is None else max_tokens
     _get_prefill_scratch(dev, 2 * inter, h, inter, e_local, toks * topk, 0, True)
+    if is_ep4_overlap_shared_enabled():
+        preallocate_ep4_shared_overlap_state(dev)
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +508,7 @@ def run_gguf_experts_prefill_cuda(
     shared_gate_logits: torch.Tensor | None = None,
     scale_0125: bool = False,
     out: torch.Tensor | None = None,
+    shared_ready_event: int = 0,
 ) -> torch.Tensor:
     """Native Volta sm_70 HMMA.884 (or mode=5 cuBLAS) Q4S EP=4 GGUF MoE for `M = 1..4096`."""
     ext = load_ep4_gguf_prefill_ext()
@@ -545,7 +552,7 @@ def run_gguf_experts_prefill_cuda(
             ids.contiguous(), perm, gids, goff, counts, base, rank_buf, num_local
         )
 
-    ext.q4s_ep4_gguf_prefill_moe_forward(
+    fwd_args = (
         x.contiguous(),
         int(w13_type),
         w13_p0.contiguous(),
@@ -575,6 +582,10 @@ def run_gguf_experts_prefill_cuda(
         bool(scale_0125),
         exec_mode,
     )
+    if shared_ready_event:
+        ext.q4s_ep4_gguf_prefill_moe_forward(*fwd_args, int(shared_ready_event))
+    else:
+        ext.q4s_ep4_gguf_prefill_moe_forward(*fwd_args)
     return out
 
 
@@ -600,6 +611,7 @@ def _run_q4s_ep4_gguf_chunk(
     shared_gate_logits: torch.Tensor | None = None,
     scale_0125: bool = False,
     out: torch.Tensor | None = None,
+    shared_ready_event: int = 0,
 ) -> torch.Tensor:
     if (
         shared_out is None
@@ -664,6 +676,7 @@ def _run_q4s_ep4_gguf_chunk(
         shared_gate_logits=shared_gate_logits,
         scale_0125=scale_0125,
         out=out,
+        shared_ready_event=shared_ready_event,
     )
 
 
@@ -836,13 +849,25 @@ def _q4s_ep4_gguf_partial_impl(x: torch.Tensor, block_key: str) -> torch.Tensor:
 
     experts: Q4SEp4GgufExperts = block.experts
     cap = _chunk_cap()
+    if m <= cap:
+        if block.shared_expert is not None and x_c.dtype == torch.float16:
+            sh_full, sh_ev = run_shared_expert_overlapped(block, x_c, m=m, use_q8_smem=True)
+        else:
+            sh_full, sh_ev = None, 0
+        return _run_q4s_ep4_gguf_chunk(
+            x_c,
+            block.gate.weight,
+            experts,
+            is_padding,
+            shared_out=sh_full,
+            shared_ready_event=sh_ev,
+        )
+
     sh_full = (
         block.shared_expert(x_c)
         if (block.shared_expert is not None and x_c.dtype == torch.float16)
         else None
     )
-    if m <= cap:
-        return _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding, shared_out=sh_full)
 
     if sh_full is not None and not sh_full.is_contiguous():
         sh_full = sh_full.contiguous()
@@ -881,10 +906,15 @@ def _q4s_ep4_gguf_moe_block_fused_impl(x: torch.Tensor, block_key: str) -> torch
 
     experts: Q4SEp4GgufExperts = block.experts
     if block.shared_expert is not None and MAX_FUSED_TOKENS < m <= _chunk_cap():
-        sh = block.shared_expert(x_c)
-        if not sh.is_contiguous():
-            sh = sh.contiguous()
-        combined = _run_q4s_ep4_gguf_chunk(x_c, block.gate.weight, experts, is_padding, shared_out=sh)
+        sh, sh_ev = run_shared_expert_overlapped(block, x_c, m=m, use_q8_smem=True)
+        combined = _run_q4s_ep4_gguf_chunk(
+            x_c,
+            block.gate.weight,
+            experts,
+            is_padding,
+            shared_out=sh,
+            shared_ready_event=sh_ev,
+        )
     else:
         routed_partial = experts(x_c, block.gate.weight)
         combined = (
@@ -954,12 +984,28 @@ def _q4s_ep4_gguf_moe_block_prefill_impl(x: torch.Tensor, block_key: str) -> tor
     if not shared_handles_ag and wait_hc_ag is not None:
         wait_hc_ag(x_c)
 
+    is_padding = current_is_padding(d)
+    cap = d["chunk_cap"]
+    if (
+        torch.cuda.is_current_stream_capturing()
+        and shared_mlp is not None
+        and MAX_FUSED_TOKENS < rows <= cap
+        and x_c.dtype == torch.float16
+    ):
+        sh, sh_ev = run_shared_expert_overlapped(block, x_c, m=rows, use_q8_smem=True)
+        combined = _run_q4s_ep4_gguf_chunk(
+            x_c,
+            block.gate.weight,
+            experts,
+            is_padding,
+            shared_out=sh,
+            shared_ready_event=sh_ev,
+        )
+        return maybe_all_reduce_partial(combined, rows, d)
+
     sh, pending_gl = run_shared_expert_deferred_gate(shared_mlp, x_c, d["pop_pending_gl"])
     if wait_hc_ag is not None:
         wait_hc_ag(x_c)
-
-    is_padding = current_is_padding(d)
-    cap = d["chunk_cap"]
 
     def _run_prefill_chunks(dst: torch.Tensor, padded_end: int, scale_0125: bool) -> None:
         for t0 in range(0, rows, cap):
@@ -1495,9 +1541,12 @@ def install() -> None:
         if activated_layers[0] == 1:
             log.info(
                 "q4sfuse.ep4_moe_gguf: activated Hybrid TP4-Attn + EP4-MoE GGUF (Q8_0/Q6_K) on Q4S "
-                "(E=256->64/rank, H=2048, I=512 full-width, top_k=8, fused_m8=%s, fuse_shared=%s)",
+                "(E=256->64/rank, H=2048, I=512 full-width, top_k=8, fused_m8=%s, fuse_shared=%s, "
+                "overlap_shared=%s[smem=%d])",
                 is_ep4_gguf_fused_enabled(),
                 is_ep4_gguf_fuse_shared_enabled(),
+                is_ep4_overlap_shared_enabled(),
+                ep4_shared_smem_bytes(),
             )
 
     def _wrapped_forward(

@@ -640,9 +640,8 @@ __device__ __forceinline__ void warp_unpack_store_b32(
 
 // 4A. Split-K-in-CTA HMMA.884: BM in {8, 16, 32}, BN = 32, BK = 32, WK = 4 (128 threads).
 // Each of the 4 warps runs its OWN independent K-slice -> ZERO __syncthreads() in K-loop!
-template <int BM, int WK, int MIN_BLOCKS>
-__global__ void __launch_bounds__(WK * 32, MIN_BLOCKS)
-k_q8_0_hmma_splitk(
+template <int BM, int WK>
+__device__ __forceinline__ void q8_0_hmma_splitk_body(
     const __half* __restrict__ X,
     const int8_t* __restrict__ Q,
     const __half* __restrict__ D,
@@ -767,11 +766,31 @@ k_q8_0_hmma_splitk(
   }
 }
 
+template <int BM, int WK, int MIN_BLOCKS>
+__global__ void __launch_bounds__(WK * 32, MIN_BLOCKS)
+k_q8_0_hmma_splitk(
+    const __half* __restrict__ X, const int8_t* __restrict__ Q,
+    const __half* __restrict__ D, __half* __restrict__ Y,
+    int M, int N, int K) {
+  q8_0_hmma_splitk_body<BM, WK>(X, Q, D, Y, M, N, K);
+}
+
+// ptxas sm_70 HMMA scheduler heuristic: wins +4.1%..+5.0% on BM=32 (c2) across GDN/out/shared_expert
+// while keeping BM=8/16 (c0/c1) normal so lm_head M=8/16 avoids regression.
+template <int BM, int WK, int MIN_BLOCKS>
+__global__ void __launch_bounds__(WK * 32, MIN_BLOCKS)
+cutlass_k_q8_0_hmma_splitk(
+    const __half* __restrict__ X, const int8_t* __restrict__ Q,
+    const __half* __restrict__ D, __half* __restrict__ Y,
+    int M, int N, int K) {
+  q8_0_hmma_splitk_body<BM, WK>(X, Q, D, Y, M, N, K);
+}
+
 // 4B. 2x A-Reuse Split-K HMMA.884: BM in {8, 16, 32}, BN = 64, WN = 2, WK = 2 (128 threads).
 // Two warps share sm_a per K-slice using named barrier bar_sync_n(1 + wk, 64)!
 template <int BM, int MIN_BLOCKS>
 __global__ void __launch_bounds__(128, MIN_BLOCKS)
-k_q8_0_hmma_wn2_wk2(
+cutlass_k_q8_0_hmma_wn2_wk2(
     const __half* __restrict__ X,
     const int8_t* __restrict__ Q,
     const __half* __restrict__ D,
@@ -905,9 +924,8 @@ k_q8_0_hmma_wn2_wk2(
 // 4C. Double-Buffered 2D-Tiled Volta HMMA.884 GEMM (WK = 1, direct register epilogue!):
 //   - cfg 4: BM=64, BN=64,  WM=2, WN=2 -> 128 threads, 16 KB SMEM, 2x A & 2x B reuse
 //   - cfg 5: BM=64, BN=128, WM=2, WN=4 -> 256 threads, 24 KB SMEM, 4x A & 2x B reuse
-template <int BM, int BN, int WM, int WN, int MIN_BLOCKS>
-__global__ void __launch_bounds__(WM * WN * 32, MIN_BLOCKS)
-k_q8_0_hmma_2d(
+template <int BM, int BN, int WM, int WN>
+__device__ __forceinline__ void q8_0_hmma_2d_body(
     const __half* __restrict__ X,
     const int8_t* __restrict__ Q,
     const __half* __restrict__ D,
@@ -1038,6 +1056,25 @@ k_q8_0_hmma_2d(
     write_pair(gr0, c_base + 4, acc[rb][4], acc[rb][5]);
     write_pair(gr2, c_base + 4, acc[rb][6], acc[rb][7]);
   }
+}
+
+template <int BM, int BN, int WM, int WN, int MIN_BLOCKS>
+__global__ void __launch_bounds__(WM * WN * 32, MIN_BLOCKS)
+k_q8_0_hmma_2d(
+    const __half* __restrict__ X, const int8_t* __restrict__ Q,
+    const __half* __restrict__ D, __half* __restrict__ Y,
+    int M, int N, int K) {
+  q8_0_hmma_2d_body<BM, BN, WM, WN>(X, Q, D, Y, M, N, K);
+}
+
+// ptxas sm_70 HMMA scheduler heuristic: wins +12.06% on 64x64 (c4, M=256); 64x128 (c5) stays normal.
+template <int BM, int BN, int WM, int WN, int MIN_BLOCKS>
+__global__ void __launch_bounds__(WM * WN * 32, MIN_BLOCKS)
+cutlass_k_q8_0_hmma_2d(
+    const __half* __restrict__ X, const int8_t* __restrict__ Q,
+    const __half* __restrict__ D, __half* __restrict__ Y,
+    int M, int N, int K) {
+  q8_0_hmma_2d_body<BM, BN, WM, WN>(X, Q, D, Y, M, N, K);
 }
 
 // 4D. High-Reuse Double-Buffered 2D-Tiled HMMA.884 (BM=64, BN=128, WM=2, WN=2, RB=4, CB=2):
@@ -1340,12 +1377,38 @@ void q8_0_gemv_out(
   }
 }
 
+constexpr int kMaxQ8OptInDynSmem = 53248;
+
+template <typename Fn>
+inline void ensure_q8_smem_optin(Fn fn, int dyn_smem, cudaStream_t st) {
+  if (dyn_smem <= 49152) return;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem);
+  }
+}
+
+void init_q8_hmma_smem_optin(int64_t smem_bytes) {
+  const int smem = static_cast<int>(std::min<int64_t>(std::max<int64_t>(smem_bytes, 0), kMaxQ8OptInDynSmem));
+  if (smem <= 49152) return;
+  cudaFuncSetAttribute(k_q8_0_hmma_splitk<8, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(k_q8_0_hmma_splitk<16, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(cutlass_k_q8_0_hmma_splitk<32, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(cutlass_k_q8_0_hmma_wn2_wk2<32, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(cutlass_k_q8_0_hmma_2d<64, 64, 2, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(k_q8_0_hmma_2d<64, 128, 2, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(cutlass_k_q8_0_hmma_wn2_wk2<16, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(cutlass_k_q8_0_hmma_wn2_wk2<8, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(k_q8_0_hmma_2d_64x128_cb2<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+}
+
 void q8_0_hmma_gemm_out(
     const torch::Tensor& x,
     const torch::Tensor& q_i8,
     const torch::Tensor& d_f16,
     torch::Tensor& out,
-    int cfg) {
+    int cfg,
+    int dyn_smem = 0) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.is_contiguous() && x.dim() == 2);
   TORCH_CHECK(q_i8.is_cuda() && q_i8.dtype() == torch::kInt8 && q_i8.is_contiguous() && q_i8.dim() == 2);
   TORCH_CHECK(d_f16.is_cuda() && d_f16.dtype() == torch::kFloat16 && d_f16.is_contiguous() && d_f16.dim() == 2);
@@ -1395,50 +1458,61 @@ void q8_0_hmma_gemm_out(
     }
   }
 
+  const int smem = (dyn_smem > 0) ? std::min(dyn_smem, kMaxQ8OptInDynSmem) : 0;
+
   switch (cfg) {
     case 0: {  // 8x32x32 WK=4
       dim3 grid((N + 31) / 32, (M + 7) / 8);
-      k_q8_0_hmma_splitk<8, 4, 4><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(k_q8_0_hmma_splitk<8, 4, 4>, smem, st);
+      k_q8_0_hmma_splitk<8, 4, 4><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
     case 1: {  // 16x32x32 WK=4
       dim3 grid((N + 31) / 32, (M + 15) / 16);
-      k_q8_0_hmma_splitk<16, 4, 4><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(k_q8_0_hmma_splitk<16, 4, 4>, smem, st);
+      k_q8_0_hmma_splitk<16, 4, 4><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 2: {  // 32x32x32 WK=4
+    case 2: {  // 32x32x32 WK=4 (cutlass_ ptxas schedule: +4.1%..+5.0%)
       dim3 grid((N + 31) / 32, (M + 31) / 32);
-      k_q8_0_hmma_splitk<32, 4, 2><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(cutlass_k_q8_0_hmma_splitk<32, 4, 2>, smem, st);
+      cutlass_k_q8_0_hmma_splitk<32, 4, 2><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 3: {  // 32x64x32 WN=2 WK=2
+    case 3: {  // 32x64x32 WN=2 WK=2 (cutlass_ ptxas schedule: +6.18% on gdn_qkvz M=128)
       dim3 grid((N + 63) / 64, (M + 31) / 32);
-      k_q8_0_hmma_wn2_wk2<32, 2><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(cutlass_k_q8_0_hmma_wn2_wk2<32, 2>, smem, st);
+      cutlass_k_q8_0_hmma_wn2_wk2<32, 2><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 4: {  // 64x64x32 WM=2 WN=2 WK=1 double-buffered
+    case 4: {  // 64x64x32 WM=2 WN=2 WK=1 double-buffered (cutlass_ ptxas schedule: +12.06% at M=256)
       dim3 grid((N + 63) / 64, (M + 63) / 64);
-      k_q8_0_hmma_2d<64, 64, 2, 2, 4><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(cutlass_k_q8_0_hmma_2d<64, 64, 2, 2, 4>, smem, st);
+      cutlass_k_q8_0_hmma_2d<64, 64, 2, 2, 4><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 5: {  // 64x128x32 WM=2 WN=4 WK=1 double-buffered
+    case 5: {  // 64x128x32 WM=2 WN=4 WK=1 double-buffered (normal: avoids -3.9% regression)
       dim3 grid((N + 127) / 128, (M + 63) / 64);
-      k_q8_0_hmma_2d<64, 128, 2, 4, 2><<<grid, 256, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(k_q8_0_hmma_2d<64, 128, 2, 4, 2>, smem, st);
+      k_q8_0_hmma_2d<64, 128, 2, 4, 2><<<grid, 256, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 6: {  // 16x64x32 WN=2 WK=2
+    case 6: {  // 16x64x32 WN=2 WK=2 (cutlass_ ptxas schedule: +3.70% on sh_dn M=16)
       dim3 grid((N + 63) / 64, (M + 15) / 16);
-      k_q8_0_hmma_wn2_wk2<16, 4><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(cutlass_k_q8_0_hmma_wn2_wk2<16, 4>, smem, st);
+      cutlass_k_q8_0_hmma_wn2_wk2<16, 4><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
     case 7: {  // 8x64x32 WN=2 WK=2
       dim3 grid((N + 63) / 64, (M + 7) / 8);
-      k_q8_0_hmma_wn2_wk2<8, 4><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(cutlass_k_q8_0_hmma_wn2_wk2<8, 4>, smem, st);
+      cutlass_k_q8_0_hmma_wn2_wk2<8, 4><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
-    case 8: {  // 64x128x32 WM=2 WN=2 RB=4 CB=2 (128 threads, 2x A-reuse, 4x B-reuse!)
+    case 8: {  // 64x128x32 WM=2 WN=2 RB=4 CB=2 (normal: avoids -1.4% on lm_head M=128)
       dim3 grid((N + 127) / 128, (M + 63) / 64);
-      k_q8_0_hmma_2d_64x128_cb2<2><<<grid, 128, 0, st>>>(Xp, Qp, Dp, Yp, M, N, K);
+      ensure_q8_smem_optin(k_q8_0_hmma_2d_64x128_cb2<2>, smem, st);
+      k_q8_0_hmma_2d_64x128_cb2<2><<<grid, 128, smem, st>>>(Xp, Qp, Dp, Yp, M, N, K);
       return;
     }
     default:
@@ -1457,6 +1531,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Regime A Volta Q8_0 GEMV (M=1..8, mode=0 auto)",
         py::arg("x"), py::arg("q_i8"), py::arg("d_f16"), py::arg("out"), py::arg("mode") = 0);
   m.def("q8_0_hmma_gemm", &q8_0_hmma_gemm_out,
-        "Regime B Volta HMMA.884 1-pass Q8_0 GEMM (cfg=-1 auto, 0..7 explicit)",
-        py::arg("x"), py::arg("q_i8"), py::arg("d_f16"), py::arg("out"), py::arg("cfg") = -1);
+        "Regime B Volta HMMA.884 1-pass Q8_0 GEMM (cfg=-1 auto, 0..8 explicit; optional dyn_smem for SM-sharding)",
+        py::arg("x"), py::arg("q_i8"), py::arg("d_f16"), py::arg("out"), py::arg("cfg") = -1,
+        py::arg("dyn_smem") = 0);
+  m.def("init_smem_optin", &init_q8_hmma_smem_optin,
+        "Pre-configure cudaFuncAttributeMaxDynamicSharedMemorySize before CUDA graph capture",
+        py::arg("smem_bytes") = kMaxQ8OptInDynSmem);
 }

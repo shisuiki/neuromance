@@ -304,7 +304,7 @@ __device__ __forceinline__ void select_top(
 // ----------------------------------------------------------------------------- Screen Kernels
 template <int W, int NC>
 __global__ void __launch_bounds__(W * 32, 1)
-k_screen_mma(
+cutlass_k_screen_mma(
     const __half* __restrict__ x,
     int R,
     const uint32_t* __restrict__ dbits,
@@ -512,7 +512,7 @@ __device__ __forceinline__ float w4_row_dot_2048(
 // Grid: (B,), Block: 256 threads (8 warps) -> outputs pairs [B, 2] fp32 (best_val, float(id_base + best_id))
 template <int KEEP, int MAX_PER_LANE>
 __global__ void __launch_bounds__(256)
-k_merge_rerank_w4(
+cutlass_k_merge_rerank_w4(
     const uint32_t* __restrict__ cand,     // [B, n_cand]
     const __half* __restrict__ x,          // [B, 2048]
     const uint32_t* __restrict__ packed,   // [V, 8, 32] int32
@@ -828,11 +828,11 @@ void screen_rerank_w4(
     const int smem = (int)(MAXQ * QS * 2 + MAXQ * rw * 2);
     static bool attr_set = false;
     if (!attr_set && smem > 48 * 1024) {
-      cudaFuncSetAttribute(k_screen_mma<W_MMA, NC_MMA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+      cudaFuncSetAttribute(cutlass_k_screen_mma<W_MMA, NC_MMA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
       attr_set = true;
     }
     dim3 grid(G, (B + MAXQ - 1) / MAXQ);
-    k_screen_mma<W_MMA, NC_MMA><<<grid, W_MMA * 32, smem, stream>>>(xp, B, dp, cp, rfp, candp, V_pad, (int)v_valid);
+    cutlass_k_screen_mma<W_MMA, NC_MMA><<<grid, W_MMA * 32, smem, stream>>>(xp, B, dp, cp, rfp, candp, V_pad, (int)v_valid);
   }
 
   const int n_cand = G * NC_USE;
@@ -841,15 +841,15 @@ void screen_rerank_w4(
   float* pp = pairs.data_ptr<float>();
   if (keep <= 32) {
     if (n_cand <= 640) {
-      k_merge_rerank_w4<32, 20><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
+      cutlass_k_merge_rerank_w4<32, 20><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
     } else {
-      k_merge_rerank_w4<32, 32><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
+      cutlass_k_merge_rerank_w4<32, 32><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
     }
   } else {
     if (n_cand <= 640) {
-      k_merge_rerank_w4<64, 20><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
+      cutlass_k_merge_rerank_w4<64, 20><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
     } else {
-      k_merge_rerank_w4<64, 32><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
+      cutlass_k_merge_rerank_w4<64, 32><<<B, 256, 0, stream>>>(candp, xp, wp, sp, pp, n_cand, (int)v_valid, (int)id_base);
     }
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);

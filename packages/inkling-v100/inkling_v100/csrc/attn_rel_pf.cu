@@ -207,7 +207,7 @@ __device__ __forceinline__ void apply_bias_and_mask_32(
 
 template <bool IS_FP8, int BM_WARPS, int BN>
 __global__ void __launch_bounds__(32 * BM_WARPS, 2)
-k_rel_pf(
+cutlass_k_rel_pf(
     const __half* __restrict__ q,
     const void* __restrict__ kc_raw,
     const void* __restrict__ vc_raw,
@@ -761,7 +761,7 @@ void dispatch_pf(
   cudaGetDevice(&dev);
   if (dev >= 0 && dev < 16 && !carveout_set[dev]) {
     cudaFuncSetAttribute(
-        k_rel_pf<IS_FP8, BM_WARPS, BN>,
+        cutlass_k_rel_pf<IS_FP8, BM_WARPS, BN>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
         cudaSharedmemCarveoutMaxShared);
     carveout_set[dev] = true;
@@ -769,7 +769,7 @@ void dispatch_pf(
 
   const int num_m_tiles = (max_query_len + BM - 1) / BM;
   dim3 grid(H_q, num_m_tiles, B);
-  k_rel_pf<IS_FP8, BM_WARPS, BN><<<grid, 32 * BM_WARPS, smem, stream>>>(
+  cutlass_k_rel_pf<IS_FP8, BM_WARPS, BN><<<grid, 32 * BM_WARPS, smem, stream>>>(
       q_ptr, kc_ptr, vc_ptr, rel_ptr, gate_ptr, sinks_ptr, out_ptr,
       bt_ptr, seq_ptr, cu_q_ptr,
       H_q, G, E, E_pad, window, page, page_shift, max_blocks, num_actual_tokens,
@@ -808,7 +808,7 @@ struct PfSM2x8 {
 
 template <bool IS_FP8, int BM_WARPS, int BN>
 __global__ void __launch_bounds__(32 * BM_WARPS, (BM_WARPS == 2) ? 3 : ((BN == 32 && IS_FP8) ? 3 : 2))
-k_rel_pf_2x8(
+cutlass_k_rel_pf_2x8(
     const __half* __restrict__ q,
     const void* __restrict__ kc_raw,
     const void* __restrict__ vc_raw,
@@ -1510,7 +1510,7 @@ void dispatch_pf_2x8(
   cudaGetDevice(&dev);
   if (dev >= 0 && dev < 16 && !carveout_set[dev]) {
     cudaFuncSetAttribute(
-        k_rel_pf_2x8<IS_FP8, BM_WARPS, BN>,
+        cutlass_k_rel_pf_2x8<IS_FP8, BM_WARPS, BN>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
         cudaSharedmemCarveoutMaxShared);
     carveout_set[dev] = true;
@@ -1518,7 +1518,7 @@ void dispatch_pf_2x8(
 
   const int num_m_tiles = (max_query_len + BM - 1) / BM;
   dim3 grid(H_q, num_m_tiles, B);
-  k_rel_pf_2x8<IS_FP8, BM_WARPS, BN><<<grid, 32 * BM_WARPS, smem, stream>>>(
+  cutlass_k_rel_pf_2x8<IS_FP8, BM_WARPS, BN><<<grid, 32 * BM_WARPS, smem, stream>>>(
       q_ptr, kc_ptr, vc_ptr, rel_ptr, gate_ptr, sinks_ptr, out_ptr,
       bt_ptr, seq_ptr, cu_q_ptr,
       H_q, G, E, E_pad, window, page, page_shift, max_blocks, num_actual_tokens,
@@ -1540,14 +1540,14 @@ std::string get_occupancy_report_impl() {
              name, nt, smem, attr.numRegs, blks, blks * (nt / 32));
     out += buf;
   };
-  rep("cfg1 fp8 1x8 BM16 BN32", k_rel_pf<true, 2, 32>, 64, PfSM<2, 32>::TOTAL);
-  rep("cfg2 fp8 1x8 BM32 BN32", k_rel_pf<true, 4, 32>, 128, PfSM<4, 32>::TOTAL);
-  rep("cfg3 fp8 1x8 BM32 BN64", k_rel_pf<true, 4, 64>, 128, PfSM<4, 64>::TOTAL);
-  rep("cfg4 fp8 1x8 BM64 BN64", k_rel_pf<true, 8, 64>, 256, PfSM<8, 64>::TOTAL);
-  rep("cfg5 fp8 2x8 BM64 BN64", k_rel_pf_2x8<true, 4, 64>, 128, PfSM2x8<4, 64>::TOTAL);
-  rep("cfg6 fp8 2x8 BM64 BN32", k_rel_pf_2x8<true, 4, 32>, 128, PfSM2x8<4, 32>::TOTAL);
-  rep("cfg5 fp16 2x8 BM64 BN64", k_rel_pf_2x8<false, 4, 64>, 128, PfSM2x8<4, 64>::TOTAL);
-  rep("cfg6 fp16 2x8 BM64 BN32", k_rel_pf_2x8<false, 4, 32>, 128, PfSM2x8<4, 32>::TOTAL);
+  rep("cfg1 fp8 1x8 BM16 BN32", cutlass_k_rel_pf<true, 2, 32>, 64, PfSM<2, 32>::TOTAL);
+  rep("cfg2 fp8 1x8 BM32 BN32", cutlass_k_rel_pf<true, 4, 32>, 128, PfSM<4, 32>::TOTAL);
+  rep("cfg3 fp8 1x8 BM32 BN64", cutlass_k_rel_pf<true, 4, 64>, 128, PfSM<4, 64>::TOTAL);
+  rep("cfg4 fp8 1x8 BM64 BN64", cutlass_k_rel_pf<true, 8, 64>, 256, PfSM<8, 64>::TOTAL);
+  rep("cfg5 fp8 2x8 BM64 BN64", cutlass_k_rel_pf_2x8<true, 4, 64>, 128, PfSM2x8<4, 64>::TOTAL);
+  rep("cfg6 fp8 2x8 BM64 BN32", cutlass_k_rel_pf_2x8<true, 4, 32>, 128, PfSM2x8<4, 32>::TOTAL);
+  rep("cfg5 fp16 2x8 BM64 BN64", cutlass_k_rel_pf_2x8<false, 4, 64>, 128, PfSM2x8<4, 64>::TOTAL);
+  rep("cfg6 fp16 2x8 BM64 BN32", cutlass_k_rel_pf_2x8<false, 4, 32>, 128, PfSM2x8<4, 32>::TOTAL);
   return out;
 }
 

@@ -20,18 +20,17 @@ using namespace q4sdp;
 //   1 = row-major FP16 + bias matrix [M, N]
 //   2 = gated silu(gate) * up -> row-major FP16 [M, N / 2] (paired 16-gate/16-up tile prepack)
 //   3 = Sentinel DirectPush [M, 2048] straight to TP4 NVLink mailbox
-template <int RB, int CB, int WK, int NCOL, int NROW, int MB, int EPI>
-__global__ void __launch_bounds__(KP<RB, CB, WK, NCOL, NROW>::NTH, MB)
-k_w4_gemm(
+template <int RB, int CB, int WK, int NCOL, int NROW, int EPI>
+__device__ __forceinline__ void w4_gemm_body(
     const uint8_t* __restrict__ W,
     const __half* __restrict__ X,
     const __half* __restrict__ Bias,
     __half* __restrict__ Y,
     Tp4DpArgs dp,
-    int M, int N, int K, int out_stride, int zero) {
+    int M, int N, int K, int out_stride, int zero,
+    uint8_t* sm) {
   using P = KP<RB, CB, WK, NCOL, NROW>;
   constexpr int NCW = P::NCW, TC = 32 * CB;
-  extern __shared__ __align__(16) uint8_t sm[];
 
   w4_tile_core<RB, CB, WK, NCOL, NROW>(W, X, M, N, K, zero, sm, [&](auto rv, auto ridx, int row0, int rows, unsigned xr) {
     if (xr == 0x9E3779B9u && zero == 1 && Y != nullptr) Y[0] = __float2half_rn(0.f);
@@ -88,11 +87,38 @@ k_w4_gemm(
 }
 
 template <int RB, int CB, int WK, int NCOL, int NROW, int MB, int EPI>
+__global__ void __launch_bounds__(KP<RB, CB, WK, NCOL, NROW>::NTH, MB)
+k_w4_gemm(
+    const uint8_t* __restrict__ W, const __half* __restrict__ X,
+    const __half* __restrict__ Bias, __half* __restrict__ Y,
+    Tp4DpArgs dp, int M, int N, int K, int out_stride, int zero) {
+  extern __shared__ __align__(16) uint8_t sm[];
+  w4_gemm_body<RB, CB, WK, NCOL, NROW, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, zero, sm);
+}
+
+// ptxas sm_70 HMMA heuristic: wins +2.0%..+2.4% for R8 >= 32 (M > 16); verified 0 bar_sync_n hangs across all configs.
+template <int RB, int CB, int WK, int NCOL, int NROW, int MB, int EPI>
+__global__ void __launch_bounds__(KP<RB, CB, WK, NCOL, NROW>::NTH, MB)
+cutlass_k_w4_gemm(
+    const uint8_t* __restrict__ W, const __half* __restrict__ X,
+    const __half* __restrict__ Bias, __half* __restrict__ Y,
+    Tp4DpArgs dp, int M, int N, int K, int out_stride, int zero) {
+  extern __shared__ __align__(16) uint8_t sm[];
+  w4_gemm_body<RB, CB, WK, NCOL, NROW, EPI>(W, X, Bias, Y, dp, M, N, K, out_stride, zero, sm);
+}
+
+template <int RB, int CB, int WK, int NCOL, int NROW, int MB, int EPI>
 void launch_w4(
     const uint8_t* W, const __half* X, const __half* Bias, __half* Y,
     const Tp4DpArgs& dp, int M, int N, int K, int out_stride, cudaStream_t st) {
   using P = KP<RB, CB, WK, NCOL, NROW>;
-  auto fn = k_w4_gemm<RB, CB, WK, NCOL, NROW, MB, EPI>;
+  auto fn = []() {
+    if constexpr (P::R8 >= 32) {
+      return cutlass_k_w4_gemm<RB, CB, WK, NCOL, NROW, MB, EPI>;
+    } else {
+      return k_w4_gemm<RB, CB, WK, NCOL, NROW, MB, EPI>;
+    }
+  }();
   static bool init = false;
   if (!init) {
     TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, P::SMEM) == cudaSuccess);

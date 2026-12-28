@@ -141,7 +141,7 @@ struct SP8 {
 // Y: GATED=0 -> [M][N] row-major fp16; GATED=1 -> [M][N/2] row-major fp16.
 template <int WM, int WN, int RB, int CB, int MB, int WLD = 0, int HALF_PIPE = 0, int GATED = 0>
 __global__ void __launch_bounds__(SP8<WM, WN, RB, CB>::NTH, MB)
-k_fp8_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S,
+cutlass_k_fp8_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S,
             __half* __restrict__ Y, int M, int N, int K, int gridM, int zero) {
   static_assert(!GATED || CB == 2, "GATED requires CB == 2 (gate tile p + up tile p + NT/2)");
   using P = SP8<WM, WN, RB, CB>;
@@ -428,7 +428,7 @@ k_fp8_short(const uint8_t* __restrict__ W, const __half* __restrict__ X, const _
 template <int WM, int WN, int RB, int CB, int MB, int WLD, int HALF_PIPE, int GATED>
 void init_fp8_dev(int dev, cudaStream_t st) {
   using P = SP8<WM, WN, RB, CB>;
-  auto fn = k_fp8_short<WM, WN, RB, CB, MB, WLD, HALF_PIPE, GATED>;
+  auto fn = cutlass_k_fp8_short<WM, WN, RB, CB, MB, WLD, HALF_PIPE, GATED>;
   static std::once_flag flags[MAX_DEVS];
   TORCH_CHECK(dev >= 0 && dev < MAX_DEVS, "fp8_short: device index out of range [0, 32)");
   std::call_once(flags[dev], [&]() {
@@ -450,7 +450,7 @@ template <int WM, int WN, int RB, int CB, int MB, int WLD, int HALF_PIPE, int GA
 void launch_fp8(const uint8_t* W, const __half* X, const __half* S, __half* Y,
                 int M, int N, int K, int dev, cudaStream_t st) {
   using P = SP8<WM, WN, RB, CB>;
-  auto fn = k_fp8_short<WM, WN, RB, CB, MB, WLD, HALF_PIPE, GATED>;
+  auto fn = cutlass_k_fp8_short<WM, WN, RB, CB, MB, WLD, HALF_PIPE, GATED>;
   init_fp8_dev<WM, WN, RB, CB, MB, WLD, HALF_PIPE, GATED>(dev, st);
   const int gridM = (M + P::BM - 1) / P::BM;
   const int out_n = GATED ? (N / 2) : N;

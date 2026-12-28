@@ -96,7 +96,7 @@ __device__ __forceinline__ void mma_qpn_k8_cb1(
 //     computes one 32-col output tile `bx` (grid.x = H / 32 = 64).
 template <int GATED, int DIRECT_IN, int WK>
 __global__ void __launch_bounds__(32 * (GATED ? (2 * WK) : WK), GATED ? 4 : ((WK <= 4) ? 8 : 5))
-k_q4s_hmma_bm8(
+cutlass_k_q4s_hmma_bm8(
     const uint4* __restrict__ X_u4,
     const uint2* __restrict__ W_qpn_u2,
     const uint8_t* __restrict__ S_qpn,
@@ -335,9 +335,8 @@ k_q4s_hmma_bm8(
 //   `bx + NT/2` sharing the exact same SMEM A-tile; epilogue reuses the 128*BM byte union as
 //   `float f32[BM][32]` (zero extra SMEM, zero extra regs, <=96 regs on BM=64 -> 5 CTAs/SM, 0 spills).
 // - GATED=0 (W2, grid.x = H / 64 = 32): gi=0 computes tile `2*bx`, gi=1 computes tile `2*bx + 1`.
-template <int BM, int GATED, int DIRECT_IN, int MIN_BLOCKS>
-__global__ void __launch_bounds__(128, MIN_BLOCKS)
-k_q4s_hmma_bn64(
+template <int BM, int GATED, int DIRECT_IN>
+__device__ __forceinline__ void q4s_hmma_bn64_body(
     const uint4* __restrict__ X_u4,
     const uint2* __restrict__ W_qpn_u2,
     const uint8_t* __restrict__ S_qpn,
@@ -635,6 +634,32 @@ k_q4s_hmma_bn64(
   }
 }
 
+template <int BM, int GATED, int DIRECT_IN, int MIN_BLOCKS>
+__global__ void __launch_bounds__(128, MIN_BLOCKS)
+k_q4s_hmma_bn64(
+    const uint4* __restrict__ X_u4, const uint2* __restrict__ W_qpn_u2,
+    const uint8_t* __restrict__ S_qpn, const float* __restrict__ g_t,
+    const int32_t* __restrict__ perm, const float* __restrict__ weights,
+    const int4* __restrict__ tile_desc, const int32_t* __restrict__ tile_count,
+    uint4* __restrict__ Y_u4, int N_full, int K, int topk, int scatter_out) {
+  q4s_hmma_bn64_body<BM, GATED, DIRECT_IN>(
+      X_u4, W_qpn_u2, S_qpn, g_t, perm, weights, tile_desc, tile_count, Y_u4, N_full, K, topk, scatter_out);
+}
+
+// ptxas sm_70 HMMA heuristic: BM=16 gains +8.81% at M=256 (+6.90% sustained @ 228 W, +5.51% lower J/iter);
+// BM=32/64 stay on normal symbol to avoid -3.0% at M>=512.
+template <int BM, int GATED, int DIRECT_IN, int MIN_BLOCKS>
+__global__ void __launch_bounds__(128, MIN_BLOCKS)
+cutlass_k_q4s_hmma_bn64(
+    const uint4* __restrict__ X_u4, const uint2* __restrict__ W_qpn_u2,
+    const uint8_t* __restrict__ S_qpn, const float* __restrict__ g_t,
+    const int32_t* __restrict__ perm, const float* __restrict__ weights,
+    const int4* __restrict__ tile_desc, const int32_t* __restrict__ tile_count,
+    uint4* __restrict__ Y_u4, int N_full, int K, int topk, int scatter_out) {
+  q4s_hmma_bn64_body<BM, GATED, DIRECT_IN>(
+      X_u4, W_qpn_u2, S_qpn, g_t, perm, weights, tile_desc, tile_count, Y_u4, N_full, K, topk, scatter_out);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Exact QPN NVFP4 -> FP16 [N, K] row-major dequantization kernels
 // ---------------------------------------------------------------------------
@@ -812,13 +837,32 @@ inline void launch_combine_nvfp4(
     int T,
     int topk,
     int H,
+    cudaEvent_t shared_ready_event,
     cudaStream_t stream) {
+  if (shared_ready_event != nullptr) {
+    CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready_event, 0));
+  }
   const int H8 = H / 8;
   const int comb_th = pick_row_threads(H8);
   k_combine_from_sorted<false><<<T, comb_th, 0, stream>>>(
       reinterpret_cast<const uint4*>(y2_ptr), inv_perm_ptr,
       shared_u4, nullptr, 0, T_shared, reinterpret_cast<uint4*>(out_ptr),
       T, T, topk, H8, 1.0f);
+}
+
+template <int BM, int GATED, int DIRECT_IN, int MIN_BLOCKS>
+inline void launch_bn64_sel(
+    dim3 grid,
+    const uint4* X_u4, const uint2* W_qpn_u2, const uint8_t* S_qpn, const float* g_t,
+    const int32_t* perm, const float* weights, const int4* tile_desc, const int32_t* tile_count,
+    uint4* Y_u4, int N_full, int K, int topk, int scatter_out, cudaStream_t stream) {
+  if constexpr (BM == 16) {
+    cutlass_k_q4s_hmma_bn64<BM, GATED, DIRECT_IN, MIN_BLOCKS><<<grid, 128, 0, stream>>>(
+        X_u4, W_qpn_u2, S_qpn, g_t, perm, weights, tile_desc, tile_count, Y_u4, N_full, K, topk, scatter_out);
+  } else {
+    k_q4s_hmma_bn64<BM, GATED, DIRECT_IN, MIN_BLOCKS><<<grid, 128, 0, stream>>>(
+        X_u4, W_qpn_u2, S_qpn, g_t, perm, weights, tile_desc, tile_count, Y_u4, N_full, K, topk, scatter_out);
+  }
 }
 
 template <int BM, int MIN_BLOCKS>
@@ -850,6 +894,7 @@ void launch_hmma_single_bn64(
     int max_g,
     int topk,
     bool combine,
+    cudaEvent_t shared_ready_event,
     cudaStream_t stream) {
   const int max_tiles = std::min(S, S / BM + max_g);
   const int prep_blocks = std::max(1, (S + 255) / 256);
@@ -861,22 +906,24 @@ void launch_hmma_single_bn64(
       tile_desc_ptr, tile_count_ptr, max_g, BM);
 
   const dim3 grid13(I / 32, max_tiles, 1);
-  k_q4s_hmma_bn64<BM, 1, 0, MIN_BLOCKS><<<grid13, 128, 0, stream>>>(
+  launch_bn64_sel<BM, 1, 0, MIN_BLOCKS>(
+      grid13,
       reinterpret_cast<const uint4*>(x_ptr),
       reinterpret_cast<const uint2*>(w13_ptr),
       s13_ptr, g13_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
-      reinterpret_cast<uint4*>(inter_ptr), N13, H, topk, 0);
+      reinterpret_cast<uint4*>(inter_ptr), N13, H, topk, 0, stream);
 
   const dim3 grid2((H + 63) / 64, max_tiles, 1);
   __half* w2_dst = combine ? y2_ptr : out_ptr;
-  k_q4s_hmma_bn64<BM, 0, 1, MIN_BLOCKS><<<grid2, 128, 0, stream>>>(
+  launch_bn64_sel<BM, 0, 1, MIN_BLOCKS>(
+      grid2,
       reinterpret_cast<const uint4*>(inter_ptr),
       reinterpret_cast<const uint2*>(w2_ptr),
       s2_ptr, g2_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
-      reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1);
+      reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1, stream);
 
   if (combine) {
-    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, shared_ready_event, stream);
   }
 }
 
@@ -909,6 +956,7 @@ void launch_hmma_single_bm8(
     int max_g,
     int topk,
     bool combine,
+    cudaEvent_t shared_ready_event,
     cudaStream_t stream) {
   const int max_tiles = std::min(S, S / 8 + max_g);
   const int prep_blocks = std::max(1, (S + 255) / 256);
@@ -920,7 +968,7 @@ void launch_hmma_single_bm8(
       tile_desc_ptr, tile_count_ptr, max_g, 8);
 
   const dim3 grid13(I / 32, max_tiles, 1);
-  k_q4s_hmma_bm8<1, 0, WK><<<grid13, 32 * 2 * WK, 0, stream>>>(
+  cutlass_k_q4s_hmma_bm8<1, 0, WK><<<grid13, 32 * 2 * WK, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr),
       reinterpret_cast<const uint2*>(w13_ptr),
       s13_ptr, g13_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
@@ -928,14 +976,14 @@ void launch_hmma_single_bm8(
 
   const dim3 grid2(H / 32, max_tiles, 1);
   __half* w2_dst = combine ? y2_ptr : out_ptr;
-  k_q4s_hmma_bm8<0, 1, WK><<<grid2, 32 * WK, 0, stream>>>(
+  cutlass_k_q4s_hmma_bm8<0, 1, WK><<<grid2, 32 * WK, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr),
       reinterpret_cast<const uint2*>(w2_ptr),
       s2_ptr, g2_ptr, perm_ptr, wt_ptr, tile_desc_ptr, tile_count_ptr,
       reinterpret_cast<uint4*>(w2_dst), H, I, topk, combine ? 0 : 1);
 
   if (combine) {
-    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, shared_ready_event, stream);
   }
 }
 
@@ -967,6 +1015,7 @@ void launch_hmma_small_2b(
     int max_g,
     int topk,
     bool combine,
+    cudaEvent_t shared_ready_event,
     cudaStream_t stream) {
   const int max_16 = std::min(S, S / 9 + 1);
   const int max_8 = max_g;
@@ -982,12 +1031,12 @@ void launch_hmma_small_2b(
 
   const int gx13 = I / 32;
   if (max_16 > 0) {
-    k_q4s_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
+    cutlass_k_q4s_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr,
         g13_ptr, perm_ptr, wt_ptr, tiles_16, counts2 + 0, reinterpret_cast<uint4*>(inter_ptr),
         N13, H, topk, 0);
   }
-  k_q4s_hmma_bm8<1, 0, 4><<<dim3(gx13, max_8, 1), 256, 0, stream>>>(
+  cutlass_k_q4s_hmma_bm8<1, 0, 4><<<dim3(gx13, max_8, 1), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr,
       g13_ptr, perm_ptr, wt_ptr, tiles_8, counts2 + 1, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, 0);
@@ -995,18 +1044,18 @@ void launch_hmma_small_2b(
   __half* w2_dst = combine ? y2_ptr : out_ptr;
   const int scat = combine ? 0 : 1;
   if (max_16 > 0) {
-    k_q4s_hmma_bn64<16, 0, 1, 8><<<dim3((H + 63) / 64, max_16, 1), 128, 0, stream>>>(
+    cutlass_k_q4s_hmma_bn64<16, 0, 1, 8><<<dim3((H + 63) / 64, max_16, 1), 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr,
         g2_ptr, perm_ptr, wt_ptr, tiles_16, counts2 + 0, reinterpret_cast<uint4*>(w2_dst),
         H, I, topk, scat);
   }
-  k_q4s_hmma_bm8<0, 1, 4><<<dim3(H / 32, max_8, 1), 128, 0, stream>>>(
+  cutlass_k_q4s_hmma_bm8<0, 1, 4><<<dim3(H / 32, max_8, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr,
       g2_ptr, perm_ptr, wt_ptr, tiles_8, counts2 + 1, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, scat);
 
   if (combine) {
-    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, shared_ready_event, stream);
   }
 }
 
@@ -1038,6 +1087,7 @@ void launch_hmma_exact_fit_multi(
     int max_g,
     int topk,
     bool combine,
+    cudaEvent_t shared_ready_event,
     cudaStream_t stream) {
   const int max_64 = std::min(S, S / 33 + 1);
   const int max_32 = max_g;
@@ -1066,7 +1116,7 @@ void launch_hmma_exact_fit_multi(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr,
       g13_ptr, perm_ptr, wt_ptr, tiles_32, counts3 + 1, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, 0);
-  k_q4s_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
+  cutlass_k_q4s_hmma_bn64<16, 1, 0, 8><<<dim3(gx13, max_16, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(x_ptr), reinterpret_cast<const uint2*>(w13_ptr), s13_ptr,
       g13_ptr, perm_ptr, wt_ptr, tiles_16, counts3 + 2, reinterpret_cast<uint4*>(inter_ptr),
       N13, H, topk, 0);
@@ -1085,13 +1135,13 @@ void launch_hmma_exact_fit_multi(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr,
       g2_ptr, perm_ptr, wt_ptr, tiles_32, counts3 + 1, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, scat);
-  k_q4s_hmma_bn64<16, 0, 1, 8><<<dim3(gx2, max_16, 1), 128, 0, stream>>>(
+  cutlass_k_q4s_hmma_bn64<16, 0, 1, 8><<<dim3(gx2, max_16, 1), 128, 0, stream>>>(
       reinterpret_cast<const uint4*>(inter_ptr), reinterpret_cast<const uint2*>(w2_ptr), s2_ptr,
       g2_ptr, perm_ptr, wt_ptr, tiles_16, counts3 + 2, reinterpret_cast<uint4*>(w2_dst),
       H, I, topk, scat);
 
   if (combine) {
-    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, stream);
+    launch_combine_nvfp4(y2_ptr, inv_perm_ptr, shared_u4, T_shared, out_ptr, T, topk, H, shared_ready_event, stream);
   }
 }
 
@@ -1182,7 +1232,8 @@ void q4s_ep4_prefill_moe_forward(
     bool combine,
     int64_t mode,
     bool use_direct_dequant,
-    c10::optional<torch::Tensor> shared_out = c10::nullopt) {
+    c10::optional<torch::Tensor> shared_out = c10::nullopt,
+    int64_t shared_ready_event = 0) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kFloat16 && x.dim() == 2);
   TORCH_CHECK(w13_qpn.is_cuda() && w13_qpn.is_contiguous() && w13_qpn.scalar_type() == torch::kUInt8);
   TORCH_CHECK(s13_qpn.is_cuda() && s13_qpn.is_contiguous() && s13_qpn.scalar_type() == torch::kUInt8);
@@ -1226,6 +1277,9 @@ void q4s_ep4_prefill_moe_forward(
 
   const at::cuda::CUDAGuard guard(x.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cudaEvent_t sh_ev = (shared_ready_event != 0)
+                          ? reinterpret_cast<cudaEvent_t>(shared_ready_event)
+                          : nullptr;
 
   const uint8_t* w13_ptr = w13_qpn.data_ptr<uint8_t>();
   const uint8_t* s13_ptr = s13_qpn.data_ptr<uint8_t>();
@@ -1266,7 +1320,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_single_bm8<4>(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     } else if (eff_mode == 7) {
       const int need_tiles = std::min(S, S / 9 + 1) + max_g;
       TORCH_CHECK(tile_desc_buf.numel() >= static_cast<int64_t>(need_tiles) * 4,
@@ -1274,7 +1328,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_small_2b(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     } else if (eff_mode == 4) {
       const int need_tiles = std::min(S, S / 33 + 1) + 2 * max_g;
       TORCH_CHECK(tile_desc_buf.numel() >= static_cast<int64_t>(need_tiles) * 4,
@@ -1282,7 +1336,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_exact_fit_multi(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     } else if (eff_mode == 1) {
       const int need_tiles = std::min(S, S / 16 + max_g);
       TORCH_CHECK(tile_desc_buf.numel() >= static_cast<int64_t>(need_tiles) * 4,
@@ -1290,7 +1344,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_single_bn64<16, 8>(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     } else if (eff_mode == 2) {
       const int need_tiles = std::min(S, S / 32 + max_g);
       TORCH_CHECK(tile_desc_buf.numel() >= static_cast<int64_t>(need_tiles) * 4,
@@ -1298,7 +1352,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_single_bn64<32, 6>(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     } else {
       const int need_tiles = std::min(S, S / 64 + max_g);
       TORCH_CHECK(tile_desc_buf.numel() >= static_cast<int64_t>(need_tiles) * 4,
@@ -1306,7 +1360,7 @@ void q4s_ep4_prefill_moe_forward(
       launch_hmma_single_bn64<64, 5>(
           x_h, w13_ptr, s13_ptr, g13_ptr, w2_ptr, s2_ptr, g2_ptr,
           perm_ptr, gids_ptr, goff_ptr, wt_ptr, inv_perm_ptr, tile_desc_ptr, tile_count_ptr,
-          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, stream);
+          inter_h, y2_h, out_h, shared_u4, T_shared, T, H, I, N13, S, max_g, static_cast<int>(topk), combine, sh_ev, stream);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
@@ -1342,6 +1396,9 @@ void q4s_ep4_prefill_moe_forward(
   }
   if (n_act == 0 || n_local == 0) {
     if (combine) {
+      if (sh_ev != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, sh_ev, 0));
+      }
       CUDA_CHECK(cudaMemsetAsync(
           out.data_ptr<at::Half>(), 0, static_cast<size_t>(T) * H * sizeof(at::Half), stream));
       if (shared_u4 != nullptr && T_shared > 0) {
@@ -1408,7 +1465,7 @@ void q4s_ep4_prefill_moe_forward(
   if (combine) {
     launch_combine_nvfp4(
         y2_h, inv_perm_ptr, shared_u4, T_shared,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, static_cast<int>(topk), H, stream);
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, static_cast<int>(topk), H, sh_ev, stream);
   } else {
     k_scatter_rows<<<n_local, gather_th, 0, stream>>>(
         reinterpret_cast<const uint4*>(y2_h), perm_ptr,
@@ -1430,5 +1487,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("w_buf0"), py::arg("tile_desc_buf"), py::arg("tile_count_buf"),
         py::arg("inter_scratch"), py::arg("y2_scratch"), py::arg("inv_perm_scratch"),
         py::arg("out"), py::arg("topk"), py::arg("combine"), py::arg("mode"),
-        py::arg("use_direct_dequant"), py::arg("shared_out") = c10::nullopt);
+        py::arg("use_direct_dequant"), py::arg("shared_out") = c10::nullopt,
+        py::arg("shared_ready_event") = 0);
 }

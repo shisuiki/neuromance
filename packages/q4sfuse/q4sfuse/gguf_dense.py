@@ -37,6 +37,8 @@ Safety invariants:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from typing import Any
 
@@ -69,6 +71,19 @@ _INSTALLED = False
 _OPS_REGISTERED = False
 _EXT: Any = None
 _SCRATCH_WS: dict[torch.device, torch.Tensor] = {}
+_ACTIVE_HMMA_DYN_SMEM: int = 0
+
+
+@contextmanager
+def q8_0_hmma_dyn_smem(smem_bytes: int) -> Iterator[None]:
+    """Temporarily set Volta dynamic SMEM (e.g. 53248 B = 52 KiB) for SM-sharded Q8_0 HMMA ops."""
+    global _ACTIVE_HMMA_DYN_SMEM
+    prev = _ACTIVE_HMMA_DYN_SMEM
+    _ACTIVE_HMMA_DYN_SMEM = max(0, min(53248, int(smem_bytes)))
+    try:
+        yield
+    finally:
+        _ACTIVE_HMMA_DYN_SMEM = prev
 
 
 def gguf_dense_enabled() -> bool:
@@ -104,6 +119,12 @@ def load_q4s_q8_0_ext(
         force_rebuild=force_rebuild,
         verbose=verbose,
     )
+    if (
+        hasattr(_EXT, "init_smem_optin")
+        and torch.cuda.is_available()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _EXT.init_smem_optin(53248)
     return _EXT
 
 
@@ -259,7 +280,11 @@ def q4s_q8_0_linear_forward(
         if m >= 160 and not torch.cuda.is_current_stream_capturing():
             wait_hc_ag_peers_if_needed(x2)
         cfg = _pick_hmma_cfg(m, n, k)
-        ext.q8_0_hmma_gemm(x2, q_i8, d_f16, out, cfg)
+        dyn_smem = _ACTIVE_HMMA_DYN_SMEM
+        if dyn_smem > 0:
+            ext.q8_0_hmma_gemm(x2, q_i8, d_f16, out, cfg, dyn_smem)
+        else:
+            ext.q8_0_hmma_gemm(x2, q_i8, d_f16, out, cfg)
         return out.reshape(*batch_shape, n)
 
     # Regime C: Coalesced split-plane dequant into reusable 16 MiB scratch + cuBLAS HGEMM

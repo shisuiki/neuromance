@@ -24,10 +24,11 @@
 namespace {
 using namespace q27fp8;
 
+// ptxas sm_70 HMMA heuristic: +2.0%..+2.4% across M=8..64 (verified 0 bar_sync_n hangs across all configs).
 template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int MB, int PR = 0>   // smallrows: PR
 __global__ void __launch_bounds__(KP8<RB, CB, WK, NCOL, NROW, MODE, PR>::NTH, MB)
-k_fp8(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S, __half* __restrict__ Y,
-      int M, int N, int K, int zero) {
+cutlass_k_fp8(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S, __half* __restrict__ Y,
+              int M, int N, int K, int zero) {
   extern __shared__ __align__(16) uint8_t sm[];
   fp8_tile<RB, CB, WK, NCOL, NROW, MODE, PR>(W, X, S, Y, M, N, K, zero, blockIdx.x, sm);
 }
@@ -35,7 +36,7 @@ k_fp8(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half*
 template <int RB, int CB, int WK, int NCOL, int NROW, int MODE, int MB, int PR = 0>   // smallrows: PR
 void launch(const uint8_t* W, const __half* X, const __half* S, __half* Y, int M, int N, int K, cudaStream_t st) {
   using P = KP8<RB, CB, WK, NCOL, NROW, MODE, PR>;
-  auto fn = k_fp8<RB, CB, WK, NCOL, NROW, MODE, MB, PR>;
+  auto fn = cutlass_k_fp8<RB, CB, WK, NCOL, NROW, MODE, MB, PR>;
   static bool init = false;
   if (!init) {
     // the smallest shared-memory carveout that keeps the occupancy MB (the rest stays L1)
@@ -54,15 +55,15 @@ void launch(const uint8_t* W, const __half* X, const __half* S, __half* Y, int M
 // smallrows: the FP8 MLP gate_up with the SiLU-and-mul epilogue (fp8_tile GATED): N = 2 I, Y [M][I]
 template <int RB, int WK, int NCOL, int NROW, int MB>
 __global__ void __launch_bounds__(KP8<RB, 2, WK, NCOL, NROW, 4, 1>::NTH, MB)
-k_fp8g(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S, __half* __restrict__ Y,
-       int M, int N, int K, int zero) {
+cutlass_k_fp8g(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S, __half* __restrict__ Y,
+               int M, int N, int K, int zero) {
   extern __shared__ __align__(16) uint8_t sm[];
   fp8_tile<RB, 2, WK, NCOL, NROW, 4, 1, 0, 1>(W, X, S, Y, M, N, K, zero, blockIdx.x, sm);
 }
 template <int RB, int WK, int NCOL, int NROW, int MB>
 void launchg(const uint8_t* W, const __half* X, const __half* S, __half* Y, int M, int N, int K, cudaStream_t st) {
   using P = KP8<RB, 2, WK, NCOL, NROW, 4, 1>;
-  auto fn = k_fp8g<RB, WK, NCOL, NROW, MB>;
+  auto fn = cutlass_k_fp8g<RB, WK, NCOL, NROW, MB>;
   static bool init = false;
   if (!init) {
     TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, P::SMEM) == cudaSuccess);
@@ -80,8 +81,8 @@ void launchg(const uint8_t* W, const __half* X, const __half* S, __half* Y, int 
 // DirectPush FP8 linear (M <= 64, N == 5120): pushes 16-byte uint4s straight into TP4 sentinel mailbox!
 template <int RB, int CB, int WK, int NCOL, int NROW, int MB>
 __global__ void __launch_bounds__(KP8<RB, CB, WK, NCOL, NROW, 4, 1>::NTH, MB)
-k_fp8_dp(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S,
-         int M, int N, int K, int zero, q27dp::Tp4DpArgs dp) {
+cutlass_k_fp8_dp(const uint8_t* __restrict__ W, const __half* __restrict__ X, const __half* __restrict__ S,
+                 int M, int N, int K, int zero, q27dp::Tp4DpArgs dp) {
   extern __shared__ __align__(16) uint8_t sm[];
   fp8_tile<RB, CB, WK, NCOL, NROW, 4, 1, 0, 0, 1>(W, X, S, nullptr, M, N, K, zero, blockIdx.x, sm, nullptr, 0x7FFFFFFF, dp);
 }
@@ -89,7 +90,7 @@ template <int RB, int CB, int WK, int NCOL, int NROW, int MB>
 void launch_dp(const uint8_t* W, const __half* X, const __half* S, int M, int N, int K,
                const q27dp::Tp4DpArgs& dp, cudaStream_t st) {
   using P = KP8<RB, CB, WK, NCOL, NROW, 4, 1>;
-  auto fn = k_fp8_dp<RB, CB, WK, NCOL, NROW, MB>;
+  auto fn = cutlass_k_fp8_dp<RB, CB, WK, NCOL, NROW, MB>;
   static bool init = false;
   if (!init) {
     TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, P::SMEM) == cudaSuccess);

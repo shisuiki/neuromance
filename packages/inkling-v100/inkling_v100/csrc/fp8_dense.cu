@@ -469,7 +469,7 @@ struct SP8 {
 
 template <int WM, int WN, int RB, int CB, int MB, int HALF_PIPE, int SPLIT3>
 __global__ void __launch_bounds__(SP8<WM, WN, RB, CB>::NTH, MB)
-k_fp8_prefill2d(
+cutlass_k_fp8_prefill2d(
     const uint8_t* __restrict__ W,
     const __half* __restrict__ X0,
     const __half* __restrict__ X1,
@@ -725,7 +725,7 @@ void launch_prefill2d(
     int c1, int c2, const __half* S16, __half* Y,
     int M, int N_pad, int N_out, int K, int dev, cudaStream_t st) {
   using P = SP8<WM, WN, RB, CB>;
-  auto fn = k_fp8_prefill2d<WM, WN, RB, CB, MB, HALF_PIPE, SPLIT3>;
+  auto fn = cutlass_k_fp8_prefill2d<WM, WN, RB, CB, MB, HALF_PIPE, SPLIT3>;
   static std::once_flag flags[32];
   if (dev >= 0 && dev < 32) {
     std::call_once(flags[dev], [&]() {

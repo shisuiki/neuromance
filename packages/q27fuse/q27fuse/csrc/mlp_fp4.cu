@@ -12,6 +12,8 @@
 //   - EPI 1 (gate+up): silu(gate) * up, written in mma-fragment order [Ir/8][R8][8] for the down kernel; R8 = padded
 //     rows of the M bucket (16, 32, 48, 64); EPI 0 (down): row-major [M][N] fp16.
 // y = x W^T with W = E2M1 * E4M3 / g; the MMAs see E2M1 * E4M3 * 2^-14, the epilogue multiplies by epi = 2^14 / g.
+// SAFETY NOTE: Do NOT add "cutlass" to k_mlp symbol names here — ptxas 12.9's cutlass pass deadlocks
+// on MODE 4's named bar_sync_n(1 + wk, G * 32) barriers in k_mlp on sm_70.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

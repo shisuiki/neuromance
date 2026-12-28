@@ -71,10 +71,12 @@ def k_ranges(
     return out
 
 
+_CAPTURE_BASE = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20})
+
+
 def capture_counts(lo: int, hi: int) -> list[int]:
-    """Capture exact powers/multiples covering 1..max_reqs without OOMing graph pool."""
-    base = {1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32}
-    return sorted({b for b in range(lo, hi + 1) if b in base or b % 8 == 0} | {lo, hi})
+    """Capture dense low-concurrency and 8-step buckets covering [lo, hi] (fine buckets VRAM-guarded in dfly2.py)."""
+    return sorted({b for b in range(lo, hi + 1) if b in _CAPTURE_BASE or b % 8 == 0} | {lo, hi})
 
 
 def apply_spec_k() -> None:

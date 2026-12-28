@@ -67,10 +67,12 @@ def ranges(cfg: list[tuple[int, int]], K: int, max_reqs: int) -> list[tuple[int,
     return out
 
 
+_FINE_CAPTURE_BASE = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20})
+
+
 def capture_counts(lo: int, hi: int) -> list[int]:
-    """Request-count graph buckets inside [lo, hi] (includes 10, 12 to eliminate B=9..12 cliff)."""
-    base = {1, 2, 3, 4, 6, 8, 10, 12, 16}
-    return sorted({b for b in range(lo, hi + 1) if b in base or b % 8 == 0} | {hi})
+    """Request-count graph buckets inside [lo, hi] (fine low-B steps + multiples of 8)."""
+    return sorted({b for b in range(lo, hi + 1) if b in _FINE_CAPTURE_BASE or b % 8 == 0} | {hi})
 
 
 def apply() -> None:

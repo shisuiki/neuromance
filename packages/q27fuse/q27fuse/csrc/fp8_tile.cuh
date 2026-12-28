@@ -18,21 +18,20 @@ __device__ __forceinline__ void mma884(float* d, unsigned a0, unsigned a1, unsig
 }
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
+__device__ __forceinline__ __half2 ldcs_h2(const __half* p) {
+  const unsigned u = __ldcs(reinterpret_cast<const unsigned*>(p));
+  return *reinterpret_cast<const __half2*>(&u);
+}
 __device__ __forceinline__ uint4 lda16(const void* p) { return __ldg(reinterpret_cast<const uint4*>(p)); }
-// smallrows: weight loads, CG 0 = ld.global.nc.L1::no_allocate (read-only path), CG 1 = ld.global.cg (fp8_gdn_in.cu at
-// 33..64 rows; why: mlp_fp4.cu ldw16)
+// Single-use decode weight loads use ld.global.cs (Volta LDG.E.EF evict-first on coherent L2 path)
+// so streaming weights preserve CUDA-graph kernel machine code in L2.
 template <int CG>
 __device__ __forceinline__ uint4 ldw16(const void* p) {
-  if constexpr (CG) {
-    uint4 v;
-    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-  } else {
-    return ldg16na(p);
-  }
+  (void)CG;
+  return ldg16na(p);
 }
 __device__ __forceinline__ void bar_sync_n(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 __device__ __forceinline__ unsigned f8x2(unsigned p) {             // bytes 0 and 2 of p (E4M3) -> fp16x2 = E4M3 * 2^-8
@@ -222,7 +221,7 @@ __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __
     for (int idx = threadIdx.x; idx < NCOL * rows * 16; idx += NCW * 32) {
       const int c = idx / (rows * 16), rr = idx % (rows * 16), row = rr / 16, col = (rr % 16) * 2;
       const int gcol = (bx * NCOL + c) * 32 + col;
-      const __half2 sg = *reinterpret_cast<const __half2*>(S + gcol), su = *reinterpret_cast<const __half2*>(S + NO + gcol);
+      const __half2 sg = ldcs_h2(S + gcol), su = ldcs_h2(S + NO + gcol);
       const float g0 = rv(ridx(c, row, col)) * __low2float(sg), g1 = rv(ridx(c, row, col + 1)) * __high2float(sg);
       const float u0 = rv(ridx(c, row, 32 + col)) * __low2float(su), u1 = rv(ridx(c, row, 33 + col)) * __high2float(su);
       *reinterpret_cast<__half2*>(Y + (size_t)row * NO + gcol) =
@@ -239,7 +238,7 @@ __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __
       const int c = idx / (rows * (TC / 8)), rr = idx % (rows * (TC / 8));
       const int row = rr / (TC / 8), col = (rr % (TC / 8)) * 8;
       const int gcol = (bx * NCOL + c) * TC + col;
-      const uint4 sv = *reinterpret_cast<const uint4*>(S + gcol);
+      const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(S + gcol));
       const __half2* sh = reinterpret_cast<const __half2*>(&sv);
       uint4 ov;
       __half2* oh = reinterpret_cast<__half2*>(&ov);
@@ -257,7 +256,7 @@ __device__ __forceinline__ void fp8_tile(const uint8_t* __restrict__ W, const __
     const int c = idx / (rows * (TC / 2)), rr = idx % (rows * (TC / 2));
     const int row = rr / (TC / 2), col = (rr % (TC / 2)) * 2;
     const int gcol = (bx * NCOL + c) * TC + col;
-    const __half2 s = *reinterpret_cast<const __half2*>(S + gcol);
+    const __half2 s = ldcs_h2(S + gcol);
     const float v0 = rv(ridx(c, row, col)) * __low2float(s), v1 = rv(ridx(c, row, col + 1)) * __high2float(s);
     __half* yp = Y2 == nullptr ? Y + (size_t)row * N + gcol
                  : gcol < split ? Y + (size_t)row * split + gcol : Y2 + (size_t)row * (N - split) + (gcol - split);

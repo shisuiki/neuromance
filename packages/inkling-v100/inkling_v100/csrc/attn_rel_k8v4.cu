@@ -95,6 +95,32 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ldcs16(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ldcs8(const void* p) {
+  uint2 v;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ unsigned short ldcs2(const void* p) {
+  unsigned short v;
+  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint64_t ldcs64(const void* p) {
+  uint64_t v;
+  asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
+
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
 __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
@@ -641,7 +667,7 @@ k_rel_k8v4_dec(
     if (cand >= 0) {
       const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k_tok_st;
       const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) return cand;
+      if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) return cand;
     }
     return -1;
   };
@@ -662,7 +688,7 @@ k_rel_k8v4_dec(
       const int sl = (ktok < 16) ? (s0 + ktok) : (s1 + ktok - 16);
       const uint8_t* p = kv_base + pg * blk_stride + (int64_t)sl * k_tok_st + (int64_t)h * HD;
 #pragma unroll
-      for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+      for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
     } else {
       const int k_idx = tok0 + ktok;
       if (k_idx < seqlen_k) {
@@ -670,7 +696,7 @@ k_rel_k8v4_dec(
         const int sl = (page_shift >= 0) ? (k_idx & pmask) : (k_idx - pi * page);
         const uint8_t* p = kv_base + get_pg(pi) * blk_stride + (int64_t)sl * k_tok_st + (int64_t)h * HD;
 #pragma unroll
-        for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+        for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
       } else {
 #pragma unroll
         for (int i = 0; i < 8; i++) kr[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -695,12 +721,12 @@ k_rel_k8v4_dec(
       const uint8_t* ep = exact_v + ((int64_t)eslot * ETILE + l3) * k_tok_st + (int64_t)h * HD + vdim;
       if (tok_base + 15 < seqlen_k) {
 #pragma unroll
-        for (int i = 0; i < 4; i++) vr[base_i + i] = ldg16(ep + (int64_t)(4 * i) * k_tok_st);
+        for (int i = 0; i < 4; i++) vr[base_i + i] = ldcs16(ep + (int64_t)(4 * i) * k_tok_st);
       } else {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k)
-                               ? ldg16(ep + (int64_t)(4 * i) * k_tok_st)
+                               ? ldcs16(ep + (int64_t)(4 * i) * k_tok_st)
                                : make_uint4(0u, 0u, 0u, 0u);
         }
       }
@@ -711,19 +737,19 @@ k_rel_k8v4_dec(
       if (tok_base + 15 < seqlen_k) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-          const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_tok_st);
+          const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_tok_st);
           vr[base_i + i].x = w.x;
           vr[base_i + i].y = w.y;
-          vs[base_i + i] = ldg2(vsp + (int64_t)(4 * i) * vs_tok_st);
+          vs[base_i + i] = ldcs2(vsp + (int64_t)(4 * i) * vs_tok_st);
         }
       } else {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           if (tok_base + l3 + 4 * i < seqlen_k) {
-            const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_tok_st);
+            const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_tok_st);
             vr[base_i + i].x = w.x;
             vr[base_i + i].y = w.y;
-            vs[base_i + i] = ldg2(vsp + (int64_t)(4 * i) * vs_tok_st);
+            vs[base_i + i] = ldcs2(vsp + (int64_t)(4 * i) * vs_tok_st);
           } else {
             vr[base_i + i].x = 0u; vr[base_i + i].y = 0u; vs[base_i + i] = 0;
           }
@@ -1344,7 +1370,7 @@ k_ink_k8v4_pf_wmma(
         // K8 chunk (16 bytes -> 16 halfs at 2^-8 scale)
         uint4 w = make_uint4(0u, 0u, 0u, 0u);
         if (valid_blk) {
-          w = ldg16(kv_base + pg * blk_stride + (int64_t)slot * k_tok_st + (int64_t)kvh * HD + c * 16);
+          w = ldcs16(kv_base + pg * blk_stride + (int64_t)slot * k_tok_st + (int64_t)kvh * HD + c * 16);
         }
         uint4 h0, h1;
         e4m3x4(w.x, h0.x, h0.y); e4m3x4(w.y, h0.z, h0.w);
@@ -1367,13 +1393,13 @@ k_ink_k8v4_pf_wmma(
             if (cand >= 0) {
               const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(slot & ~15) * k_tok_st;
               const uint64_t es = exact_sig[cand];
-              if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+              if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
             }
           }
           if (eslot >= 0) {
             const uint8_t* ep = exact_v + (((int64_t)eslot * ETILE + (slot & 15)) * HKV_INK + kvh) * HD + grp * 32;
-            const uint4 w0 = ldg16(ep);
-            const uint4 w1 = ldg16(ep + 16);
+            const uint4 w0 = ldcs16(ep);
+            const uint4 w1 = ldcs16(ep + 16);
             uint4 h0, h1, h2, h3;
             e4m3x4_unit(w0.x, h0.x, h0.y); e4m3x4_unit(w0.y, h0.z, h0.w);
             e4m3x4_unit(w0.z, h1.x, h1.y); e4m3x4_unit(w0.w, h1.z, h1.w);
@@ -1385,9 +1411,9 @@ k_ink_k8v4_pf_wmma(
             *reinterpret_cast<uint4*>(dst + 24) = h3;
           } else {
             const uint8_t* blk_ptr = kv_base + pg * blk_stride;
-            const uint4 w = ldg16(blk_ptr + r1_off + (int64_t)slot * v4_tok_st + (int64_t)kvh * (HD / 2) + grp * 16);
+            const uint4 w = ldcs16(blk_ptr + r1_off + (int64_t)slot * v4_tok_st + (int64_t)kvh * (HD / 2) + grp * 16);
             const __half2 sc_h2 = __half2half2(__ushort_as_half(
-                ldg2(blk_ptr + r2_off + (int64_t)slot * vs_tok_st + (int64_t)kvh * 8 + grp * 2)));
+                ldcs2(blk_ptr + r2_off + (int64_t)slot * vs_tok_st + (int64_t)kvh * 8 + grp * 2)));
             uint4 h0, h1, h2, h3;
             i4x8_to_h2(w.x, sc_h2, h0.x, h0.y, h0.z, h0.w);
             i4x8_to_h2(w.y, sc_h2, h1.x, h1.y, h1.z, h1.w);
@@ -1754,7 +1780,7 @@ k_dfly2_k8v4_ctx_attn(
     if (cand >= 0) {
       const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k_tok_st;
       const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) return cand;
+      if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) return cand;
     }
     return -1;
   };
@@ -1772,7 +1798,7 @@ k_dfly2_k8v4_ctx_attn(
       const int sl = (ktok < 16) ? (s0 + ktok) : (s1 + ktok - 16);
       const uint8_t* p = kv_base + pg * blk_stride + (int64_t)sl * k_tok_st + (int64_t)h * HD;
 #pragma unroll
-      for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+      for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
     } else {
       const int k_idx = tok0 + ktok;
       if (k_idx < seqlen_k) {
@@ -1780,7 +1806,7 @@ k_dfly2_k8v4_ctx_attn(
         const int sl = (page_shift >= 0) ? (k_idx & pmask) : (k_idx - pi * page);
         const uint8_t* p = kv_base + get_pg(pi) * blk_stride + (int64_t)sl * k_tok_st + (int64_t)h * HD;
 #pragma unroll
-        for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+        for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
       } else {
 #pragma unroll
         for (int i = 0; i < 8; i++) kr[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -1805,7 +1831,7 @@ k_dfly2_k8v4_ctx_attn(
       const uint8_t* ep = exact_v + ((int64_t)eslot * ETILE + l3) * k_tok_st + (int64_t)h * HD + vdim;
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldg16(ep + (int64_t)(4 * i) * k_tok_st)
+        vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldcs16(ep + (int64_t)(4 * i) * k_tok_st)
                                                             : make_uint4(0u, 0u, 0u, 0u);
       }
     } else {
@@ -1815,9 +1841,9 @@ k_dfly2_k8v4_ctx_attn(
 #pragma unroll
       for (int i = 0; i < 4; i++) {
         if (tok_base + l3 + 4 * i < seqlen_k) {
-          const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_tok_st);
+          const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_tok_st);
           vr[base_i + i].x = w.x; vr[base_i + i].y = w.y;
-          vs[base_i + i] = ldg2(vsp + (int64_t)(4 * i) * vs_tok_st);
+          vs[base_i + i] = ldcs2(vsp + (int64_t)(4 * i) * vs_tok_st);
         } else {
           vr[base_i + i].x = 0u; vr[base_i + i].y = 0u; vs[base_i + i] = 0;
         }

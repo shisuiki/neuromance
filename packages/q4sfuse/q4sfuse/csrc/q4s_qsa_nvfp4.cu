@@ -88,6 +88,33 @@ __device__ __forceinline__ uint8_t ldg1(const void* p) {
   return static_cast<uint8_t>(v);
 }
 
+// Evict-first streaming loads (ld.global.cs -> LDG.E.EF on sm_70) for single-use KV / Host-UVA streams.
+__device__ __forceinline__ uint4 ldcs16(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ldcs8(const void* p) {
+  uint2 v;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint32_t ldcs4(const void* p) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint8_t ldcs1(const void* p) {
+  unsigned int v;
+  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+  return static_cast<uint8_t>(v);
+}
+
 // ---- Unified Host-Slab Primitives (group-32 INT8 = 288 B/tok, FP16 = 512 B/tok; 100% 32B-aligned) ----
 struct HostPlaneRaw {
   uint4 d;    // FP16: all 16B; INT8: d.x, d.y = 8B signed int8 codes
@@ -132,13 +159,13 @@ __device__ __forceinline__ HostPlaneRaw issue_host_plane(const uint8_t* src, int
   r.d = make_uint4(0u, 0u, 0u, 0u);
   r.sc = 0.0f;
   if constexpr (PREC == HOST_PREC_FP16) {
-    r.d = ldg16(src + lane * 16);
+    r.d = ldcs16(src + lane * 16);
   } else if constexpr (PREC == HOST_PREC_INT8) {
-    const uint2 q = ldg8(src + lane * 8);
+    const uint2 q = ldcs8(src + lane * 8);
     r.d.x = q.x;
     r.d.y = q.y;
     if (lane < 8) {
-      r.sc = __ldg(reinterpret_cast<const float*>(src + 256) + lane);
+      r.sc = __ldcs(reinterpret_cast<const float*>(src + 256) + lane);
     }
   }
   return r;
@@ -1252,11 +1279,11 @@ k_q4s_nvfp4_attn(
         const float* gs_tok = last_gs_blk + static_cast<int64_t>(off) * 2;
 
         // Overlap both K and V HBM loads upfront before QK compute!
-        const uint32_t k_u32 = ldg4(k_tok + lane * 4);
-        const uint8_t k_sc8 = ldg1(k_tok + 128 + (lane >> 1));
-        const float2 kv_gsc = *reinterpret_cast<const float2*>(gs_tok);
-        const uint32_t v_u32 = ldg4(v_tok + lane * 4);
-        const uint8_t v_sc8 = ldg1(v_tok + 128 + (lane >> 1));
+        const uint32_t k_u32 = ldcs4(k_tok + lane * 4);
+        const uint8_t k_sc8 = ldcs1(k_tok + 128 + (lane >> 1));
+        const float2 kv_gsc = __ldcs(reinterpret_cast<const float2*>(gs_tok));
+        const uint32_t v_u32 = ldcs4(v_tok + lane * 4);
+        const uint8_t v_sc8 = ldcs1(v_tok + 128 + (lane >> 1));
 
         // Volta native FP16x2 __hfma2 QK dot directly on e2m1x8_to_h2 (zero F2F, 2x throughput!)
         __half2 kh2[4];
@@ -1601,20 +1628,20 @@ k_q4s_nvfp4_gather_kv_fp16(
   float gsc;
   if constexpr (!HAS_MAP) {
     src_144 = gpu_nvfp4 + static_cast<int64_t>(phys_blk) * gpu_kv_blk_stride + plane_off;
-    gsc = __ldg(gpu_gscale + static_cast<int64_t>(phys_blk) * gpu_gs_blk_stride + gs_off);
+    gsc = __ldcs(gpu_gscale + static_cast<int64_t>(phys_blk) * gpu_gs_blk_stride + gs_off);
   } else {
     const int gblk = __ldg(phys_to_gpu + phys_blk);
     if (gblk >= 0) {
       src_144 = gpu_nvfp4 + static_cast<int64_t>(gblk) * gpu_kv_blk_stride + plane_off;
-      gsc = __ldg(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride + gs_off);
+      gsc = __ldcs(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride + gs_off);
     } else {
       src_144 = host_nvfp4 + static_cast<int64_t>(phys_blk) * host_kv_blk_stride + plane_off;
-      gsc = __ldg(host_gscale + static_cast<int64_t>(phys_blk) * host_gs_blk_stride + gs_off);
+      gsc = __ldcs(host_gscale + static_cast<int64_t>(phys_blk) * host_gs_blk_stride + gs_off);
     }
   }
 
-  const uint32_t u32 = ldg4(src_144 + lane * 4);
-  const uint8_t sc8 = ldg1(src_144 + 128 + (lane >> 1));
+  const uint32_t u32 = ldcs4(src_144 + lane * 4);
+  const uint8_t sc8 = ldcs1(src_144 + 128 + (lane >> 1));
   float vals[8];
   e2m1x8_to_f32(u32, e4m3_to_sghi2(sc8), vals);
   const float mult = gsc * 256.0f;
@@ -1669,20 +1696,20 @@ k_q4s_nvfp4_dequant_slots_fp16(
   float gsc;
   if constexpr (!HAS_MAP) {
     src_144 = gpu_nvfp4 + phys_blk * gpu_kv_blk_stride + plane_off;
-    gsc = __ldg(gpu_gscale + phys_blk * gpu_gs_blk_stride + gs_off);
+    gsc = __ldcs(gpu_gscale + phys_blk * gpu_gs_blk_stride + gs_off);
   } else {
     const int gblk = __ldg(phys_to_gpu + phys_blk);
     if (gblk >= 0) {
       src_144 = gpu_nvfp4 + static_cast<int64_t>(gblk) * gpu_kv_blk_stride + plane_off;
-      gsc = __ldg(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride + gs_off);
+      gsc = __ldcs(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride + gs_off);
     } else {
       src_144 = host_nvfp4 + phys_blk * host_kv_blk_stride + plane_off;
-      gsc = __ldg(host_gscale + phys_blk * host_gs_blk_stride + gs_off);
+      gsc = __ldcs(host_gscale + phys_blk * host_gs_blk_stride + gs_off);
     }
   }
 
-  const uint32_t u32 = ldg4(src_144 + lane * 4);
-  const uint8_t sc8 = ldg1(src_144 + 128 + (lane >> 1));
+  const uint32_t u32 = ldcs4(src_144 + lane * 4);
+  const uint8_t sc8 = ldcs1(src_144 + 128 + (lane >> 1));
   float vals[8];
   e2m1x8_to_f32(u32, e4m3_to_sghi2(sc8), vals);
   const float mult = gsc * 256.0f;
@@ -1728,10 +1755,10 @@ k_q4s_nvfp4_dequant_blocks_fp16(
       static_cast<int64_t>(kv) * block_size * NVFP4_BYTES + static_cast<int64_t>(tok) * NVFP4_BYTES;
   const uint8_t* src_144 = gpu_nvfp4 + static_cast<int64_t>(pb) * gpu_kv_blk_stride + plane_off;
   const float gsc =
-      __ldg(gpu_gscale + static_cast<int64_t>(pb) * gpu_gs_blk_stride + static_cast<int64_t>(tok) * 2 + kv);
+      __ldcs(gpu_gscale + static_cast<int64_t>(pb) * gpu_gs_blk_stride + static_cast<int64_t>(tok) * 2 + kv);
 
-  const uint32_t u32 = ldg4(src_144 + lane * 4);
-  const uint8_t sc8 = ldg1(src_144 + 128 + (lane >> 1));
+  const uint32_t u32 = ldcs4(src_144 + lane * 4);
+  const uint8_t sc8 = ldcs1(src_144 + 128 + (lane >> 1));
   float vals[8];
   e2m1x8_to_f32(u32, e4m3_to_sghi2(sc8), vals);
   const float mult = gsc * 256.0f;
@@ -1926,9 +1953,9 @@ k_q4s_fp16v_sieve(
       }
 
       const uint8_t* k_tok = last_kv_blk + static_cast<int64_t>(off) * NVFP4_BYTES;
-      const uint32_t k_u32 = ldg4(k_tok + lane * 4);
-      const uint8_t k_sc8 = ldg1(k_tok + 128 + (lane >> 1));
-      const float k_gsc = __ldg(last_gs_blk + static_cast<int64_t>(off) * 2);
+      const uint32_t k_u32 = ldcs4(k_tok + lane * 4);
+      const uint8_t k_sc8 = ldcs1(k_tok + 128 + (lane >> 1));
+      const float k_gsc = __ldcs(last_gs_blk + static_cast<int64_t>(off) * 2);
 
       __half2 kh2[4];
       e2m1x8_to_h2(k_u32, e4m3_to_sghi2(k_sc8), kh2);
@@ -2232,7 +2259,7 @@ k_q4s_refine_prefetch_host(
     uint4* dst4 = reinterpret_cast<uint4*>(
         gpu_cache + static_cast<int64_t>(u) * slot_bytes_rt);
     for (int i = lane; i < n_u4; i += 32) {
-      dst4[i] = ldg16(src4 + i);
+      dst4[i] = ldcs16(src4 + i);
     }
   }
 }
@@ -2407,24 +2434,24 @@ k_q4s_fp16v_gather_apply(
       if constexpr (!HAS_MAP) {
         v_tok = gpu_nvfp4 + static_cast<int64_t>(phys_blk) * gpu_kv_blk_stride + kv_plane_stride +
                 static_cast<int64_t>(off) * NVFP4_BYTES;
-        v_gsc = __ldg(gpu_gscale + static_cast<int64_t>(phys_blk) * gpu_gs_blk_stride +
-                      static_cast<int64_t>(off) * 2 + 1);
+        v_gsc = __ldcs(gpu_gscale + static_cast<int64_t>(phys_blk) * gpu_gs_blk_stride +
+                       static_cast<int64_t>(off) * 2 + 1);
       } else {
         if (gblk >= 0) {
           v_tok = gpu_nvfp4 + static_cast<int64_t>(gblk) * gpu_kv_blk_stride + kv_plane_stride +
                   static_cast<int64_t>(off) * NVFP4_BYTES;
-          v_gsc = __ldg(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride +
-                        static_cast<int64_t>(off) * 2 + 1);
+          v_gsc = __ldcs(gpu_gscale + static_cast<int64_t>(gblk) * gpu_gs_blk_stride +
+                         static_cast<int64_t>(off) * 2 + 1);
         } else {
           v_tok = host_nvfp4 + static_cast<int64_t>(phys_blk) * host_kv_blk_stride + kv_plane_stride +
                   static_cast<int64_t>(off) * NVFP4_BYTES;
-          v_gsc = __ldg(host_gscale + static_cast<int64_t>(phys_blk) * host_gs_blk_stride +
-                        static_cast<int64_t>(off) * 2 + 1);
+          v_gsc = __ldcs(host_gscale + static_cast<int64_t>(phys_blk) * host_gs_blk_stride +
+                         static_cast<int64_t>(off) * 2 + 1);
         }
       }
 
-      const uint32_t v_u32 = ldg4(v_tok + lane * 4);
-      const uint8_t v_sc8 = ldg1(v_tok + 128 + (lane >> 1));
+      const uint32_t v_u32 = ldcs4(v_tok + lane * 4);
+      const uint8_t v_sc8 = ldcs1(v_tok + 128 + (lane >> 1));
       float vnv[8];
       e2m1x8_to_f32(v_u32, e4m3_to_sghi2(v_sc8), vnv);
       const float v_sc256 = v_gsc * 256.0f;

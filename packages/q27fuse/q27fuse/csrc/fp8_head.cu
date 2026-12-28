@@ -95,7 +95,7 @@ __device__ __forceinline__ void head_tile(const uint8_t* __restrict__ W, const _
     s2[cb] = 0;
     if (WS) {
       const int col = (t * CB + cb) * 32 + 8 * ((lane >> 2) & 3) + (lane & 3) + 4 * (lane >> 4);
-      const __half s = S16[col];
+      const __half s = __ushort_as_half(__ldcs(reinterpret_cast<const unsigned short*>(S16 + col)));
       const __half2 ss = __halves2half2(s, s);
       s2[cb] = *reinterpret_cast<const unsigned*>(&ss);
     }
@@ -217,7 +217,7 @@ __device__ __forceinline__ void head_tile(const uint8_t* __restrict__ W, const _
   constexpr int TC = 32 * CB;
   auto value = [&](int c, int row, int col) {                     // fp32 logit before the fp16 rounding
     const float v = rv(ridx(c, row, col));
-    return WS ? v : v * S32[(bx * NCOL + c) * TC + col] * 256.f;
+    return WS ? v : v * __ldcs(S32 + (bx * NCOL + c) * TC + col) * 256.f;
   };
   if constexpr (EPI == 0) {
     for (int idx = threadIdx.x; idx < NCOL * rows * (TC / 2); idx += NCW * 32) {

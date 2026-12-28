@@ -56,6 +56,14 @@ __device__ __forceinline__ uint4 ldg16(const void* p) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ldcs16(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
 template <int M_WARPS, int T_WARPS>
 __device__ __forceinline__ void bar_tw_sync(int tw) {
   if constexpr (M_WARPS > 1) {
@@ -363,11 +371,11 @@ k_rel_attn(
       if constexpr (IS_FP8) {
         const uint8_t* p = reinterpret_cast<const uint8_t*>(kc_raw) + pg * kb + (int64_t)sl * kt + kh_off;
 #pragma unroll
-        for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+        for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
       } else {
         const __half* p = reinterpret_cast<const __half*>(kc_raw) + pg * kb + (int64_t)sl * kt + kh_off;
 #pragma unroll
-        for (int i = 0; i < 16; i++) kr[i] = ldg16(p + 8 * i);
+        for (int i = 0; i < 16; i++) kr[i] = ldcs16(p + 8 * i);
       }
     } else {
       const int k_idx = tok0 + ktok;
@@ -378,11 +386,11 @@ k_rel_attn(
         if constexpr (IS_FP8) {
           const uint8_t* p = reinterpret_cast<const uint8_t*>(kc_raw) + pg * kb + (int64_t)sl * kt + kh_off;
 #pragma unroll
-          for (int i = 0; i < 8; i++) kr[i] = ldg16(p + 16 * i);
+          for (int i = 0; i < 8; i++) kr[i] = ldcs16(p + 16 * i);
         } else {
           const __half* p = reinterpret_cast<const __half*>(kc_raw) + pg * kb + (int64_t)sl * kt + kh_off;
 #pragma unroll
-          for (int i = 0; i < 16; i++) kr[i] = ldg16(p + 8 * i);
+          for (int i = 0; i < 16; i++) kr[i] = ldcs16(p + 8 * i);
         }
       } else {
 #pragma unroll
@@ -404,9 +412,9 @@ k_rel_attn(
       const uint8_t* p0 = vc + pg0 * vb + (int64_t)(s0 + l3) * vt + vh_off + vdim;
       const uint8_t* p1 = vc + pg1 * vb + (int64_t)(s1 + l3) * vt + vh_off + vdim;
 #pragma unroll
-      for (int i = 0; i < 4; i++) vr[i] = ldg16(p0 + (int64_t)(4 * i) * vt);
+      for (int i = 0; i < 4; i++) vr[i] = ldcs16(p0 + (int64_t)(4 * i) * vt);
 #pragma unroll
-      for (int i = 0; i < 4; i++) vr[4 + i] = ldg16(p1 + (int64_t)(4 * i) * vt);
+      for (int i = 0; i < 4; i++) vr[4 + i] = ldcs16(p1 + (int64_t)(4 * i) * vt);
     } else {
 #pragma unroll
       for (int i = 0; i < 8; i++) {
@@ -415,7 +423,7 @@ k_rel_attn(
           const int pi = (page_shift >= 0) ? (v_idx >> page_shift) : (v_idx / page);
           const int sl = (page_shift >= 0) ? (v_idx & pmask) : (v_idx - pi * page);
           const int64_t pg = get_pg(pi);
-          vr[i] = ldg16(vc + pg * vb + (int64_t)sl * vt + vh_off + vdim);
+          vr[i] = ldcs16(vc + pg * vb + (int64_t)sl * vt + vh_off + vdim);
         } else {
           vr[i] = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -434,8 +442,8 @@ k_rel_attn(
 #pragma unroll
       for (int i = 0; i < 4; i++) {
         const __half* qptr = p + (int64_t)(4 * i) * vt;
-        vr[2 * i] = ldg16(qptr);
-        vr[2 * i + 1] = ldg16(qptr + 8);
+        vr[2 * i] = ldcs16(qptr);
+        vr[2 * i + 1] = ldcs16(qptr + 8);
       }
     } else {
 #pragma unroll
@@ -446,8 +454,8 @@ k_rel_attn(
           const int sl = (page_shift >= 0) ? (v_idx & pmask) : (v_idx - pi * page);
           const int64_t pg = get_pg(pi);
           const __half* qptr = vc + pg * vb + (int64_t)sl * vt + vh_off + vdim;
-          vr[2 * i] = ldg16(qptr);
-          vr[2 * i + 1] = ldg16(qptr + 8);
+          vr[2 * i] = ldcs16(qptr);
+          vr[2 * i + 1] = ldcs16(qptr + 8);
         } else {
           vr[2 * i] = make_uint4(0u, 0u, 0u, 0u);
           vr[2 * i + 1] = make_uint4(0u, 0u, 0u, 0u);

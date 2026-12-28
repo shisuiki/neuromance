@@ -96,17 +96,38 @@ k_prepare_prefill_tiles_single(
     }
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
+    // Longest-expert-first tile emission in 3 descending row-count bands
+    // so full BM-row tiles launch upfront instead of becoming wave-tail stragglers.
+    const int half_bm = BM >> 1;
     int nt = 0;
+    // Pass 0: full tiles (rows == BM)
     for (int g = 0; g < max_g; ++g) {
       const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      const int m = s1 - s0;
-      if (m <= 0) continue;
+      const int m = goff[g + 1] - s0;
+      if (m < BM) continue;
       const int e = gids[g];
-      for (int r0 = 0; r0 < m; r0 += BM) {
-        const int rows = (m - r0 < BM) ? (m - r0) : BM;
-        tile_desc[nt] = make_int4(e, s0 + r0, rows, 0);
-        nt++;
+      for (int r0 = 0; r0 + BM <= m; r0 += BM) {
+        tile_desc[nt++] = make_int4(e, s0 + r0, BM, 0);
+      }
+    }
+    // Pass 1: upper-half partial tiles (BM / 2 < rows < BM)
+    for (int g = 0; g < max_g; ++g) {
+      const int s0 = goff[g];
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
+      const int rem = m % BM;
+      if (rem > half_bm) {
+        tile_desc[nt++] = make_int4(gids[g], s0 + (m - rem), rem, 0);
+      }
+    }
+    // Pass 2: small remainder tiles (0 < rows <= BM / 2)
+    for (int g = 0; g < max_g; ++g) {
+      const int s0 = goff[g];
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
+      const int rem = m % BM;
+      if (rem > 0 && rem <= half_bm) {
+        tile_desc[nt++] = make_int4(gids[g], s0 + (m - rem), rem, 0);
       }
     }
     tile_count[0] = nt;
@@ -131,22 +152,37 @@ k_prepare_small_tiles_2b(
     }
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
+    // Longest-expert-first emission inside both buckets:
+    //   tiles_16: full 16-row tiles first, then 9..15-row partial tiles
+    //   tiles_8 : 5..8-row tiles first, then 1..4-row small tiles
     int n16 = 0, n8 = 0;
+    // Pass 0: full 16-row tiles (-> tiles_16) and upper-half 5..8-row tiles (-> tiles_8)
     for (int g = 0; g < max_g; ++g) {
       const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
       const int e = gids[g];
-      int cur = s0;
-      while (rem > 8) {
-        const int rows = (rem < 16) ? rem : 16;
-        tiles_16[n16++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
+      const int full16 = m & ~15;
+      for (int r0 = 0; r0 < full16; r0 += 16) {
+        tiles_16[n16++] = make_int4(e, s0 + r0, 16, 0);
       }
-      if (rem > 0) {
-        tiles_8[n8++] = make_int4(e, cur, rem, 0);
+      const int rem = m & 15;
+      if (rem >= 5 && rem <= 8) {
+        tiles_8[n8++] = make_int4(e, s0 + full16, rem, 0);
+      }
+    }
+    // Pass 1: partial 9..15-row tiles (-> tiles_16) and small 1..4-row tiles (-> tiles_8)
+    for (int g = 0; g < max_g; ++g) {
+      const int s0 = goff[g];
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
+      const int e = gids[g];
+      const int full16 = m & ~15;
+      const int rem = m & 15;
+      if (rem > 8) {
+        tiles_16[n16++] = make_int4(e, s0 + full16, rem, 0);
+      } else if (rem > 0 && rem <= 4) {
+        tiles_8[n8++] = make_int4(e, s0 + full16, rem, 0);
       }
     }
     counts2[0] = n16;
@@ -173,24 +209,42 @@ k_prepare_prefill_tiles_multi(
     }
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
+    // Longest-expert-first emission inside every bucket:
+    //   tiles_64: full 64-row tiles first, then 33..63-row partial tiles
+    //   tiles_32: full 32-row tiles first, then 17..31-row partial tiles
+    //   tiles_16: 9..16-row tiles first, then 1..8-row small tiles
     int n64 = 0, n32 = 0, n16 = 0;
+    // Pass 0: full 64-row (-> tiles_64), full 32-row (-> tiles_32), and 9..16-row (-> tiles_16)
     for (int g = 0; g < max_g; ++g) {
       const int s0 = goff[g];
-      const int s1 = goff[g + 1];
-      int rem = s1 - s0;
-      if (rem <= 0) continue;
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
       const int e = gids[g];
-      int cur = s0;
-      while (rem > 32) {
-        const int rows = (rem < 64) ? rem : 64;
-        tiles_64[n64++] = make_int4(e, cur, rows, 0);
-        cur += rows;
-        rem -= rows;
+      const int full64 = m & ~63;
+      for (int r0 = 0; r0 < full64; r0 += 64) {
+        tiles_64[n64++] = make_int4(e, s0 + r0, 64, 0);
       }
-      if (rem > 16) {
-        tiles_32[n32++] = make_int4(e, cur, rem, 0);
-      } else if (rem > 0) {
-        tiles_16[n16++] = make_int4(e, cur, rem, 0);
+      const int rem = m & 63;
+      if (rem == 32) {
+        tiles_32[n32++] = make_int4(e, s0 + full64, 32, 0);
+      } else if (rem >= 9 && rem <= 16) {
+        tiles_16[n16++] = make_int4(e, s0 + full64, rem, 0);
+      }
+    }
+    // Pass 1: partial 33..63-row (-> tiles_64), 17..31-row (-> tiles_32), and 1..8-row (-> tiles_16)
+    for (int g = 0; g < max_g; ++g) {
+      const int s0 = goff[g];
+      const int m = goff[g + 1] - s0;
+      if (m <= 0) continue;
+      const int e = gids[g];
+      const int full64 = m & ~63;
+      const int rem = m & 63;
+      if (rem > 32) {
+        tiles_64[n64++] = make_int4(e, s0 + full64, rem, 0);
+      } else if (rem > 16 && rem < 32) {
+        tiles_32[n32++] = make_int4(e, s0 + full64, rem, 0);
+      } else if (rem > 0 && rem <= 8) {
+        tiles_16[n16++] = make_int4(e, s0 + full64, rem, 0);
       }
     }
     counts3[0] = n64;

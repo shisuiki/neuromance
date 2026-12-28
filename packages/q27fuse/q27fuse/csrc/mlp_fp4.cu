@@ -35,37 +35,25 @@ __device__ __forceinline__ void mma884(float* d, unsigned a0, unsigned a1, unsig
 }
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
 __device__ __forceinline__ unsigned ldg2na(const void* p) {
   unsigned short v;
-  asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
   return v;
 }
-// smallrows: weight loads with a template-chosen cache operator. CG 0 = ld.global.nc.L1::no_allocate (read-only
-// path); CG 1 = ld.global.cg (L2 only, normal path): .nc streams leave the dirty L2 lines of a preceding store kernel
-// (the GDN state stores) to be written back piecemeal under later streams, .cg reads displace them (notes/kgap.md
-// rounds 6-7; notes/smallrows.md for the server A/B)
+// Single-use decode weight loads use ld.global.cs (Volta LDG.E.EF evict-first on coherent L2 path)
+// to displace stale dirty lines without evicting hot CUDA-graph kernel I-cache from L2.
 template <int CG>
 __device__ __forceinline__ uint4 ldw16(const void* p) {
-  if constexpr (CG) {
-    uint4 v;
-    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-  } else {
-    return ldg16na(p);
-  }
+  (void)CG;
+  return ldg16na(p);
 }
 template <int CG>
 __device__ __forceinline__ unsigned ldw2(const void* p) {
-  if constexpr (CG) {
-    unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
-    return v;
-  } else {
-    return ldg2na(p);
-  }
+  (void)CG;
+  return ldg2na(p);
 }
 __device__ __forceinline__ uint4 lda16(const void* p) { return __ldg(reinterpret_cast<const uint4*>(p)); }
 __device__ __forceinline__ unsigned rotl(unsigned w, int r) { return r ? __funnelshift_l(w, w, r) : w; }
@@ -400,8 +388,8 @@ __global__ void __launch_bounds__(128) k_dequant(const uint8_t* __restrict__ W, 
 #pragma unroll
   for (int cc = 0; cc < 4; cc++) {
     const uint8_t* src = W + ((size_t)p * NC + cg * 4 + cc) * CHUNK;
-    const uint4 w = *reinterpret_cast<const uint4*>(src + lane * 16);
-    const unsigned sv = *reinterpret_cast<const unsigned short*>(src + 512 + 2 * lane);
+    const uint4 w = ldg16na(src + lane * 16);
+    const unsigned sv = ldg2na(src + 512 + 2 * lane);
     const unsigned s0 = scale2(sv), s1 = scale2(sv >> 8);
     const unsigned wd[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll

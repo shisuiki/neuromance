@@ -31,14 +31,14 @@ __device__ __forceinline__ void mma884(float* d, unsigned a0, unsigned a1, unsig
 
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
 
 __device__ __forceinline__ unsigned ldg2na(const void* p) {
   unsigned short v;
-  asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
   return v;
 }
 

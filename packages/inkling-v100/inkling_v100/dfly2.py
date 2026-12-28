@@ -108,6 +108,43 @@ HC_I_LOCAL = 576
 HQ_L = 6
 HKV_L = 2
 HD = 128
+
+_PRIMARY_GRAPH_BUCKETS = frozenset({1, 2, 4, 8, 16, 32, 64})
+_DEFAULT_GRAPH_MIN_FREE_MB = 128
+
+
+def _graph_min_free_mb() -> int:
+    raw = os.environ.get("INKLING_GRAPH_MIN_FREE_MB", str(_DEFAULT_GRAPH_MIN_FREE_MB)).strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_GRAPH_MIN_FREE_MB
+
+
+def _min_free_vram_mb_across_tp(device: torch.device) -> float:
+    free_bytes = int(torch.cuda.mem_get_info(device)[0])
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        group = None
+        use_cpu = False
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            tp = get_tp_group()
+            if tp.world_size <= 1:
+                return free_bytes / (1024.0 * 1024.0)
+            if getattr(tp, "cpu_group", None) is not None:
+                group = tp.cpu_group
+                use_cpu = True
+            else:
+                group = tp.device_group
+        except Exception:
+            if torch.distributed.get_world_size() <= 1:
+                return free_bytes / (1024.0 * 1024.0)
+            use_cpu = torch.distributed.get_backend() == "gloo"
+        t = torch.tensor([free_bytes], dtype=torch.int64, device="cpu" if use_cpu else device)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=group)
+        free_bytes = int(t.item())
+    return free_bytes / (1024.0 * 1024.0)
 D_REL = 16
 E_REL = 1024
 SWA = 1024
@@ -1455,16 +1492,25 @@ class Inkling2DFly2Speculator(_SpeculatorBase):
         else:
             rng = [(self.num_speculative_steps, 1, self.max_num_reqs)]
 
-        pairs: list[tuple[int, int]] = []
         by_k: dict[int, list[int]] = {}
         for k, lo, hi in rng:
             if k <= 0:
                 continue
-            counts = capture_counts(lo, hi)
-            by_k[k] = counts
-            for b in counts:
-                pairs.append((b, k))
-        self._capture_counts_by_k = by_k
+            by_k[k] = sorted(set(by_k.get(k, ())) | set(capture_counts(lo, hi)))
+
+        primary_pairs: list[tuple[int, int]] = []
+        fine_pairs: list[tuple[int, int]] = []
+        for k, cs in by_k.items():
+            if not cs:
+                continue
+            max_b = max(cs)
+            for b in cs:
+                if b in _PRIMARY_GRAPH_BUCKETS or b == max_b:
+                    primary_pairs.append((b, k))
+                else:
+                    fine_pairs.append((b, k))
+        primary_pairs.sort(key=lambda bk: (bk[0], bk[1]), reverse=True)
+        fine_pairs.sort(key=lambda bk: (bk[0], bk[1]))
 
         # Safe dummy inputs (ctx_len=0, req_slots=-1 so _dense_local is untouched!)
         self._bufs["anchor_tok"].zero_()
@@ -1481,30 +1527,50 @@ class Inkling2DFly2Speculator(_SpeculatorBase):
         if self._probabilistic or not screen_modes:
             screen_modes.append(False)
 
-        ordered = sorted(pairs, key=lambda bk: (bk[0], bk[1]), reverse=True)
         for sm in screen_modes:
-            for b, k in ordered:
+            for b, k in primary_pairs + fine_pairs:
                 self._run_dfly2_core(b, k, skip_attn=False, use_screen=sm)
         torch.cuda.synchronize(self.device)
 
+        min_free_mb = _graph_min_free_mb()
+        captured_by_k: dict[int, set[int]] = {}
+        skipped_fine: list[tuple[int, int]] = []
         self._graph_pool = torch.cuda.graph_pool_handle()
         with graph_capture(device=self.device, context=self._capture_context) as ctx:
-            for sm in screen_modes:
-                for b, k in ordered:
+            for b, k in primary_pairs:
+                for sm in screen_modes:
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
                         self._run_dfly2_core(b, k, skip_attn=False, use_screen=sm)
                     self._graphs[(b, k, sm)] = g
+                captured_by_k.setdefault(k, set()).add(b)
+            for idx, (b, k) in enumerate(fine_pairs):
+                if min_free_mb > 0 and _min_free_vram_mb_across_tp(self.device) < min_free_mb:
+                    skipped_fine = fine_pairs[idx:]
+                    break
+                for sm in screen_modes:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
+                        self._run_dfly2_core(b, k, skip_attn=False, use_screen=sm)
+                    self._graphs[(b, k, sm)] = g
+                captured_by_k.setdefault(k, set()).add(b)
+        self._capture_counts_by_k = {k: sorted(bs) for k, bs in captured_by_k.items()}
         torch.cuda.synchronize(self.device)
         if self.tp_rank == 0:
+            skip_msg = (
+                f", skipped_fine={len(skipped_fine)} (<{min_free_mb} MiB free)"
+                if skipped_fine
+                else ""
+            )
             log.info(
-                "inkling_v100.dfly2: captured %d FULL CUDA graphs (%s, screen=%s, dp=%s, w4=%s, probabilistic=%s)",
+                "inkling_v100.dfly2: captured %d FULL CUDA graphs (%s, screen=%s, dp=%s, w4=%s, probabilistic=%s%s)",
                 len(self._graphs),
-                ", ".join(f"K={k}:{cs}" for k, cs in sorted(by_k.items())),
+                ", ".join(f"K={k}:{cs}" for k, cs in sorted(self._capture_counts_by_k.items())),
                 self._screen_codes is not None,
                 dp_ready(),
                 self._use_w4,
                 self._probabilistic,
+                skip_msg,
             )
 
     def _pick_graph_b(self, num_reqs: int, k: int, use_screen: bool) -> int | None:

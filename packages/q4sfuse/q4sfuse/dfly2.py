@@ -104,6 +104,95 @@ _DP_HANDLES: list[int] | None = None
 _DP_READY = False
 _SEEN: set[tuple[Any, ...]] = set()
 
+_FINE_CAPTURE_BASE = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20})
+_PRIMARY_CAPTURE_BUCKETS = frozenset({1, 2, 4, 8, 16, 32, 64})
+
+
+def _graph_min_free_mb() -> int:
+    raw = (os.environ.get("Q4S_GRAPH_MIN_FREE_MB", "128") or "128").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 128
+
+
+def _has_graph_capture_headroom(
+    device: torch.device | int | None,
+    min_free_mb: int,
+    tp_group: Any = None,
+) -> bool:
+    """Return True if free VRAM across all TP ranks is at least `min_free_mb` MiB.
+
+    Reduces `min` across `tp_group` when `tp_size > 1` and `torch.distributed` is
+    initialized so every TP rank makes the exact same capture/skip decision.
+    """
+    if min_free_mb <= 0:
+        return True
+    min_bytes = int(min_free_mb) * 1024 * 1024
+    try:
+        free_bytes = int(torch.cuda.mem_get_info(device)[0])
+    except Exception:
+        return True
+    import torch.distributed as dist
+
+    if tp_group is not None and dist.is_available() and dist.is_initialized():
+        cpu_pg = getattr(tp_group, "cpu_group", None)
+        if hasattr(tp_group, "world_size"):
+            tp_size = int(tp_group.world_size)
+            pg = cpu_pg if cpu_pg is not None else getattr(tp_group, "device_group", None)
+        else:
+            pg = tp_group
+            try:
+                tp_size = int(dist.get_world_size(group=pg))
+            except Exception:
+                tp_size = 1
+        if tp_size > 1:
+            use_cpu = (
+                (cpu_pg is not None and pg is cpu_pg)
+                or (isinstance(device, torch.device) and device.type == "cpu")
+            )
+            if not use_cpu:
+                try:
+                    backend = dist.get_backend(pg) if pg is not None else dist.get_backend()
+                    use_cpu = str(backend).lower() == "gloo"
+                except Exception:
+                    use_cpu = False
+            tensor_dev = torch.device("cpu") if use_cpu else device
+            t = torch.tensor([free_bytes], dtype=torch.int64, device=tensor_dev)
+            dist.all_reduce(t, op=dist.ReduceOp.MIN, group=pg)
+            free_bytes = int(t.item())
+    return free_bytes >= min_bytes
+
+
+def _order_capture_pairs(
+    pairs: list[tuple[int, int]],
+    max_num_reqs: int,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Partition `(b, k)` capture pairs into `(primary, optional)` lists.
+
+    Primary coarse buckets (`{1, 2, 4, 8, 16, 32, 64}`, `max_num_reqs`, and `max_b_for_k`)
+    are captured first (largest-first) so the shared graph pool is sized by peak memory and
+    every `num_reqs <= max_b_for_k` has a captured upper-bound fallback. Intermediate fine
+    buckets are captured afterward while free-VRAM headroom remains above the guard floor.
+    """
+    max_b_by_k: dict[int, int] = {}
+    for b, k_val in pairs:
+        if b > max_b_by_k.get(k_val, 0):
+            max_b_by_k[k_val] = b
+    primary: list[tuple[int, int]] = []
+    optional: list[tuple[int, int]] = []
+    for b, k_val in sorted(set(pairs), key=lambda bk: (bk[0], bk[1]), reverse=True):
+        if (
+            b in _PRIMARY_CAPTURE_BUCKETS
+            or b == max_num_reqs
+            or b == max_b_by_k.get(k_val)
+        ):
+            primary.append((b, k_val))
+        else:
+            optional.append((b, k_val))
+    optional.sort(key=lambda bk: (bk[0], bk[1]))
+    return primary, optional
+
 
 # =================================================================================================
 # Environment / Feature Toggles
@@ -2590,15 +2679,12 @@ class Q4SDFly2Speculator(_SpeculatorBase):
             self._emit_stage_c_token_and_embed(h_corr, e_norm_c, B, slot, K_active, use_dp_emb, ext)
 
     def _build_capture_buckets(self) -> list[int]:
-        base = [b for b in (1, 2, 4, 6, 8, 10, 12, 16) if b <= self.max_num_reqs]
-        if self.max_num_reqs > 16:
-            b = 24
-            while b < self.max_num_reqs:
-                base.append(b)
-                b = b + 8 if b < 32 else b * 2
-        if self.max_num_reqs not in base:
-            base.append(self.max_num_reqs)
-        return sorted(set(base))
+        hi = int(self.max_num_reqs)
+        if hi <= 0:
+            return []
+        return sorted(
+            {b for b in range(1, hi + 1) if b in _FINE_CAPTURE_BASE or b % 8 == 0} | {hi}
+        )
 
     def _active_k_for(self, num_reqs: int) -> int:
         if self._spec_k_cfg is None:
@@ -2645,8 +2731,10 @@ class Q4SDFly2Speculator(_SpeculatorBase):
 
         from vllm.distributed.parallel_state import GraphCaptureContext, get_tp_group
 
-        ordered = sorted(pairs, key=lambda bk: (bk[0], bk[1]), reverse=True)
-        for b, k_val in ordered:
+        tp_group = get_tp_group()
+        min_free_mb = _graph_min_free_mb()
+        primary_pairs, optional_pairs = _order_capture_pairs(pairs, self.max_num_reqs)
+        for b, k_val in primary_pairs + optional_pairs:
             self._run_dfly2_core(b, k_val, skip_attn=False)
         torch.cuda.synchronize(self.device)
 
@@ -2658,13 +2746,36 @@ class Q4SDFly2Speculator(_SpeculatorBase):
             if self._capture_context is not None
             else GraphCaptureContext(torch.cuda.Stream(device=self.device))
         )
-        with get_tp_group().graph_capture(cap_ctx) as ctx:
-            for b, k_val in ordered:
+        skipped_optional: list[tuple[int, int]] = []
+        with tp_group.graph_capture(cap_ctx) as ctx:
+            for b, k_val in primary_pairs:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
+                    self._run_dfly2_core(b, k_val, skip_attn=False)
+                self._graphs[(b, k_val)] = g
+            for idx, (b, k_val) in enumerate(optional_pairs):
+                if not _has_graph_capture_headroom(self.device, min_free_mb, tp_group=tp_group):
+                    skipped_optional = optional_pairs[idx:]
+                    if self.tp_rank == 0:
+                        log.warning(
+                            "q4sfuse.dfly2: free VRAM below %d MiB headroom; "
+                            "skipping %d optional fine graph bucket(s): %s",
+                            min_free_mb,
+                            len(skipped_optional),
+                            skipped_optional,
+                        )
+                    break
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._graph_pool, stream=ctx.stream):
                     self._run_dfly2_core(b, k_val, skip_attn=False)
                 self._graphs[(b, k_val)] = g
         torch.cuda.synchronize(self.device)
+        if skipped_optional:
+            self._capture_counts_by_k = {
+                k_val: [b for b in counts if (b, k_val) in self._graphs]
+                for k_val, counts in self._capture_counts_by_k.items()
+            }
+            self._capture_counts = sorted({b for b, _ in self._graphs})
         if self.tp_rank == 0:
             log.info(
                 "q4sfuse.dfly2: captured %d FULL CUDA graphs (buckets_by_k=%s)",

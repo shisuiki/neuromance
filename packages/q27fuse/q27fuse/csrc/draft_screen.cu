@@ -48,7 +48,7 @@ __device__ __forceinline__ void mma32(float (&c)[8], uint32_t a0, uint32_t a1, u
 
 __device__ __forceinline__ uint4 ld_stream(const uint4* p) {
   uint4 v;
-  asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
 
@@ -209,7 +209,7 @@ __device__ __forceinline__ void units_mma(const uint4* __restrict__ codes, int u
 #pragma unroll
     for (int k = 0; k < U; ++k) {
       const int base = 8 * (u + k);
-      const float f = rowf[base + row];
+      const float f = __ldcs(rowf + base + row);
 #pragma unroll
       for (int c = 0; c < 8; ++c)
         if (c < nq) sk[c * rw + base - 8 * ub + row] = (uint16_t)ord16(__float2half_rn(acc[k][c] * f));
@@ -270,7 +270,7 @@ __device__ __forceinline__ void units_pc(const uint4* __restrict__ codes, int u,
 #pragma unroll
     for (int k = 0; k < U; ++k) {
       const int base = 8 * (u + k);
-      const float f = rowf[base + row], pb = rowpb[base + row];
+      const float f = __ldcs(rowf + base + row), pb = __ldcs(rowpb + base + row);
 #pragma unroll
       for (int r = 0; r < NQ; ++r) {
         const float s = qa[4 * r + 1] * (qa[4 * r + 2] - 2.f * (float)acc[k][r]) + qa[4 * r] * ((float)HD - 2.f * pb);
@@ -312,7 +312,7 @@ __device__ __forceinline__ void unit_scores_pc(int (&acc)[NQ], int u, int ub, co
   if ((lane & 12) == 0) {
     const int row = (lane & 3) + 4 * (lane >> 4);
     const int base = 8 * u;
-    const float f = rowf[base + row], pb = rowpb[base + row];
+    const float f = __ldcs(rowf + base + row), pb = __ldcs(rowpb + base + row);
 #pragma unroll
     for (int r = 0; r < NQ; ++r) {
       const float s = qa[4 * r + 1] * (qa[4 * r + 2] - 2.f * (float)acc[r]) + qa[4 * r] * ((float)HD - 2.f * pb);
@@ -636,7 +636,7 @@ k_screen_mma16(const __half* __restrict__ qg, int R, const uint4* __restrict__ c
   __syncthreads();
   for (int i = threadIdx.x; i < nu * 128; i += W * 32) {
     const int col = i & 15, rr = i >> 4;            // rr = local row
-    if (col < nq) sk[col * rw + rr] = (uint16_t)ord16(__float2half_rn(accs[i] * rowf[8 * ub + rr]));
+    if (col < nq) sk[col * rw + rr] = (uint16_t)ord16(__float2half_rn(accs[i] * __ldcs(rowf + 8 * ub + rr)));
   }
   __syncthreads();
   for (int c = warp; c < nq; c += W)
@@ -736,7 +736,7 @@ k_merge(const uint32_t* __restrict__ cand, int G, const __half* __restrict__ x, 
     const __half* wr = reinterpret_cast<const __half*>(wrows) + (size_t)id * HD;
     uint4 a[20];
 #pragma unroll
-    for (int i = 0; i < 20; ++i) a[i] = *reinterpret_cast<const uint4*>(wr + kp * 640 + 32 * i + 8 * q);
+    for (int i = 0; i < 20; ++i) a[i] = __ldcs(reinterpret_cast<const uint4*>(wr + kp * 640 + 32 * i + 8 * q));
 #pragma unroll
     for (int i = 0; i < 20; ++i) {
       const int k = kp * 640 + 32 * i + 8 * q;
@@ -749,11 +749,11 @@ k_merge(const uint32_t* __restrict__ cand, int G, const __half* __restrict__ x, 
     const int cc = id & 31, p = 4 * (cc >> 3) + (cc & 3) + 16 * ((cc >> 2) & 1);
     const uint8_t* wt = reinterpret_cast<const uint8_t*>(wrows) + (size_t)(id >> 5) * (HD / 32) * 1024 + 16 * p
                         + 512 * (q >> 1) + 8 * (q & 1);
-    const __half s256 = __float2half_rn(wscale[id] * 256.f);
+    const __half s256 = __float2half_rn(__ldcs(wscale + id) * 256.f);
     const __half2 s2 = __halves2half2(s256, s256);
     uint2 c8[20];
 #pragma unroll
-    for (int i = 0; i < 20; ++i) c8[i] = *reinterpret_cast<const uint2*>(wt + (size_t)(kp * 20 + i) * 1024);
+    for (int i = 0; i < 20; ++i) c8[i] = __ldcs(reinterpret_cast<const uint2*>(wt + (size_t)(kp * 20 + i) * 1024));
 #pragma unroll
     for (int i = 0; i < 20; ++i) {
       const int k = kp * 640 + 32 * i + 8 * q;
@@ -774,11 +774,11 @@ k_merge(const uint32_t* __restrict__ cand, int G, const __half* __restrict__ x, 
     }
   } else {
     const uint8_t* wr = reinterpret_cast<const uint8_t*>(wrows) + (size_t)id * HD;
-    const __half s256 = __float2half_rn(wscale[id] * 256.f);
+    const __half s256 = __float2half_rn(__ldcs(wscale + id) * 256.f);
     const __half2 s2 = __halves2half2(s256, s256);
     uint2 c8[20];
 #pragma unroll
-    for (int i = 0; i < 20; ++i) c8[i] = *reinterpret_cast<const uint2*>(wr + kp * 640 + 32 * i + 8 * q);
+    for (int i = 0; i < 20; ++i) c8[i] = __ldcs(reinterpret_cast<const uint2*>(wr + kp * 640 + 32 * i + 8 * q));
 #pragma unroll
     for (int i = 0; i < 20; ++i) {
       const int k = kp * 640 + 32 * i + 8 * q;

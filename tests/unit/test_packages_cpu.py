@@ -129,12 +129,100 @@ def test_q4s_spec_k_non_monotonic_dfly2_v2(monkeypatch: pytest.MonkeyPatch) -> N
         by_k[k_val] = sorted(set(by_k.get(k_val, [])) | set(spec_k.capture_counts(lo, hi)))
     assert by_k[7] == [1]
     assert by_k[4] == [3, 4, 5]
-    assert by_k[3] == [2, 6, 8, 10, 12, 16]
+    assert by_k[3] == [2, 6, 7, 8, 10, 12, 14, 16]
 
     # NVFP4 schedule holds K=4 through B=6
     monkeypatch.setenv("Q4S_SPEC_K", "7@1,3@2,4@3,3@7")
     cfg_nv = spec_k.config()
     assert [spec_k.k_for(b, 7, cfg_nv) for b in range(1, 17)] == [7, 3, 4, 4, 4, 4] + [3] * 10
+
+
+def test_q4s_fine_capture_buckets_and_vram_headroom_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify fine B_pad buckets, primary-vs-optional capture ordering, and TP-safe VRAM headroom."""
+    from q4sfuse import dfly2, spec_k
+
+    # 1. Finer B_pad buckets include {5, 7, 14, 20} and multiples of 8 up to hi=64
+    expected_64 = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32, 40, 48, 56, 64]
+    assert spec_k.capture_counts(1, 64) == expected_64
+    fake_spec = SimpleNamespace(max_num_reqs=64)
+    assert dfly2.Q4SDFly2Speculator._build_capture_buckets(fake_spec) == expected_64  # type: ignore[arg-type]
+
+    # 2. Primary-vs-optional ordering: coarse powers-of-2 + max_num_reqs + max_b_for_k first
+    pairs_64 = [(b, 7) for b in expected_64]
+    primary, optional = dfly2._order_capture_pairs(pairs_64, max_num_reqs=64)
+    assert [b for b, _ in primary] == [64, 32, 16, 8, 4, 2, 1]
+    assert [b for b, _ in optional] == [3, 5, 6, 7, 10, 12, 14, 20, 24, 40, 48, 56]
+
+    # Non-monotonic multi-K: max_b_for_k (e.g., B=5 for K=4) is promoted into primary
+    multi_pairs = [(1, 7), (3, 4), (4, 4), (5, 4), (2, 3), (6, 3), (7, 3), (8, 3), (10, 3), (14, 3), (16, 3)]
+    m_pri, m_opt = dfly2._order_capture_pairs(multi_pairs, max_num_reqs=16)
+    assert (5, 4) in m_pri and (16, 3) in m_pri and (1, 7) in m_pri
+    assert m_opt == [(3, 4), (6, 3), (7, 3), (10, 3), (14, 3)]
+
+    # When optional buckets are skipped, _pick_graph_b falls back to next larger captured primary
+    dummy_picker = SimpleNamespace(
+        draft_logits=None,
+        _graphs={pair: object() for pair in m_pri},
+        _capture_counts_by_k={
+            7: [1],
+            4: [4, 5],
+            3: [2, 8, 16],
+        },
+        _capture_counts=[1, 2, 4, 5, 8, 16],
+    )
+    assert dfly2.Q4SDFly2Speculator._pick_graph_b(dummy_picker, 3, 4) == 4  # type: ignore[arg-type]
+    assert dfly2.Q4SDFly2Speculator._pick_graph_b(dummy_picker, 5, 4) == 5  # type: ignore[arg-type]
+    assert dfly2.Q4SDFly2Speculator._pick_graph_b(dummy_picker, 7, 3) == 8  # type: ignore[arg-type]
+    assert dfly2.Q4SDFly2Speculator._pick_graph_b(dummy_picker, 14, 3) == 16  # type: ignore[arg-type]
+
+    # 3. Env config default & override
+    monkeypatch.delenv("Q4S_GRAPH_MIN_FREE_MB", raising=False)
+    assert dfly2._graph_min_free_mb() == 128
+    monkeypatch.setenv("Q4S_GRAPH_MIN_FREE_MB", "0")
+    assert dfly2._graph_min_free_mb() == 0
+    monkeypatch.setenv("Q4S_GRAPH_MIN_FREE_MB", "256")
+    assert dfly2._graph_min_free_mb() == 256
+
+    # 4. _has_graph_capture_headroom local check + disabled (0) + TP-safe MIN all_reduce
+    calls = {"mem": 0, "ar": 0}
+    free_mib_local = {"val": 512}
+
+    def fake_mem_get_info(_dev=None):
+        calls["mem"] += 1
+        return (free_mib_local["val"] * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fake_mem_get_info)
+    # min_free_mb=0 disables guard without even querying CUDA
+    assert dfly2._has_graph_capture_headroom(torch.device("cpu"), 0) is True
+    assert calls["mem"] == 0
+
+    assert dfly2._has_graph_capture_headroom(torch.device("cpu"), 128) is True
+    free_mib_local["val"] = 127
+    assert dfly2._has_graph_capture_headroom(torch.device("cpu"), 128) is False
+
+    # TP>1: local rank has 512 MiB free, but peer rank has 64 MiB -> MIN all_reduce returns False
+    free_mib_local["val"] = 512
+    peer_min_bytes = 64 * 1024 * 1024
+    fake_pg = object()
+    fake_tp_group = SimpleNamespace(world_size=4, cpu_group=fake_pg, device_group=None)
+
+    import torch.distributed as dist
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        calls["ar"] += 1
+        assert op == dist.ReduceOp.MIN
+        assert group is fake_pg
+        tensor.fill_(min(int(tensor.item()), peer_min_bytes))
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+    assert dfly2._has_graph_capture_headroom(torch.device("cpu"), 128, tp_group=fake_tp_group) is False
+    assert calls["ar"] == 1
+    peer_min_bytes = 256 * 1024 * 1024
+    assert dfly2._has_graph_capture_headroom(torch.device("cpu"), 128, tp_group=fake_tp_group) is True
+    assert calls["ar"] == 2
 
 
 def test_q4s_dfly2_v2_tap_layers_and_r2_hc3(

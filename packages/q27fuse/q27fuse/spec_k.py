@@ -57,10 +57,13 @@ def ranges(cfg, K, max_reqs):
     return out
 
 
+_CAPTURE_BASE = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20})
+
+
 def capture_counts(lo, hi):
-    """request counts that get a graph inside [lo, hi]: 1, 2, 3, 4, 6, 8, 12, then every 8th, and hi (batches in
-    between pad up to the next one); one graph per count up to 64 requests ran the 64-sequence server out of memory"""
-    return sorted({b for b in range(lo, hi + 1) if b in (1, 2, 3, 4, 6, 8, 12) or b % 8 == 0} | {hi})
+    """request counts that get a graph inside [lo, hi]: dense small buckets 1..8, 10, 12, 14, 16, 20, then every 8th,
+    and hi (batches in between pad up to the next one); optional fine buckets are guarded by free VRAM headroom"""
+    return sorted({b for b in range(lo, hi + 1) if b in _CAPTURE_BASE or b % 8 == 0} | {hi})
 
 
 def apply():

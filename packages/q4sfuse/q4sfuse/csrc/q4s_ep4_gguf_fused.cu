@@ -146,7 +146,7 @@ __device__ __forceinline__ unsigned f32_to_h2u(float f) {
 
 __device__ __forceinline__ uint4 ldg_u4_na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
   return v;
@@ -154,7 +154,7 @@ __device__ __forceinline__ uint4 ldg_u4_na(const void* p) {
 
 __device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
   uint2 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
                : "=r"(v.x), "=r"(v.y)
                : "l"(p));
   return v;
@@ -162,10 +162,27 @@ __device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
 
 __device__ __forceinline__ unsigned ldg_u32_na(const void* p) {
   unsigned v;
-  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+  asm volatile("ld.global.cs.u32 %0, [%1];"
                : "=r"(v)
                : "l"(p));
   return v;
+}
+
+__device__ __forceinline__ unsigned short ldcs_u16(const void* p) {
+  unsigned short v;
+  asm volatile("ld.global.cs.u16 %0, [%1];"
+               : "=h"(v)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ __half ldcs_half(const __half* p) {
+  return __ushort_as_half(ldcs_u16(p));
+}
+
+__device__ __forceinline__ __half2 ldcs_half2(const __half2* p) {
+  const unsigned v = ldg_u32_na(p);
+  return *reinterpret_cast<const __half2*>(&v);
 }
 
 __device__ __forceinline__ float swiglu_weighted(float g, float u, float gamma) {
@@ -306,7 +323,7 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
       const int cg = g0 + j;
       const uint4 w0 = ldg_u4_na(wp + static_cast<size_t>(cg) * 32u);
       const uint4 w1 = ldg_u4_na(wp + static_cast<size_t>(cg + 1) * 32u);
-      const unsigned d_h2 = half_to_h2u(__ldg(dp + static_cast<size_t>(cg >> 1) * 32u));
+      const unsigned d_h2 = half_to_h2u(ldcs_half(dp + static_cast<size_t>(cg >> 1) * 32u));
 
       uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
@@ -334,7 +351,7 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
     // Step 4 K=16 groups (= 1 exact VQ8 G=64 block): load d_h2 ONCE per 64 weights!
     for (int j = 0; j < ng; j += 4) {
       const int cg = g0 + j;
-      const unsigned d_h2 = half_to_h2u(__ldg(dp + static_cast<size_t>(cg >> 2) * 32u));
+      const unsigned d_h2 = half_to_h2u(ldcs_half(dp + static_cast<size_t>(cg >> 2) * 32u));
 #pragma unroll
       for (int sub = 0; sub < 4; sub += 2) {
         const int cgs = cg + sub;
@@ -369,7 +386,7 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
     // Step 4 K=16 groups (= 1 exact VQ6 G=64 block): load (d, m) ONCE per 64 weights!
     for (int j = 0; j < ng; j += 4) {
       const int cg = g0 + j;
-      const __half2 dm = __ldg(dm_p + static_cast<size_t>(cg >> 2) * 32u);
+      const __half2 dm = ldcs_half2(dm_p + static_cast<size_t>(cg >> 2) * 32u);
       const __half2 d2_h = __low2half2(dm);
       const __half2 m2_h = __high2half2(dm);
       const unsigned d_h2 = *reinterpret_cast<const unsigned*>(&d2_h);
@@ -411,7 +428,7 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
     const unsigned* qh_p = reinterpret_cast<const unsigned*>(W_p1) + cg_base;
     const int8_t* sc_p = W_p2 + cg_base;
     const __half* dp = W_d + tile_idx * static_cast<size_t>(cgroups >> 4) * 32u + static_cast<size_t>(lane);
-    const float d_f = __half2float(__ldg(dp + static_cast<size_t>(g0 >> 4) * 32u));
+    const float d_f = __half2float(ldcs_half(dp + static_cast<size_t>(g0 >> 4) * 32u));
 
     for (int j = 0; j < ng; j += 2) {
       const int cg = g0 + j;
@@ -419,10 +436,10 @@ __device__ __forceinline__ void gemv_gguf_tiled_rows(
       const size_t off1 = off0 + 32u;
       const uint2 ql0 = ldg_u2_na(ql_p + off0);
       const unsigned qh0 = ldg_u32_na(qh_p + off0);
-      const int sc0 = static_cast<int>(__ldg(sc_p + off0));
+      const int sc0 = static_cast<int>(__ldcs(sc_p + off0));
       const uint2 ql1 = ldg_u2_na(ql_p + off1);
       const unsigned qh1 = ldg_u32_na(qh_p + off1);
-      const int sc1 = static_cast<int>(__ldg(sc_p + off1));
+      const int sc1 = static_cast<int>(__ldcs(sc_p + off1));
 
       uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
@@ -859,7 +876,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
       const int lw = warp - rr * kRW;
       const int t = lw * 32 + lane;
       const __half* w_row_ptr = (e < kE) ? (gate_w + static_cast<size_t>(e) * kH) : sh_gt_w;
-      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row_ptr) + t);
+      const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_row_ptr) + t);
       const __half2* wh = reinterpret_cast<const __half2*>(&wv);
       const float2 fw0 = __half22float2(wh[0]);
       const float2 fw1 = __half22float2(wh[1]);
@@ -910,7 +927,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
         float fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7;
         if constexpr (SH_MODE == kShFp16) {
           const __half* gu_h = reinterpret_cast<const __half*>(sh_gu_w);
-          const uint4 wv = __ldg(reinterpret_cast<const uint4*>(gu_h + static_cast<size_t>(sh_row) * kH) + t);
+          const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(gu_h + static_cast<size_t>(sh_row) * kH) + t);
           const __half2* wh = reinterpret_cast<const __half2*>(&wv);
           const float2 f0 = __half22float2(wh[0]);
           const float2 f1 = __half22float2(wh[1]);
@@ -920,16 +937,16 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
           fw4 = f2.x; fw5 = f2.y; fw6 = f3.x; fw7 = f3.y;
         } else if constexpr (SH_MODE == kShVQ8_G64) {
           const int8_t* gu_q = reinterpret_cast<const int8_t*>(sh_gu_w);
-          const uint2 wq = __ldg(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
-          const float sc = __half2float(__ldg(sh_gu_d + static_cast<size_t>(sh_row) * (kH / 64) + (t >> 3)));
+          const uint2 wq = __ldcs(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
+          const float sc = __half2float(ldcs_half(sh_gu_d + static_cast<size_t>(sh_row) * (kH / 64) + (t >> 3)));
           unpack_i8x4(wq.x, fw0, fw1, fw2, fw3);
           unpack_i8x4(wq.y, fw4, fw5, fw6, fw7);
           fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
           fw4 *= sc; fw5 *= sc; fw6 *= sc; fw7 *= sc;
         } else {
           const int8_t* gu_q = reinterpret_cast<const int8_t*>(sh_gu_w);
-          const uint2 wq = __ldg(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
-          const float sc = __half2float(__ldg(sh_gu_d + static_cast<size_t>(sh_row) * (kH / 32) + (t >> 2)));
+          const uint2 wq = __ldcs(reinterpret_cast<const uint2*>(gu_q + static_cast<size_t>(sh_row) * kH) + t);
+          const float sc = __half2float(ldcs_half(sh_gu_d + static_cast<size_t>(sh_row) * (kH / 32) + (t >> 2)));
           unpack_i8x4(wq.x, fw0, fw1, fw2, fw3);
           unpack_i8x4(wq.y, fw4, fw5, fw6, fw7);
           fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
@@ -1292,21 +1309,21 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_gguf_moe_fused_kernel(
       if constexpr (SH_MODE == kShFp16) {
         const __half* dn_h = reinterpret_cast<const __half*>(sh_dn_w);
         const uint2* dn_row = reinterpret_cast<const uint2*>(dn_h + static_cast<size_t>(out_col) * kShI);
-        const uint2 wv = __ldg(dn_row + lane);
+        const uint2 wv = __ldcs(dn_row + lane);
         const __half2* wh = reinterpret_cast<const __half2*>(&wv);
         const float2 f0 = __half22float2(wh[0]);
         const float2 f1 = __half22float2(wh[1]);
         fw0 = f0.x; fw1 = f0.y; fw2 = f1.x; fw3 = f1.y;
       } else if constexpr (SH_MODE == kShVQ8_G64) {
         const int8_t* dn_q = reinterpret_cast<const int8_t*>(sh_dn_w);
-        const unsigned wq = __ldg(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
-        const float sc = __half2float(__ldg(sh_dn_d + static_cast<size_t>(out_col) * (kShI / 64) + (lane >> 4)));
+        const unsigned wq = __ldcs(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
+        const float sc = __half2float(ldcs_half(sh_dn_d + static_cast<size_t>(out_col) * (kShI / 64) + (lane >> 4)));
         unpack_i8x4(wq, fw0, fw1, fw2, fw3);
         fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
       } else {
         const int8_t* dn_q = reinterpret_cast<const int8_t*>(sh_dn_w);
-        const unsigned wq = __ldg(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
-        const float sc = __half2float(__ldg(sh_dn_d + static_cast<size_t>(out_col) * (kShI / 32) + (lane >> 3)));
+        const unsigned wq = __ldcs(reinterpret_cast<const unsigned*>(dn_q + static_cast<size_t>(out_col) * kShI) + lane);
+        const float sc = __half2float(ldcs_half(sh_dn_d + static_cast<size_t>(out_col) * (kShI / 32) + (lane >> 3)));
         unpack_i8x4(wq, fw0, fw1, fw2, fw3);
         fw0 *= sc; fw1 *= sc; fw2 *= sc; fw3 *= sc;
       }

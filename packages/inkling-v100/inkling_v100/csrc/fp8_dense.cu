@@ -38,10 +38,15 @@ __device__ __forceinline__ void mma884(
 
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
   return v;
+}
+
+__device__ __forceinline__ __half2 ldcs_h2(const __half* p) {
+  const unsigned u = __ldcs(reinterpret_cast<const unsigned*>(p));
+  return *reinterpret_cast<const __half2*>(&u);
 }
 
 __device__ __forceinline__ uint4 lda16(const void* p) {
@@ -302,8 +307,8 @@ k_fp8_dense(
 
     if constexpr (OUT_F32) {
       // Exact FP32 scale * 256 (undoes E4M3FN * 2^-8 without FP16 scale quantization!)
-      const float s0 = S32[gcol] * 256.f;
-      const float s1 = S32[gcol + 1] * 256.f;
+      const float s0 = __ldcs(S32 + gcol) * 256.f;
+      const float s1 = __ldcs(S32 + gcol + 1) * 256.f;
       const float v0 = rv(ridx(c, row, col)) * s0;
       const float v1 = rv(ridx(c, row, col + 1)) * s1;
       float* yp = reinterpret_cast<float*>(Y_raw) + (size_t)row * N_out + gcol;
@@ -313,7 +318,7 @@ k_fp8_dense(
         yp[0] = v0;
       }
     } else {
-      const __half2 s = *reinterpret_cast<const __half2*>(S16 + gcol);
+      const __half2 s = ldcs_h2(S16 + gcol);
       const float v0 = rv(ridx(c, row, col)) * __low2float(s);
       const float v1 = rv(ridx(c, row, col + 1)) * __high2float(s);
       __half* yp = reinterpret_cast<__half*>(Y_raw) + (size_t)row * N_out + gcol;

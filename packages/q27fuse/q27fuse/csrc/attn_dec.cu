@@ -42,7 +42,7 @@ __device__ __forceinline__ void mma_rr(float* d, unsigned a0, unsigned a1, unsig
 }
 __device__ __forceinline__ uint4 ldg16(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 }
 // four E4M3 bytes -> two fp16x2 (bytes 0,1 and 2,3), each = E4M3 * 2^-8 exactly

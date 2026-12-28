@@ -110,6 +110,38 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ldcs16(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ldcs8(const void* p) {
+  uint2 v;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ unsigned ldcs4(const void* p) {
+  unsigned v;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ unsigned short ldcs2(const void* p) {
+  unsigned short v;
+  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint64_t ldcs64(const void* p) {
+  uint64_t v;
+  asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
+
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
 __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
@@ -790,12 +822,12 @@ k_k6v4_mq(
     const uint8_t* klo_p = blk_cur + r1_off + (int64_t)(poff + ktok) * k2_st + (int64_t)h * 64 + (dim0 >> 2);
 #pragma unroll
     for (int i = 0; i < KU; i++) {
-      kr_hi[i] = ldg16(khi_p + 16 * i);
-      kr_lo[i] = ldg8(klo_p + 8 * i);
+      kr_hi[i] = ldcs16(khi_p + 16 * i);
+      kr_lo[i] = ldcs8(klo_p + 8 * i);
     }
     if (wi == 0) {
       const uint8_t* mp = blk_cur + r3_off + (int64_t)(poff + lane) * meta_st + (int64_t)h * 16;
-      kn_reg = __half2float(__ushort_as_half(ldg2(mp)));
+      kn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
     }
   };
 
@@ -809,7 +841,7 @@ k_k6v4_mq(
       if (cand >= 0) {
         const uint8_t* k0_ptr = blk_cur + (int64_t)poff * k4_st + (int64_t)h * 128;
         const uint64_t es = exact_sig[cand];
-        if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) {
+        if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) {
           eslot = cand;
         }
       }
@@ -821,11 +853,11 @@ k_k6v4_mq(
       for (int i = 0; i < 8; i++) {
         const uint8_t* p = ep + (int64_t)(4 * i) * ex_st;
         if constexpr (VW == 2) {
-          const uint2 v = ldg8(p);
+          const uint2 v = ldcs8(p);
           vr0[i][0] = v.x;
           vr0[i][1] = v.y;
         } else {
-          vr0[i][0] = ldg4(p);
+          vr0[i][0] = ldcs4(p);
         }
       }
       if (wi == 0) vn_reg = 1.0f;
@@ -834,14 +866,14 @@ k_k6v4_mq(
 #pragma unroll
       for (int i = 0; i < 8; i++) {
         if constexpr (VW == 2) {
-          vr0[i][0] = ldg4(v4p + (int64_t)(4 * i) * v4_st);
+          vr0[i][0] = ldcs4(v4p + (int64_t)(4 * i) * v4_st);
         } else {
-          vr0[i][0] = (unsigned)ldg2(v4p + (int64_t)(4 * i) * v4_st);
+          vr0[i][0] = (unsigned)ldcs2(v4p + (int64_t)(4 * i) * v4_st);
         }
       }
       if (wi == 0) {
         const uint8_t* mp = blk_cur + r3_off + (int64_t)(poff + lane) * meta_st + (int64_t)h * 16 + 2;
-        vn_reg = __half2float(__ushort_as_half(ldg2(mp)));
+        vn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
       }
     }
   };
@@ -1311,12 +1343,12 @@ k_k6v4_gather_dequant(
   const int64_t ex_st = (int64_t)Hkv * HD;
 
   const uint8_t* mp = blk_ptr + r3_off + (int64_t)off * meta_st + (int64_t)h * 16;
-  const float k_rms_s = __half2float(__ushort_as_half(ldg2(mp))) * k_scale * E2M3_SMEM_SCALE;
-  const float v_rms = __half2float(__ushort_as_half(ldg2(mp + 2))) * v_scale;
+  const float k_rms_s = __half2float(__ushort_as_half(ldcs2(mp))) * k_scale * E2M3_SMEM_SCALE;
+  const float v_rms = __half2float(__ushort_as_half(ldcs2(mp + 2))) * v_scale;
 
   // 1. Dequantize K6 (FP6 E2M3 zero-SHFL) [+ inverse H_256 + D_K when !ROTATED]
-  const uint32_t hi_w = ldg4(blk_ptr + (int64_t)off * k4_st + (int64_t)h * 128 + lane * 4);
-  const uint32_t lo_h = (uint32_t)ldg2(blk_ptr + r1_off + (int64_t)off * k2_st + (int64_t)h * 64 + lane * 2);
+  const uint32_t hi_w = ldcs4(blk_ptr + (int64_t)off * k4_st + (int64_t)h * 128 + lane * 4);
+  const uint32_t lo_h = (uint32_t)ldcs2(blk_ptr + r1_off + (int64_t)off * k2_st + (int64_t)h * 64 + lane * 2);
   constexpr unsigned H4096 = 0x6C006C00u;
   unsigned kb0, kb1, kb2, kb3;
   k6x4_to_h2(hi_w & 0xFFFFu, lo_h & 0xFFu, kb0, kb1);
@@ -1353,14 +1385,14 @@ k_k6v4_gather_dequant(
     if (cand >= 0) {
       const uint8_t* k0_ptr = blk_ptr + (int64_t)(off & ~31) * k4_st + (int64_t)h * 128;
       const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
+      if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
     }
   }
 
   float fv[8];
   if (eslot >= 0) {
     const uint8_t* ep = exact_v + ((int64_t)eslot * TILE + (off & 31)) * ex_st + (int64_t)h * HD + lane * 8;
-    const uint2 ew = ldg8(ep);
+    const uint2 ew = ldcs8(ep);
     unsigned vl0, vh0, vl1, vh1;
     e4m3x4_unit(ew.x, vl0, vh0);
     e4m3x4_unit(ew.y, vl1, vh1);
@@ -1371,7 +1403,7 @@ k_k6v4_gather_dequant(
     fv[0] = p0.x * v_scale; fv[1] = p0.y * v_scale; fv[2] = p1.x * v_scale; fv[3] = p1.y * v_scale;
     fv[4] = p2.x * v_scale; fv[5] = p2.y * v_scale; fv[6] = p3.x * v_scale; fv[7] = p3.y * v_scale;
   } else {
-    const uint32_t vw = ldg4(blk_ptr + r2_off + (int64_t)off * v4_st + (int64_t)h * 128 + lane * 4);
+    const uint32_t vw = ldcs4(blk_ptr + r2_off + (int64_t)off * v4_st + (int64_t)h * 128 + lane * 4);
     unsigned vb0, vb1, vb2, vb3;
     v4x4_to_h2(vw & 0xFFFFu, vb0, vb1);
     v4x4_to_h2(vw >> 16, vb2, vb3);

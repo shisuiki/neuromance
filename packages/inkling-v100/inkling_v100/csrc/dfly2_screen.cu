@@ -46,13 +46,13 @@ __device__ __forceinline__ void mma16(uint32_t (&c)[4], uint32_t a0, uint32_t a1
 
 __device__ __forceinline__ uint2 ld_stream_u2(const uint2* p) {
   uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
   return v;
 }
 
 __device__ __forceinline__ unsigned ldg_u32_na(const uint32_t* p) {
   unsigned v;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
   return v;
 }
 
@@ -206,7 +206,7 @@ __device__ __forceinline__ void units_mma(
 #pragma unroll
     for (int k = 0; k < U; ++k) {
       const int base = 8 * (u + k);
-      const float f = __ldcs(rowf + base + row);
+      const float f = rowf[base + row];
 #pragma unroll
       for (int c = 0; c < 8; ++c)
         if (c < nq) sk[c * rw + base - 8 * ub + row] = (uint16_t)ord16(__float2half_rn(acc[k][c] * f));
@@ -266,7 +266,7 @@ __device__ __forceinline__ void units_pc(
 #pragma unroll
     for (int k = 0; k < U; ++k) {
       const int base = 8 * (u + k);
-      const float f = __ldcs(rowf + base + row), pb = __ldcs(rowpb + base + row);
+      const float f = rowf[base + row], pb = rowpb[base + row];
 #pragma unroll
       for (int r = 0; r < NQ; ++r) {
         const float s = qa[4 * r + 1] * (qa[4 * r + 2] - 2.f * (float)acc[k][r]) + qa[4 * r] * ((float)HD - 2.f * pb);
@@ -530,14 +530,14 @@ k_merge_rerank_w4(
     const __half* sp = scales + (size_t)n * 72;
     float acc = 0.f;
     unsigned q_cur = ldg_u32_na(wp);
-    __half sc_cur = __ushort_as_half(__ldcs(reinterpret_cast<const unsigned short*>(sp + (lane >> 2))));
+    __half sc_cur = __ldg(sp + (lane >> 2));
 #pragma unroll
     for (int it = 0; it < 9; ++it) {
       unsigned q_nxt = 0u;
       __half sc_nxt = sc_cur;
       if (it + 1 < 9) {
         q_nxt = ldg_u32_na(wp + (it + 1) * 32);
-        sc_nxt = __ushort_as_half(__ldcs(reinterpret_cast<const unsigned short*>(sp + (it + 1) * 8 + (lane >> 2))));
+        sc_nxt = __ldg(sp + (it + 1) * 8 + (lane >> 2));
       }
       const unsigned q = q_cur;
       const float sc = __half2float(sc_cur);

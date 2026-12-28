@@ -46,7 +46,7 @@ __device__ __forceinline__ void mma884(
 
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
   return v;
@@ -54,18 +54,10 @@ __device__ __forceinline__ uint4 ldg16na(const void* p) {
 
 __device__ __forceinline__ uint2 ldg8na(const void* p) {
   uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                : "=r"(v.x), "=r"(v.y)
                : "l"(p));
   return v;
-}
-
-__device__ __forceinline__ __half ldcs_half(const __half* p) {
-  unsigned short v;
-  asm volatile("ld.global.cs.u16 %0, [%1];"
-               : "=h"(v)
-               : "l"(p));
-  return __ushort_as_half(v);
 }
 
 __device__ __forceinline__ uint4 ldg16nc(const void* p) {
@@ -226,7 +218,7 @@ k_q8_0_dequant_to_fp16(
        idx < total_chunks8;
        idx += stride) {
     const uint2 q8 = ldg8na(q_i8 + idx * 8);
-    const __half d = ldcs_half(d_f16 + (idx >> 2));
+    const __half d = __ldg(d_f16 + (idx >> 2));
     const __half2 d2 = __half2half2(d);
     const uint4 h8 = unpack_i8x8_to_h8(q8.x, q8.y, d2);
     reinterpret_cast<uint4*>(out_fp16)[idx] = h8;
@@ -276,7 +268,7 @@ k_q8_0_gemv_wide(
     for (int r = 0; r < RN; r++) {
       const int row = min(row0 + r, N - 1);
       qv[r] = ldg16na(Q + (size_t)row * K + k + lane_off);
-      dv[r] = __half2float(ldcs_half(D + (size_t)row * NB + bk));
+      dv[r] = __half2float(__ldg(D + (size_t)row * NB + bk));
     }
 
     if constexpr (M_FIXED <= 2) {
@@ -382,7 +374,7 @@ k_q8_0_gemv_coop_k(
 
   for (int k = warp * 512; k < K; k += NW_K * 512) {
     const uint4 qv = ldg16na(q_row + k + lane_off);
-    const float dv = __half2float(ldcs_half(d_row + (k >> 5) + lane_blk));
+    const float dv = __half2float(__ldg(d_row + (k >> 5) + lane_blk));
     float blk[M_FIXED];
 #pragma unroll
     for (int m = 0; m < M_FIXED; m++) blk[m] = 0.f;
@@ -453,7 +445,7 @@ k_q8_0_gemv_k128(
 
   for (int k = 0; k < K; k += 128) {
     const uint4 qv = ldg16na(q_row + k + sub_off);
-    const float dv = __half2float(ldcs_half(d_row + (k >> 5) + sub_blk));
+    const float dv = __half2float(__ldg(d_row + (k >> 5) + sub_blk));
     float blk[M_FIXED];
 #pragma unroll
     for (int m = 0; m < M_FIXED; m++) blk[m] = 0.f;
@@ -508,7 +500,7 @@ k_q8_0_gemv_generic(
     float acc = 0.f;
     for (int k = lane * 16; k < K; k += 512) {
       const uint4 qv = ldg16na(q_row + k);
-      const float dv = __half2float(ldcs_half(d_row + (k >> 5)));
+      const float dv = __half2float(__ldg(d_row + (k >> 5)));
       float blk = 0.f;
 #pragma unroll
       for (int s = 0; s < 4; s++) {
@@ -623,7 +615,7 @@ __device__ __forceinline__ void warp_load_q8_tile32_regs(
     const int r = p * 16 + r_in;
     const int g_row = min(n0 + r, N - 1);
     q_reg[p] = ldg16na(Q + (size_t)g_row * K + k0);
-    d_reg[p] = __half2half2(ldcs_half(D + (size_t)g_row * NB + bk));
+    d_reg[p] = __half2half2(__ldg(D + (size_t)g_row * NB + bk));
   }
 }
 
@@ -976,7 +968,7 @@ k_q8_0_hmma_2d(
       const int half_idx = u & 1;    // 0..1
       const int g_n = min(n0 + r_tot, N - 1);
       q_reg[p] = ldg16na(Q + (size_t)g_n * K + k0 + (half_idx << 4));
-      d_reg[p] = __half2half2(ldcs_half(D + (size_t)g_n * NB + bk));
+      d_reg[p] = __half2half2(__ldg(D + (size_t)g_n * NB + bk));
     }
   };
 
@@ -1115,7 +1107,7 @@ k_q8_0_hmma_2d_64x128_cb2(
       const int half_idx = u & 1;  // 0..1
       const int g_n = min(n0 + r_tot, N - 1);
       q_reg[p] = ldg16na(Q + (size_t)g_n * K + k0 + (half_idx << 4));
-      d_reg[p] = __half2half2(ldcs_half(D + (size_t)g_n * NB + bk));
+      d_reg[p] = __half2half2(__ldg(D + (size_t)g_n * NB + bk));
     }
   };
 

@@ -122,44 +122,6 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
   return v;
 }
 
-__device__ __forceinline__ uint4 ldcs16(const void* p) {
-  uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ uint2 ldcs8(const void* p) {
-  uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned ldcs4(const void* p) {
-  unsigned v;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned short ldcs2(const void* p) {
-  unsigned short v;
-  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ uint8_t ldcs1(const void* p) {
-  unsigned short v;
-  asm volatile("ld.global.cs.u8 %0, [%1];" : "=h"(v) : "l"(p));
-  return (uint8_t)v;
-}
-
-__device__ __forceinline__ uint64_t ldcs64(const void* p) {
-  uint64_t v;
-  asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p));
-  return v;
-}
-
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
 __device__ __forceinline__ unsigned hadd2u(unsigned a, unsigned b) {
@@ -767,7 +729,7 @@ k_rel_k6v4_dec(
         if (cand >= 0) {
           const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
           const uint64_t es = exact_sig[cand];
-          if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
+          if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
         }
       }
       return __shfl_sync(0xffffffffu, eslot, 0);
@@ -792,8 +754,8 @@ k_rel_k6v4_dec(
       const uint8_t* klo_p = blk_p + r1_off + (int64_t)sl * k2_st + (int64_t)h * 32;
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        kr_hi[i] = ldcs16(khi_p + 16 * i);
-        kr_lo[i] = ldcs8(klo_p + 8 * i);
+        kr_hi[i] = ldg16(khi_p + 16 * i);
+        kr_lo[i] = ldg8(klo_p + 8 * i);
       }
     } else {
 #pragma unroll
@@ -807,7 +769,7 @@ k_rel_k6v4_dec(
       const int pi = (page_shift >= 0) ? (m_idx >> page_shift) : (m_idx / page);
       const int sl = (page_shift >= 0) ? (m_idx & pmask) : (m_idx - pi * page);
       const uint8_t* mp = kv_base + get_pg(pi) * blk_stride + r3_off + (int64_t)sl * meta_st + (int64_t)h * 8;
-      kn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
+      kn_reg = __half2float(__ushort_as_half(ldg2(mp)));
     } else {
       kn_reg = 0.f;
     }
@@ -830,11 +792,11 @@ k_rel_k6v4_dec(
       const uint8_t* ep = exact_v + ((int64_t)eslot * ETILE + l3) * ex_st + (int64_t)h * HD + vdim;
       if (tok_base + 15 < seqlen_k) {
 #pragma unroll
-        for (int i = 0; i < 4; i++) vr[base_i + i] = ldcs16(ep + (int64_t)(4 * i) * ex_st);
+        for (int i = 0; i < 4; i++) vr[base_i + i] = ldg16(ep + (int64_t)(4 * i) * ex_st);
       } else {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-          vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldcs16(ep + (int64_t)(4 * i) * ex_st)
+          vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldg16(ep + (int64_t)(4 * i) * ex_st)
                                                               : make_uint4(0u, 0u, 0u, 0u);
         }
       }
@@ -843,7 +805,7 @@ k_rel_k6v4_dec(
       if (tok_base + 15 < seqlen_k) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-          const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_st);
+          const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_st);
           vr[base_i + i].x = w.x;
           vr[base_i + i].y = w.y;
         }
@@ -851,7 +813,7 @@ k_rel_k6v4_dec(
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           if (tok_base + l3 + 4 * i < seqlen_k) {
-            const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_st);
+            const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_st);
             vr[base_i + i].x = w.x;
             vr[base_i + i].y = w.y;
           } else {
@@ -877,7 +839,7 @@ k_rel_k6v4_dec(
       const int pi = (page_shift >= 0) ? (m_idx >> page_shift) : (m_idx / page);
       const int sl = (page_shift >= 0) ? (m_idx & pmask) : (m_idx - pi * page);
       const uint8_t* mp = kv_base + get_pg(pi) * blk_stride + r3_off + (int64_t)sl * meta_st + (int64_t)h * 8 + 2;
-      vn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
+      vn_reg = __half2float(__ushort_as_half(ldg2(mp)));
     }
   };
 
@@ -1507,22 +1469,22 @@ k_ink_k6v4_pf_wmma(
         const uint8_t* blk_p = kv_base + pg * blk_stride;
 
         // Issue K6 loads upfront so they overlap with lane-0 metadata + ExactVPool probe!
-        const unsigned hi_h = (unsigned)ldcs2(blk_p + (int64_t)slot * k4_st + (int64_t)kvh * 64 + lane * 2);
-        const unsigned lo_b = (unsigned)ldcs1(blk_p + r1_off + (int64_t)slot * k2_st + (int64_t)kvh * 32 + lane);
+        const unsigned hi_h = (unsigned)ldg2(blk_p + (int64_t)slot * k4_st + (int64_t)kvh * 64 + lane * 2);
+        const unsigned lo_b = (unsigned)ldg1(blk_p + r1_off + (int64_t)slot * k2_st + (int64_t)kvh * 32 + lane);
 
         // Only lane 0 loads packed [k_rms, v_rms] and probes ExactVPool, then broadcasts across the warp!
         unsigned kv_rms = 0u;
         int eslot = -1;
         if (lane == 0) {
           const uint8_t* mp = blk_p + r3_off + (int64_t)slot * meta_st + (int64_t)kvh * 8;
-          kv_rms = ldcs4(mp);
+          kv_rms = ldg4(mp);
           if constexpr (USE_EXACT_POOL) {
             const int sub_id = (int)pg * sub_per_blk + (slot >> 4);
             const int cand = exact_map[sub_id];
             if (cand >= 0) {
               const uint8_t* k0_ptr = blk_p + (int64_t)(slot & ~15) * k4_st;
               const uint64_t es = exact_sig[cand];
-              if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
+              if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
             }
           }
         }
@@ -1544,12 +1506,12 @@ k_ink_k6v4_pf_wmma(
 
         // V decode (ExactVPool FP8 or zero-SHFL FP16x2 Deg-5 poly V4 * h_vrms)
         if (eslot >= 0) {
-          const unsigned ew = ldcs4(exact_v + (((int64_t)eslot * ETILE + (slot & 15)) * HKV_INK + kvh) * HD + lane * 4);
+          const unsigned ew = ldg4(exact_v + (((int64_t)eslot * ETILE + (slot & 15)) * HKV_INK + kvh) * HD + lane * 4);
           unsigned lo_h2, hi_h2;
           e4m3x4_unit(ew, lo_h2, hi_h2);
           *vd = make_uint2(lo_h2, hi_h2);
         } else {
-          const unsigned vh = (unsigned)ldcs2(blk_p + r2_off + (int64_t)slot * v4_st + (int64_t)kvh * 64 + lane * 2);
+          const unsigned vh = (unsigned)ldg2(blk_p + r2_off + (int64_t)slot * v4_st + (int64_t)kvh * 64 + lane * 2);
           unsigned vb0, vb1;
           v4x4_to_h2(vh, vb0, vb1);
           vb0 = hmul2u(vb0, h_vrms);
@@ -1891,7 +1853,7 @@ k_dfly2_k6v4_ctx_attn(
         if (cand >= 0) {
           const uint8_t* k0_ptr = kv_base + pg * blk_stride + (int64_t)(s_off & ~15) * k4_st;
           const uint64_t es = exact_sig[cand];
-          if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
+          if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
         }
       }
       return __shfl_sync(0xffffffffu, eslot, 0);
@@ -1913,7 +1875,7 @@ k_dfly2_k6v4_ctx_attn(
       const uint8_t* khi_p = blk_p + (int64_t)sl * k4_st + (int64_t)h * 64;
       const uint8_t* klo_p = blk_p + r1_off + (int64_t)sl * k2_st + (int64_t)h * 32;
 #pragma unroll
-      for (int i = 0; i < 4; i++) { kr_hi[i] = ldcs16(khi_p + 16 * i); kr_lo[i] = ldcs8(klo_p + 8 * i); }
+      for (int i = 0; i < 4; i++) { kr_hi[i] = ldg16(khi_p + 16 * i); kr_lo[i] = ldg8(klo_p + 8 * i); }
     } else {
 #pragma unroll
       for (int i = 0; i < 4; i++) { kr_hi[i] = make_uint4(0u, 0u, 0u, 0u); kr_lo[i] = make_uint2(0u, 0u); }
@@ -1923,7 +1885,7 @@ k_dfly2_k6v4_ctx_attn(
       const int pi = (page_shift >= 0) ? (m_idx >> page_shift) : (m_idx / page);
       const int sl = (page_shift >= 0) ? (m_idx & pmask) : (m_idx - pi * page);
       const uint8_t* mp = kv_base + get_pg(pi) * blk_stride + r3_off + (int64_t)sl * meta_st + (int64_t)h * 8;
-      kn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
+      kn_reg = __half2float(__ushort_as_half(ldg2(mp)));
     } else {
       kn_reg = 0.f;
     }
@@ -1946,7 +1908,7 @@ k_dfly2_k6v4_ctx_attn(
       const uint8_t* ep = exact_v + ((int64_t)eslot * ETILE + l3) * ex_st + (int64_t)h * HD + vdim;
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldcs16(ep + (int64_t)(4 * i) * ex_st)
+        vr[base_i + i] = (tok_base + l3 + 4 * i < seqlen_k) ? ldg16(ep + (int64_t)(4 * i) * ex_st)
                                                             : make_uint4(0u, 0u, 0u, 0u);
       }
     } else {
@@ -1954,7 +1916,7 @@ k_dfly2_k6v4_ctx_attn(
 #pragma unroll
       for (int i = 0; i < 4; i++) {
         if (tok_base + l3 + 4 * i < seqlen_k) {
-          const uint2 w = ldcs8(v4p + (int64_t)(4 * i) * v4_st);
+          const uint2 w = ldg8(v4p + (int64_t)(4 * i) * v4_st);
           vr[base_i + i].x = w.x; vr[base_i + i].y = w.y;
         } else {
           vr[base_i + i].x = 0u; vr[base_i + i].y = 0u;
@@ -1974,7 +1936,7 @@ k_dfly2_k6v4_ctx_attn(
       const int pi = (page_shift >= 0) ? (m_idx >> page_shift) : (m_idx / page);
       const int sl = (page_shift >= 0) ? (m_idx & pmask) : (m_idx - pi * page);
       const uint8_t* mp = kv_base + get_pg(pi) * blk_stride + r3_off + (int64_t)sl * meta_st + (int64_t)h * 8 + 2;
-      vn_reg = __half2float(__ushort_as_half(ldcs2(mp)));
+      vn_reg = __half2float(__ushort_as_half(ldg2(mp)));
     }
   };
 

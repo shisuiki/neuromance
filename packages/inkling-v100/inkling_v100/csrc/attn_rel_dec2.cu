@@ -151,10 +151,10 @@ __device__ __forceinline__ uint4 e4m3x8_to_h8_scaled(uint2 v) {
 }
 
 __device__ __forceinline__ void ld_kv_wmma(uint4& dst, const void* base, int64_t off, int c8) {
-  dst = __ldcs(reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + off + c8 * 8));
+  dst = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + off + c8 * 8));
 }
 __device__ __forceinline__ void ld_kv_wmma(uint2& dst, const void* base, int64_t off, int c8) {
-  dst = __ldcs(reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(base) + off + c8 * 8));
+  dst = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(base) + off + c8 * 8));
 }
 __device__ __forceinline__ void st_kv_wmma(__half* dst, const uint4& v) {
   *reinterpret_cast<uint4*>(dst) = v;
@@ -287,17 +287,17 @@ __global__ void __launch_bounds__(NW * 32, (NW == 8) ? 2 : 1) attn2_kernel(const
               reinterpret_cast<const uint8_t*>(p.kc) + (int64_t)page * p.kb + slot * p.ks + (int64_t)kvh * p.kh + col16);
           const uint4* vp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const uint8_t*>(p.vc) + (int64_t)page * p.vb + slot * p.vs + (int64_t)kvh * p.vh + col16);
-          k0 = __ldcs(kp);
-          v0 = __ldcs(vp);
+          k0 = __ldg(kp);
+          v0 = __ldg(vp);
         } else {
           const uint4* kp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const __half*>(p.kc) + (int64_t)page * p.kb + slot * p.ks + (int64_t)kvh * p.kh + col16);
           const uint4* vp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const __half*>(p.vc) + (int64_t)page * p.vb + slot * p.vs + (int64_t)kvh * p.vh + col16);
-          k0 = __ldcs(kp);
-          k1 = __ldcs(kp + 1);
-          v0 = __ldcs(vp);
-          v1 = __ldcs(vp + 1);
+          k0 = __ldg(kp);
+          k1 = __ldg(kp + 1);
+          v0 = __ldg(vp);
+          v1 = __ldg(vp + 1);
         }
       }
     };
@@ -325,17 +325,17 @@ __global__ void __launch_bounds__(NW * 32, (NW == 8) ? 2 : 1) attn2_kernel(const
               reinterpret_cast<const uint8_t*>(p.kc) + (int64_t)page * p.kb + slot * p.ks + (int64_t)kvh * p.kh + col16);
           const uint4* vp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const uint8_t*>(p.vc) + (int64_t)page * p.vb + slot * p.vs + (int64_t)kvh * p.vh + col16);
-          k0 = __ldcs(kp);
-          v0 = __ldcs(vp);
+          k0 = __ldg(kp);
+          v0 = __ldg(vp);
         } else {
           const uint4* kp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const __half*>(p.kc) + (int64_t)page * p.kb + slot * p.ks + (int64_t)kvh * p.kh + col16);
           const uint4* vp = reinterpret_cast<const uint4*>(
               reinterpret_cast<const __half*>(p.vc) + (int64_t)page * p.vb + slot * p.vs + (int64_t)kvh * p.vh + col16);
-          k0 = __ldcs(kp);
-          k1 = __ldcs(kp + 1);
-          v0 = __ldcs(vp);
-          v1 = __ldcs(vp + 1);
+          k0 = __ldg(kp);
+          k1 = __ldg(kp + 1);
+          v0 = __ldg(vp);
+          v1 = __ldg(vp + 1);
         }
       }
     };

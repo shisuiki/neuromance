@@ -103,7 +103,7 @@ __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
 
 __device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
   uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                : "=r"(v.x), "=r"(v.y)
                : "l"(p));
   return v;
@@ -181,7 +181,7 @@ __device__ __forceinline__ void gemv_qpn_rows(
     for (int j = 0; j < kChunk; ++j) {
       const size_t off = static_cast<size_t>(g0 + c0 + j) * 32u;
       wv[j] = ldg_u2_na(wp + off);
-      sv[j] = static_cast<unsigned>(__ldcs(sp + off));
+      sv[j] = static_cast<unsigned>(__ldg(sp + off));
     }
 #pragma unroll
     for (int j = 0; j < kChunk; ++j) {
@@ -399,7 +399,7 @@ __global__ void __launch_bounds__(kThreads, 1) ep4_moe_fused_kernel(
     if (rr < 2 && e < kE) {
       const int lw = warp - rr * kRW;
       const int t = lw * 32 + lane;  // 0..287 (288 * 8 = 2304 == kH)
-      const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(gate_w + static_cast<size_t>(e) * kH) + t);
+      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(gate_w + static_cast<size_t>(e) * kH) + t);
       const __half2* wh = reinterpret_cast<const __half2*>(&wv);
       const float2 fw0 = __half22float2(wh[0]);
       const float2 fw1 = __half22float2(wh[1]);

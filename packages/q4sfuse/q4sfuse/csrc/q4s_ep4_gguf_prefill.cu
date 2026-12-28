@@ -1588,7 +1588,7 @@ void launch_hmma_exact_fit_multi(
   if (combine) {
     CUDA_CHECK(cudaMemsetAsync(inv_perm_ptr, 0xFF, static_cast<size_t>(S) * sizeof(int32_t), stream));
   }
-  k_prepare_prefill_tiles_multi<<<prep_blocks, 256, 0, stream>>>(
+  k_prepare_prefill_tiles_multi<true><<<prep_blocks, 256, 0, stream>>>(
       perm_ptr, gids_ptr, goff_ptr, combine ? inv_perm_ptr : nullptr,
       tiles_64, tiles_32, tiles_16, counts3, max_g);
 

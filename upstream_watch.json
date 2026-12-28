@@ -55,7 +55,7 @@
         "crates/onecat-kv",
         "crates/onecat-engine"
       ],
-      "notes": "Audited c961b11d..008994d2 (212 commits incl. v2.1.0; note MITNC-1.0 license -> independent re-implementations only): folded #2176 (evict-first ld.global.cs/__ldcs across 30 sm_70 decode files), #2180 (longest-expert-first MoE prefill tile scheduling in q4sfuse & inkling-v100), #2160 (finer B_pad graph buckets 5/7/14/20 + TP-safe 128 MiB VRAM capture guard); confirmed peer-rotated DirectPush & argmax DFly2 drafting already present."
+      "notes": "Audited c961b11d..008994d2 (212 commits incl. v2.1.0; note MITNC-1.0 license -> independent re-implementations only): shipped #2160 (finer B_pad graph buckets 5/7/14/20 + TP-safe 128 MiB VRAM capture guard) and #2180 scoped to large-M GGUF prefill (k_prepare_prefill_tiles_multi<true>: +3.4%..+6.2% at M=512..1024; small-M verifier & NVFP4 kept grouped to avoid -2%..-11% intra-expert L2 loss); empirically rejected #2176 (ld.global.cs/LDG.E.EF) on V100 sm_70 after A/B showed -43%..-67% regression on multi-M-tile HMMA and -0.5%..-2.5% on speculative QSA KV; confirmed peer-rotated DirectPush & argmax DFly2 drafting already present."
     },
     "volta-forever": {
       "repo": "nbald/volta-forever",

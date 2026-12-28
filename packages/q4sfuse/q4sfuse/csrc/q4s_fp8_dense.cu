@@ -53,22 +53,10 @@ __device__ __forceinline__ void mma884(
 
 __device__ __forceinline__ uint4 ldg16na(const void* p) {
   uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(p));
   return v;
-}
-
-__device__ __forceinline__ __half ldcs_half(const __half* p) {
-  unsigned short v;
-  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
-  return __ushort_as_half(v);
-}
-
-__device__ __forceinline__ __half2 ldcs_half2(const __half2* p) {
-  unsigned v;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
-  return *reinterpret_cast<const __half2*>(&v);
 }
 
 __device__ __forceinline__ uint4 ldg16nc(const void* p) {
@@ -364,8 +352,8 @@ __device__ __forceinline__ void fp8_tile_core(
     if (gcol >= N_out) continue;
 
     if constexpr (OUT_F32) {
-      const float s0_v = __ldcs(S32 + gcol) * 256.f;
-      const float s1_v = __ldcs(S32 + gcol + 1) * 256.f;
+      const float s0_v = S32[gcol] * 256.f;
+      const float s1_v = S32[gcol + 1] * 256.f;
       const float v0 = rv(ridx(c, row, col)) * s0_v;
       const float v1 = rv(ridx(c, row, col + 1)) * s1_v;
       float* yp = reinterpret_cast<float*>(Y_raw) + (size_t)row * N_out + gcol;
@@ -375,7 +363,7 @@ __device__ __forceinline__ void fp8_tile_core(
         yp[0] = v0;
       }
     } else if constexpr (SPLIT_OUT) {
-      const __half2 s = ldcs_half2(reinterpret_cast<const __half2*>(S16 + gcol));
+      const __half2 s = *reinterpret_cast<const __half2*>(S16 + gcol);
       const float v0 = rv(ridx(c, row, col)) * __low2float(s);
       const float v1 = rv(ridx(c, row, col + 1)) * __high2float(s);
       const int n2 = N_out - split_col;
@@ -384,7 +372,7 @@ __device__ __forceinline__ void fp8_tile_core(
           : (Y2 + (size_t)row * n2 + (gcol - split_col));
       *reinterpret_cast<__half2*>(yp) = __floats2half2_rn(v0, v1);
     } else {
-      const __half2 s = ldcs_half2(reinterpret_cast<const __half2*>(S16 + gcol));
+      const __half2 s = *reinterpret_cast<const __half2*>(S16 + gcol);
       const float v0 = rv(ridx(c, row, col)) * __low2float(s);
       const float v1 = rv(ridx(c, row, col + 1)) * __high2float(s);
       __half* yp = reinterpret_cast<__half*>(Y_raw) + (size_t)row * N_out + gcol;
@@ -531,7 +519,7 @@ __device__ __forceinline__ void ba_block(
 #pragma unroll
       for (int j = 0; j < BA_NPB; j++) {
         const int row_w = min(n0 + j, n_total - 1);
-        h8f(__ldcs(reinterpret_cast<const uint4*>(Wba + (size_t)row_w * K) + v), wf[j]);
+        h8f(__ldg(reinterpret_cast<const uint4*>(Wba + (size_t)row_w * K) + v), wf[j]);
       }
 #pragma unroll
       for (int r = 0; r < BA_RPB; r++) {
@@ -1414,14 +1402,8 @@ k_q4s_fp8_hc_up_mix(
   unsigned xr = 0;
   auto ldw = [&](uint4 (&w)[1][2], int ch, unsigned dep) {
     const uint8_t* pw = wp + (size_t)ch * CH8 + dep;
-    if constexpr (!(RB == 4 && NROW == 2)) {
-      // M <= 48 always runs gridM == 1 (single-use W_up stream -> evict-first).
-      w[0][0] = ldg16na(pw);
-      w[0][1] = ldg16na(pw + 512);
-    } else {
-      w[0][0] = ldg16nc(pw);
-      w[0][1] = ldg16nc(pw + 512);
-    }
+    w[0][0] = ldg16nc(pw);
+    w[0][1] = ldg16nc(pw + 512);
   };
   auto touch = [&](const uint4 (&w)[1][2]) {
     const unsigned x = __float_as_uint(acc[RB - 1][0][7]) ^ w[0][0].x ^ w[0][1].x;
@@ -1588,7 +1570,7 @@ __global__ void k_q4s_fp8_dequant_qpn8(
 
   const uint4 h0 = ldg16na(wp);
   const uint4 h1 = ldg16na(wp + 512);
-  const float sc = __half2float(ldcs_half(S16 + gcol));
+  const float sc = __half2float(__ldg(S16 + gcol));
 
   auto decode8 = [&](unsigned qx, unsigned qy) -> uint4 {
     __half2 out_h2[4];

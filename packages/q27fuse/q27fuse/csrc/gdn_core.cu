@@ -101,12 +101,12 @@ __device__ __forceinline__ void core_cta(const Args& p, const int hv, const int 
     if (lane < NCOL) yh[c0 + lane] = __float2half(0.f);
     return;
   }
-  // 1. state columns, all in flight before anything else (evict-first streaming load)
+  // 1. state columns, all in flight before anything else
   float* sp = p.ssm + (size_t)slot * p.ssm_stride + ((size_t)hv * D + c0) * D + 4 * lane;
   float s[NCOL][4];
 #pragma unroll
   for (int c = 0; c < NCOL; c++) {
-    const float4 v = __ldcs(reinterpret_cast<const float4*>(sp + c * D));
+    const float4 v = *reinterpret_cast<const float4*>(sp + c * D);
     s[c][0] = v.x; s[c][1] = v.y; s[c][2] = v.z; s[c][3] = v.w;
   }
   // 2. b/a operands: virtual warp vw of gdn_in's reduction (threads 32 vw .. 32 vw + 31, 8 halves each)

@@ -105,38 +105,6 @@ __device__ __forceinline__ uint64_t ldg64(const void* p) {
   return v;
 }
 
-__device__ __forceinline__ uint4 ldcs16(const void* p) {
-  uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ uint2 ldcs8(const void* p) {
-  uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned ldcs4(const void* p) {
-  unsigned v;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned short ldcs2(const void* p) {
-  unsigned short v;
-  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ uint64_t ldcs64(const void* p) {
-  uint64_t v;
-  asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p));
-  return v;
-}
-
 __device__ __forceinline__ uint64_t encode_sig(uint64_t raw) { return raw ? raw : 1ULL; }
 
 __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
@@ -808,7 +776,7 @@ k_k8v4_mq(
     const int poff = t * TILE % page;
     const uint8_t* kp = blk_cur + (int64_t)(poff + ktok) * k_tok_st + (int64_t)h * HD + dim0;
 #pragma unroll
-    for (int i = 0; i < KU; i++) kr0[i] = ldcs16(kp + 16 * i);
+    for (int i = 0; i < KU; i++) kr0[i] = ldg16(kp + 16 * i);
   };
 
   auto ldv = [&](int t) {
@@ -821,7 +789,7 @@ k_k8v4_mq(
       if (cand >= 0) {
         const uint8_t* k0_ptr = blk_cur + (int64_t)poff * k_tok_st + (int64_t)h * HD;
         const uint64_t es = exact_sig[cand];
-        if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) {
+        if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) {
           eslot = cand;
         }
       }
@@ -833,11 +801,11 @@ k_k8v4_mq(
       for (int i = 0; i < 8; i++) {
         const uint8_t* p = ep + (int64_t)(4 * i) * k_tok_st;
         if constexpr (VW == 2) {
-          const uint2 v = ldcs8(p);
+          const uint2 v = ldg8(p);
           vr0[i][0] = v.x;
           vr0[i][1] = v.y;
         } else {
-          vr0[i][0] = ldcs4(p);
+          vr0[i][0] = ldg4(p);
         }
       }
     } else {
@@ -846,11 +814,11 @@ k_k8v4_mq(
 #pragma unroll
       for (int i = 0; i < 8; i++) {
         if constexpr (VW == 2) {
-          vr0[i][0] = ldcs4(v4p + (int64_t)(4 * i) * v4_tok_st);
+          vr0[i][0] = ldg4(v4p + (int64_t)(4 * i) * v4_tok_st);
         } else {
-          vr0[i][0] = (unsigned)ldcs2(v4p + (int64_t)(4 * i) * v4_tok_st);
+          vr0[i][0] = (unsigned)ldg2(v4p + (int64_t)(4 * i) * v4_tok_st);
         }
-        vs0[i] = ldcs2(vsp + (int64_t)(4 * i) * vs_tok_st);
+        vs0[i] = ldg2(vsp + (int64_t)(4 * i) * vs_tok_st);
       }
     }
   };
@@ -1323,7 +1291,7 @@ k_k8v4_gather_dequant(
 
   // 1. Dequantize K8 (8 bytes/lane -> 8 fp16s/lane)
   const uint8_t* kp = blk_ptr + (int64_t)off * k_tok_st + (int64_t)h * HD + lane * 8;
-  const uint2 kw = ldcs8(kp);
+  const uint2 kw = ldg8(kp);
   unsigned kl0, kh0, kl1, kh1;
   e4m3x4(kw.x, kl0, kh0);
   e4m3x4(kw.y, kl1, kh1);
@@ -1346,14 +1314,14 @@ k_k8v4_gather_dequant(
     if (cand >= 0) {
       const uint8_t* k0_ptr = blk_ptr + (int64_t)(off & ~31) * k_tok_st + (int64_t)h * HD;
       const uint64_t es = exact_sig[cand];
-      if (es != 0ULL && es == encode_sig(ldcs64(k0_ptr))) eslot = cand;
+      if (es != 0ULL && es == encode_sig(ldg64(k0_ptr))) eslot = cand;
     }
   }
 
   float f[8];
   if (eslot >= 0) {
     const uint8_t* ep = exact_v + ((int64_t)eslot * TILE + (off & 31)) * k_tok_st + (int64_t)h * HD + lane * 8;
-    const uint2 ew = ldcs8(ep);
+    const uint2 ew = ldg8(ep);
     unsigned vl0, vh0, vl1, vh1;
     e4m3x4(ew.x, vl0, vh0);
     e4m3x4(ew.y, vl1, vh1);
@@ -1367,8 +1335,8 @@ k_k8v4_gather_dequant(
   } else {
     const uint8_t* v4p = blk_ptr + r1_off + (int64_t)off * v4_tok_st + (int64_t)h * (HD / 2) + lane * 4;
     const uint8_t* vsp = blk_ptr + r2_off + (int64_t)off * vs_tok_st + (int64_t)h * 16 + (lane >> 2) * 2;
-    const uint32_t vw = ldcs4(v4p);
-    const float sc = __half2float(__ushort_as_half(ldcs2(vsp))) * v_scale;
+    const uint32_t vw = ldg4(v4p);
+    const float sc = __half2float(__ushort_as_half(ldg2(vsp))) * v_scale;
     const unsigned b0 = vw & 0xFFu, b1 = (vw >> 8) & 0xFFu, b2 = (vw >> 16) & 0xFFu, b3 = (vw >> 24) & 0xFFu;
     f[0] = ((int)(b0 & 0xFu) - 8) * sc;
     f[1] = ((int)(b1 & 0xFu) - 8) * sc;

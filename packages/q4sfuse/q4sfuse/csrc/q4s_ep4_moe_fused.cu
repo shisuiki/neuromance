@@ -115,7 +115,7 @@ __device__ __forceinline__ unsigned hmul2u(unsigned a, unsigned b) {
 
 __device__ __forceinline__ uint2 ldg_u2_na(const void* p) {
   uint2 v;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                : "=r"(v.x), "=r"(v.y)
                : "l"(p));
   return v;
@@ -190,7 +190,7 @@ __device__ __forceinline__ void gemv_qpn_rows(
     for (int j = 0; j < kChunk; ++j) {
       const size_t off = static_cast<size_t>(g0 + c0 + j) * 32u;
       wv[j] = ldg_u2_na(wp + off);
-      sv[j] = static_cast<unsigned>(__ldcs(sp + off));
+      sv[j] = static_cast<unsigned>(__ldg(sp + off));
     }
 #pragma unroll
     for (int j = 0; j < kChunk; ++j) {
@@ -406,7 +406,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_moe_fused_kernel(
       const int lw = warp - rr * kRW;     // 0..7
       const int t = lw * 32 + lane;       // 0..255 (256 * 8 = 2048 == kH)
       const __half* w_row_ptr = (e < kE) ? (gate_w + static_cast<size_t>(e) * kH) : sh_gt_w;
-      const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_row_ptr) + t);
+      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row_ptr) + t);
       const __half2* wh = reinterpret_cast<const __half2*>(&wv);
       const float2 fw0 = __half22float2(wh[0]);
       const float2 fw1 = __half22float2(wh[1]);
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_moe_fused_kernel(
         const int pair_in_cta = rr >> 1;    // 0 or 1
         const int is_up = rr & 1;           // 0 = gate [0..127], 1 = up [128..255]
         const int sh_row = is_up * kShI + c * 2 + pair_in_cta;
-        const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(sh_gu_w + static_cast<size_t>(sh_row) * kH) + t);
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(sh_gu_w + static_cast<size_t>(sh_row) * kH) + t);
         const __half2* wh = reinterpret_cast<const __half2*>(&wv);
         const float2 fw0 = __half22float2(wh[0]);
         const float2 fw1 = __half22float2(wh[1]);
@@ -683,8 +683,8 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_moe_fused_kernel(
       // Warp 0 reduces both gate (warps 0..15) and up (warps 16..31), fuses SwiGLU * route_weight,
       // and writes all 32 intermediate FP16 columns for `nrows` routes via coalesced uint4 stores.
       if (warp == 0) {
-        const float gs_g = __ldcs(g13_t + 2 * expert + 0) * 128.0f;
-        const float gs_u = __ldcs(g13_t + 2 * expert + 1) * 128.0f;
+        const float gs_g = __ldg(g13_t + 2 * expert + 0) * 128.0f;
+        const float gs_u = __ldg(g13_t + 2 * expert + 1) * 128.0f;
         const int q = (lane >> 2) & 3;
         const int r_lo = (lane & 1) + ((lane & 16) ? 4 : 0);
         const int r_hi = r_lo + 2;
@@ -818,7 +818,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_moe_fused_kernel(
             const int expert_dd = static_cast<int>(tb.dexp[dd]);
             const int nrows_dd = static_cast<int>(tb.nrows[dd]);
             const int roff_dd = static_cast<int>(tb.d_route_off[dd]);
-            const float gs2 = __ldcs(g2_t + expert_dd) * 128.0f;
+            const float gs2 = __ldg(g2_t + expert_dd) * 128.0f;
 
             float v[8];
 #pragma unroll
@@ -875,7 +875,7 @@ __global__ void __launch_bounds__(kThreads, 1) q4s_ep4_moe_fused_kernel(
       const uint2* s_sh_act_u2 = reinterpret_cast<const uint2*>(s_sh_act_u4);
       const uint2* dn_row = reinterpret_cast<const uint2*>(
           sh_dn_w + (static_cast<size_t>(tile) * 32 + static_cast<size_t>(warp)) * kShI);
-      const uint2 wv = __ldcs(dn_row + lane);
+      const uint2 wv = __ldg(dn_row + lane);
       const __half2* wh = reinterpret_cast<const __half2*>(&wv);
       const float2 fw0 = __half22float2(wh[0]);
       const float2 fw1 = __half22float2(wh[1]);

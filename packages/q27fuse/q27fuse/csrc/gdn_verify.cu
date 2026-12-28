@@ -209,7 +209,7 @@ __global__ void __launch_bounds__(32 * WPC) k_gdnv(const Args p) {
   float s[8][4];
 #pragma unroll
   for (int i = 0; i < 8; i++) {
-    const float4 v = __ldcs(reinterpret_cast<const float4*>(sp + 16 * i));
+    const float4 v = *reinterpret_cast<const float4*>(sp + 16 * i);
     s[i][0] = v.x; s[i][1] = v.y; s[i][2] = v.z; s[i][3] = v.w;
   }
   // records of the previous round (side rmap ^ 1): k of hq and v of the CTA's columns as uint4 chunks, scalars
